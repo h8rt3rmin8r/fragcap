@@ -73,6 +73,7 @@ the owning category page.
 - [Engine seeder](process-and-attribution.md#engine-seeder)
 - [Enhanced Packet Block](file-and-wire-formats.md#enhanced-packet-block)
 - [EtherType](capture-and-networking.md#ethertype)
+- [External plugin host](platform-and-distribution.md#external-plugin-host)
 - [ETW](windows-internals.md#etw)
 - [Exact loopback endpoint](capture-and-networking.md#exact-loopback-endpoint)
 - [extcap](windows-internals.md#extcap)

@@ -79,9 +79,12 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Com",
     "Win32_System_Threading",
+    "Win32_Security_Authorization",
     "Win32_UI_Shell",
 ] }
 # The live capture status display's terminal-width query (slice S069, Codex

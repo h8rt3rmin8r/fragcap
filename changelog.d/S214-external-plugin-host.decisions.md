@@ -1,0 +1,2 @@
+<!-- spec-impact: 8.7, 28 -->
+**2026-12-04** The first plugin integration uses a separately installed Python host wheel and a copied, locked package under the current user's Fragcap storage. An operating-system lock owns each active control mailbox, so an abrupt supervisor exit cannot make a stale stop request authoritative; a later run clears only proven-stale exact records. This external process seam is distinct from the deferred in-process Dissector trait and is not yet part of the public installer.

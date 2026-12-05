@@ -1,0 +1,1 @@
+{"contract_version":2,"plugin_id":"generic.stream.sample","commands":{"run":["{host_python}","{manifest_dir}/entry.py","run","{config}"],"stop":["{host_python}","{manifest_dir}/entry.py","stop","{run_dir}"]}}

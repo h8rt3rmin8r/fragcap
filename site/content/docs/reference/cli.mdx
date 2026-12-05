@@ -14,7 +14,7 @@ Capture requires the **npcap** driver in WinPcap-compatible mode. Run
 
 Published baseline: [v0.11.2](https://github.com/h8rt3rmin8r/fragcap/releases/tag/v0.11.2).
 
-This page describes the v0.11.2 command tree, checked by the production parser without dispatch. Ordinary Deep Capture is game-scoped, uses the exact final-client direct route, and records evidence during capture without a separate calibration step. Hidden test controls are excluded. clap's generated `help` and `version` controls remain available but are not repeated in every table.
+This page describes the current source command tree, checked by the production parser without dispatch. The published v0.11.2 baseline predates the unreleased S214 `plugins` commands described below; they require a local build and a separately installed shared host wheel. Ordinary Deep Capture is game-scoped, uses the exact final-client direct route, and records evidence during capture without a separate calibration step. Hidden test controls are excluded. clap's generated `help` and `version` controls remain available but are not repeated in every table.
 
 In the tables, `open` means the parser accepts a value whose grammar is explained
 in the Meaning column. `none` means clap declares no default; the application may
@@ -185,6 +185,45 @@ Read [Output formats and session bundles](/docs/reference/output-formats) for
 artifact authority, sensitivity, omission, correlation, retention, and cleanup.
 See [Deep Capture compatibility](/docs/reference/deep-capture-compatibility) for
 certificate-pinning, QUIC, and launch limits.
+
+## External plugin host (unreleased S214)
+
+### `plugins`
+
+Manage one local, separately hosted plugin by its declared package ID. This is a current source-build interface and is not included in the published v0.11.2 installer. The shared Python host wheel must be installed in the interpreter supplied to `plugins install`. The host and package remain out of process; Fragcap does not import plugin code.
+
+### `plugins install`
+
+Validate and copy a local package's declared files into the current-user plugin store. The configuration remains outside the immutable package directory. The selected interpreter must be an absolute path to Python 3.12 or newer with the shared host wheel and its dependencies installed. Duplicate IDs and package drift are refused. This local wheel setup is the first supported provisioning route; a public bundled installer is not yet provided.
+
+| Option | Values | Default | Availability | Meaning |
+| --- | --- | --- | --- | --- |
+| `--package-root` | open | none | all | Absolute directory containing the package descriptor and its declared files. |
+| `--plugin-config` | open | none | all | Absolute JSON configuration file copied beside the installed package. |
+| `--host-python` | open | none | all | Absolute interpreter path for the separately installed shared host wheel. |
+
+### `plugins list`
+
+List installed package IDs from the current-user plugin store without starting plugin code.
+
+### `plugins doctor`
+
+Check one installed package by its positional `PLUGIN_ID`. The shared host verifies package integrity and runs an optional bounded preflight. A package with no preflight reports `package_valid` and `not_available`, rather than claiming that plugin-specific readiness was tested.
+
+### `plugins run`
+
+Start one installed package by its positional `PLUGIN_ID` in a hidden child process and follow its authoritative host session to terminal status and process exit. The JSON READY record includes the exact `host_session_id`, `run_id`, consumer URL, and token **file path**, never token contents. The default stream does not create a bulk archive. The run remains active until the host exits or an exact stop is requested; there is no game-session duration cap here.
+
+### `plugins stop`
+
+Request a stop for the exact active plugin, host session, and run. Both IDs come from the READY record; a stale request is refused. The run-owning Fragcap process forwards the request to the host and reports its later terminal result.
+
+| Option | Values | Default | Availability | Meaning |
+| --- | --- | --- | --- | --- |
+| `--host-session-id` | open | none | all | Exact host session ID from the active READY record. |
+| `--run-id` | open | none | all | Exact run ID from the same READY record. |
+
+## Additional commands
 
 ### `replay`
 

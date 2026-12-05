@@ -58,6 +58,7 @@ Commands:
     targets       Manage capture targets in the local store (local.db)
     technologies  Detect engines, anti-cheat, and DRM in an install directory
     steam         Enumerate installed Steam titles
+    plugins       Manage separately installed local plugins
 
   Environment:
     doctor        Report environment readiness
@@ -165,6 +166,8 @@ pub enum Command {
     ///   fragcap capture 1
     #[command(after_long_help = crate::workflow_help::TARGETS_LONG_HELP)]
     Targets(TargetsArgs),
+    /// Install, inspect, run, or stop one separately installed local plugin.
+    Plugins(PluginsArgs),
     /// Detect the technologies present in a game's install directory (engine,
     /// anti-cheat, and DRM), from a signature table.
     Technologies(TechnologiesArgs),
@@ -184,6 +187,46 @@ pub enum Command {
     FreshStart(FreshStartArgs),
     /// Validate JSON artifacts against the master schema, or print it.
     Schema(SchemaArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PluginsArgs {
+    #[command(subcommand)]
+    pub command: PluginsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginsCommand {
+    /// Copy one declared package into Fragcap's current-user plugin store.
+    #[command(
+        override_usage = "fragcap plugins install --package-root <PACKAGE_ROOT>\n    --plugin-config <PLUGIN_CONFIG> --host-python <HOST_PYTHON> [OPTIONS]"
+    )]
+    Install {
+        #[arg(long)]
+        package_root: PathBuf,
+        #[arg(long)]
+        plugin_config: PathBuf,
+        /// Absolute Python interpreter with the shared host wheel installed.
+        #[arg(long)]
+        host_python: PathBuf,
+    },
+    /// List installed plugin IDs without executing their code.
+    List,
+    /// Check package integrity, host availability, and optional preflight.
+    Doctor { plugin_id: String },
+    /// Start the exact installed host and follow it to a terminal result.
+    Run { plugin_id: String },
+    /// Request stop for one exact active host and run identity.
+    #[command(
+        override_usage = "fragcap plugins stop <PLUGIN_ID> --host-session-id <HOST_SESSION_ID>\n    --run-id <RUN_ID> [OPTIONS]"
+    )]
+    Stop {
+        plugin_id: String,
+        #[arg(long)]
+        host_session_id: String,
+        #[arg(long)]
+        run_id: String,
+    },
 }
 
 #[derive(Debug, clap::Args)]

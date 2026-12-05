@@ -280,6 +280,7 @@ fn route_extcap(mut args: Vec<OsString>) -> Vec<OsString> {
                 | "__build-identity"
                 | "replay"
                 | "targets"
+                | "plugins"
                 | "technologies"
                 | "steam"
                 | "doctor"
@@ -330,6 +331,7 @@ fn dispatch(
         Command::Schema(args) => commands::schema::run_mode(&args, out, mode),
         Command::Technologies(args) => commands::technologies::run_mode(&args, out, mode),
         Command::Targets(args) => commands::targets::run_mode(&args, out, emitter, mode),
+        Command::Plugins(args) => commands::plugins::run_mode(&args, out, mode),
         Command::Catalog(args) => commands::catalog::run_mode(&args, out, mode),
         Command::Extcap(args) => commands::extcap::run_mode(&args, out, emitter, mode),
     }
