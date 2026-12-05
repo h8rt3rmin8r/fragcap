@@ -34,6 +34,14 @@ def checked_run(argv: list[str], env: dict[str, str], *, timeout: int = 15) -> s
     )
 
 
+def concurrent_install(argv: list[str], env: dict[str, str]) -> tuple[list[int], list[tuple[str, str]]]:
+    children = [subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, creationflags=FLAGS) for _ in range(2)]
+    outputs = [child.communicate(timeout=20) for child in children]
+    return sorted(child.returncode for child in children), outputs
+
+
 def ready_line(process: subprocess.Popen[str]) -> dict:
     result: queue.Queue[str] = queue.Queue(maxsize=1)
     threading.Thread(target=lambda: result.put(process.stdout.readline()), daemon=True).start()
@@ -121,18 +129,30 @@ def main() -> None:
         assert absent_python.returncode != 0, absent_python
         # Two competing installs exercise the atomic per-ID claim. The loser
         # must not remove the winning installation or its local output root.
-        first = subprocess.Popen(install, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, creationflags=FLAGS)
-        second = subprocess.Popen(install, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, creationflags=FLAGS)
-        installs = [first, second]
-        outputs = [process.communicate(timeout=20) for process in installs]
-        assert sorted(process.returncode for process in installs) == [0, 2], (
-            [process.returncode for process in installs], outputs
-        )
+        codes, outputs = concurrent_install(install, env)
+        assert codes == [0, 2], (codes, outputs)
         assert any("plugin_id_already_present" in error for _, error in outputs), outputs
+        # Every iteration starts with a fresh pair of storage ancestors, not
+        # merely another per-ID claim inside an already initialized store.
+        for index in range(4):
+            race_storage = root / f"fresh-store-race-{index}"
+            race_env = env.copy()
+            race_env["FRAGCAP_STORAGE_ROOT"] = str(race_storage)
+            race_config = root / f"fresh-store-race-{index}-config.json"
+            race_config.write_text(json.dumps({
+                "output_root": str(race_storage / "local" / "plugins" / PLUGIN_ID / "runs")
+            }), encoding="utf-8")
+            race_install = command(exe, "install", "--package-root", str(package),
+                                   "--plugin-config", str(race_config),
+                                   "--host-python", str(python))
+            race_codes, race_outputs = concurrent_install(race_install, race_env)
+            assert race_codes == [0, 2], (index, race_codes, race_outputs)
+            assert any("plugin_id_already_present" in error
+                       for _, error in race_outputs), (index, race_outputs)
+            assert (race_storage / "roaming" / "plugins" / PLUGIN_ID /
+                    "installation.json").is_file(), (index, race_outputs)
+            assert (race_storage / "local" / "plugins" / PLUGIN_ID /
+                    "runs").is_dir(), (index, race_outputs)
         listed = checked_run(command(exe, "list"), env)
         assert listed.returncode == 0, listed
         assert json.loads(listed.stdout)["plugin_ids"] == [PLUGIN_ID], listed.stdout
@@ -280,6 +300,17 @@ def main() -> None:
         assert not list(output.rglob("frames.bin")), "default frame archive exists"
         assert not list(output.rglob("*.pcap*")), "default packet archive exists"
         installed_entry = storage / "roaming" / "plugins" / PLUGIN_ID / "package" / "entry.py"
+        original_entry = installed_entry.read_bytes()
+        prior_runs = set(output.iterdir())
+        installed_entry.unlink()
+        for action in ("doctor", "run"):
+            missing = checked_run(command(exe, action, PLUGIN_ID), env)
+            assert missing.returncode != 0 and "package_resource_missing" in missing.stderr, (
+                action, missing.stdout, missing.stderr
+            )
+            assert "plugins.ready" not in missing.stdout, (action, missing.stdout)
+        assert set(output.iterdir()) == prior_runs, "missing resource created a run"
+        installed_entry.write_bytes(original_entry)
         installed_entry.write_text(
             installed_entry.read_text(encoding="utf-8") + "\n# drift\n", encoding="utf-8"
         )

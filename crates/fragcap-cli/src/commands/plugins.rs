@@ -134,6 +134,26 @@ fn reparse_point(metadata: &fs::Metadata) -> bool {
     }
 }
 
+fn create_store_root(path: &Path, kind: &str) -> Result<(), CliError> {
+    let creation = fs::create_dir_all(path);
+    // Two installers may create the same fresh ancestor concurrently.
+    // Windows can report AccessDenied to the loser even after the winner has
+    // finished. Validate the exact resulting directory on both paths: an
+    // existing reparse point or inaccessible root must never receive a claim.
+    let ready = fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_dir() && !reparse_point(&metadata))
+        && fs::read_dir(path).is_ok();
+    if ready {
+        Ok(())
+    } else if let Err(error) = creation {
+        Err(CliError::failure(format!(
+            "plugin_{kind}_store_create_failed: {error}"
+        )))
+    } else {
+        Err(CliError::failure(format!("plugin_{kind}_store_invalid")))
+    }
+}
+
 fn declared_files(root: &Path) -> Result<Vec<PathBuf>, CliError> {
     let descriptor = root.join("package.json");
     let mut raw = Vec::new();
@@ -416,10 +436,8 @@ fn install(
     let id = id.to_owned();
     let root_base = installation_root()?;
     let local_base = local_root()?;
-    fs::create_dir_all(&root_base)
-        .map_err(|e| CliError::failure(format!("plugin_store_create_failed: {e}")))?;
-    fs::create_dir_all(&local_base)
-        .map_err(|e| CliError::failure(format!("plugin_store_create_failed: {e}")))?;
+    create_store_root(&root_base, "roaming")?;
+    create_store_root(&local_base, "local")?;
     let final_root = root_base.join(&id);
     let local = local_base.join(&id);
     // The per-ID directory is the atomic claim. Another installer cannot own
@@ -753,5 +771,30 @@ mod tests {
             safe_relative("nested/main.py").unwrap(),
             PathBuf::from("nested/main.py")
         );
+    }
+
+    #[test]
+    fn store_root_requires_an_accessible_plain_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("plain").join("plugins");
+        create_store_root(&plain, "roaming").unwrap();
+        assert!(plain.is_dir());
+
+        let file = temp.path().join("file");
+        File::create(&file).unwrap();
+        assert!(create_store_root(&file, "local").is_err());
+
+        let alias = temp.path().join("alias");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&plain, &alias);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&plain, &alias);
+        match linked {
+            Ok(()) => assert!(create_store_root(&alias, "roaming").is_err()),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("directory symlink unavailable in this test environment");
+            }
+            Err(error) => panic!("directory symlink fixture failed: {error}"),
+        }
     }
 }
