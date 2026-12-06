@@ -1100,6 +1100,49 @@ function Get-FieldVerdict {
     return 'complete'
 }
 
+function New-FieldExecutableLease {
+    [CmdletBinding()]
+    Param([Parameter(Mandatory=$true)][string]$LiteralPath,
+        [Parameter(Mandatory=$true)][string]$ExpectedSha256,
+        [Parameter(Mandatory=$true)][long]$ExpectedLength)
+    $path = [IO.Path]::GetFullPath($LiteralPath)
+    # Deny writes and renames while the installed image is launched and armed.
+    $stream = [IO.FileStream]::new($path, [IO.FileMode]::Open,
+        [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $lease = [pscustomobject]@{
+            path = $path
+            stream = $stream
+            expected_sha256 = $ExpectedSha256
+            expected_length = $ExpectedLength
+        }
+        Assert-FieldExecutableLease $lease
+        return $lease
+    } catch {
+        $stream.Dispose()
+        throw
+    }
+}
+
+function Assert-FieldExecutableLease {
+    [CmdletBinding()]
+    Param([Parameter(Mandatory=$true)]$Lease)
+    if ($Lease.stream.Length -ne $Lease.expected_length) {
+        throw 'installed executable length changed since preflight'
+    }
+    $Lease.stream.Position = 0
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [Convert]::ToHexString(
+            $sha.ComputeHash($Lease.stream))
+    } finally { $sha.Dispose() }
+    if (-not [string]::Equals($hash, $Lease.expected_sha256,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'installed executable hash changed since preflight'
+    }
+    $Lease.stream.Position = 0
+}
+
 Export-ModuleMember -Function New-FieldPipe, ConvertFrom-FieldEvent, New-FieldResult, `
     Get-FieldMsiProvenance, `
     Add-FieldEvent, Test-FieldReady, Test-FieldLiveCapture, `
@@ -1113,6 +1156,7 @@ Export-ModuleMember -Function New-FieldPipe, ConvertFrom-FieldEvent, New-FieldRe
     Invoke-FieldSocketFixture, Get-FieldVerdict, `
     Get-FieldLifecycleGrade, Get-FieldPacketGrade, `
     Start-FieldNetworkTrace, Stop-FieldNetworkTrace, `
-    Read-FieldNetworkTrace, ConvertFrom-FieldApplicationLogLine, `
+    Read-FieldNetworkTrace, New-FieldExecutableLease, `
+    Assert-FieldExecutableLease, ConvertFrom-FieldApplicationLogLine, `
     New-FieldApplicationTail, `
     Read-FieldApplicationTail

@@ -370,6 +370,7 @@ Param(
         $events = 0
         $overflow = $false
         $startedProcess = $false
+        $lease = $null
         $exitWatches = @{}
         $tail = if ($Request.application_log_path) {
             New-FieldApplicationTail $Request.application_log_path
@@ -378,6 +379,10 @@ Param(
             if ($null -ne $tail) {
                 [void](Read-FieldApplicationTail $tail)
             }
+            $lease = New-FieldExecutableLease `
+                -LiteralPath $Request.executable `
+                -ExpectedSha256 $Request.installed_sha256 `
+                -ExpectedLength $Request.installed_length
             if (-not $process.Start()) { throw 'Capture child did not start' }
             $startedProcess = $true
             $started = $process.StartTime.ToUniversalTime().ToString('o')
@@ -432,6 +437,14 @@ Param(
                             $events++
                             if ($event.event -eq 'session.armed' -and
                                 -not $process.HasExited) {
+                                Assert-FieldExecutableLease $lease
+                                $imagePath = Get-FieldProcessImagePath `
+                                    $process.Id
+                                if (-not [string]::Equals($imagePath,
+                                        $lease.path,
+                                        [StringComparison]::OrdinalIgnoreCase)) {
+                                    throw 'armed Capture child image differs from installed executable'
+                                }
                                 if ($Request.recovery_journal_path) {
                                     [void](Write-FieldOwnerJournal `
                                         -JournalPath $Request.recovery_journal_path `
@@ -445,6 +458,7 @@ Param(
                                     kind = 'ready'; pid = $process.Id
                                     created_at = $started
                                     at = $receipt.ToString('o')
+                                    installed_sha256 = $Request.installed_sha256
                                 }
                             }
                         }
@@ -581,11 +595,15 @@ Param(
             if ($null -ne $tail -and $null -ne $tail.stream) {
                 $tail.stream.Dispose()
             }
-            if ($startedProcess -and -not $process.HasExited) {
-                $process.Kill($true)
-                [void]$process.WaitForExit(5000)
+            try {
+                if ($startedProcess -and -not $process.HasExited) {
+                    $process.Kill($true)
+                    [void]$process.WaitForExit(5000)
+                }
+            } finally {
+                if ($null -ne $lease) { $lease.stream.Dispose() }
+                $process.Dispose()
             }
-            $process.Dispose()
         }
     }
 
@@ -866,6 +884,7 @@ Param(
                 allow_retry = $true
                 recovery_journal_path = $RecoveryJournalPath
                 installed_sha256 = $preflight.detail.installed_sha256
+                installed_length = $preflight.detail.installed_length
             }
             Send-FieldMessage $writer $captureRequest
             $terminal = $null
@@ -916,7 +935,9 @@ Param(
                         if (-not $result.armed -or
                             $message.pid -ne $result.capture_child.pid -or
                             $message.created_at -ne
-                            $result.capture_child.created_at) {
+                            $result.capture_child.created_at -or
+                            $message.installed_sha256 -ne
+                            $preflight.detail.installed_sha256) {
                             throw 'worker READY lacks exact live armed child'
                         }
                         if (-not (Test-FieldLiveCapture `

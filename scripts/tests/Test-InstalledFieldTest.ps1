@@ -106,7 +106,19 @@ Param(
                     target_id='1'; wait_seconds=1; duration_seconds=1
                     out=$null; application_log_path=$null
                     allow_retry=$true
+                    installed_sha256=(Get-FileHash -LiteralPath `
+                        (Get-Command pwsh).Source -Algorithm SHA256).Hash
+                    installed_length=(Get-Item -LiteralPath `
+                        (Get-Command pwsh).Source).Length
                 }
+                $wrong = $capture.Clone()
+                $wrong.installed_sha256 = '00' * 32
+                $writer.WriteLine(($wrong | ConvertTo-Json -Compress))
+                $identityFailure = Read-FieldFixturePipe $reader 5000
+                Assert-FieldFixture ($identityFailure.kind -eq 'failure' `
+                    -and $identityFailure.op -eq 'capture' -and
+                    $identityFailure.reason -match 'hash changed') `
+                    'changed installed candidate started after preflight'
                 foreach ($attempt in 1..2) {
                     $capture.allow_retry = ($attempt -eq 1)
                     $writer.WriteLine(($capture | ConvertTo-Json -Compress))
@@ -210,6 +222,39 @@ Param(
                 (Read-FieldExitWatch $selfWatch)) `
                 'live exact process was marked exited'
         } finally { $selfWatch.process.Dispose() }
+        $identityPath = [IO.Path]::GetTempFileName()
+        $identityLease = $null
+        try {
+            [IO.File]::WriteAllText($identityPath, 'candidate-a')
+            $expectedHash = (Get-FileHash -LiteralPath $identityPath `
+                -Algorithm SHA256).Hash
+            $expectedLength = (Get-Item -LiteralPath $identityPath).Length
+            [IO.File]::WriteAllText($identityPath, 'candidate-b')
+            $replaced = $false
+            try {
+                $identityLease = New-FieldExecutableLease $identityPath `
+                    $expectedHash $expectedLength
+            } catch {
+                $replaced = $_.Exception.Message -match 'hash changed'
+            }
+            Assert-FieldFixture ($replaced -and $null -eq $identityLease) `
+                'replacement between preflight and launch was accepted'
+            [IO.File]::WriteAllText($identityPath, 'candidate-a')
+            $identityLease = New-FieldExecutableLease $identityPath `
+                $expectedHash $expectedLength
+            Assert-FieldExecutableLease $identityLease
+            $writeBlocked = $false
+            try { [IO.File]::WriteAllText($identityPath, 'candidate-b') }
+            catch [IO.IOException] { $writeBlocked = $true }
+            Assert-FieldFixture $writeBlocked `
+                'installed executable lease allowed an in-place update'
+            Assert-FieldExecutableLease $identityLease
+        } finally {
+            if ($null -ne $identityLease) {
+                $identityLease.stream.Dispose()
+            }
+            [IO.File]::Delete($identityPath)
+        }
         $probeInfo = [System.Diagnostics.ProcessStartInfo]::new(
             (Get-Command pwsh).Source)
         $probeInfo.UseShellExecute = $false
@@ -224,9 +269,14 @@ Param(
         }
         $probeProcess = [System.Diagnostics.Process]::new()
         $probeProcess.StartInfo = $probeInfo
+        $probeLease = New-FieldExecutableLease $probeInfo.FileName `
+            (Get-FileHash -LiteralPath $probeInfo.FileName `
+                -Algorithm SHA256).Hash `
+            (Get-Item -LiteralPath $probeInfo.FileName).Length
         try {
             Assert-FieldFixture $probeProcess.Start() `
                 'read-only process-exit fixture did not start'
+            Assert-FieldExecutableLease $probeLease
             [void]$probeProcess.WaitForExit(5000)
             Assert-FieldFixture (-not (Test-FieldLiveCapture `
                 -ProcessId $probeProcess.Id `
@@ -245,6 +295,7 @@ Param(
                 $probeProcess.Kill($true)
                 [void]$probeProcess.WaitForExit(5000)
             }
+            $probeLease.stream.Dispose()
             $probeProcess.Dispose()
         }
         $selfProcess = [System.Diagnostics.Process]::GetCurrentProcess()

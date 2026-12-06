@@ -31,7 +31,7 @@
 - [x] T009 [US1] Check direct-runtime API compatibility and run packet conservation in `crates/fragcap/src/deep_capture/direct_runtime.rs` and `crates/fragcap/src/deep_capture/native.rs`.
 - [x] T010 [US1] Remove all nine scoped advisory ignores in `deny.toml` and `supply-chain/policy-v1.json`; update graph digests and exception expectations in `xtask/src/supply_chain.rs`.
 - [x] T011 [US1] Synchronize the selected Rust floor and pinned build consumers in `rust-toolchain.toml`, `Cargo.toml`, `.github/workflows/ci.yml`, `.github/workflows/audit.yml`, `.github/workflows/windows-integration.yml`, and `xtask/src/package_certification.rs`.
-- [ ] T012 [US1] Run locked audit and controlled direct-route matrix on the exact graph and record results in `specs/216-installed-stability/evidence.md`.
+- [x] T012 [US1] Run locked audit and controlled direct-route matrix on the exact graph and record results in `specs/216-installed-stability/evidence.md`.
 
 ## Phase 4: User Story 2 - Truthful startup and Doctor readiness (P1)
 
