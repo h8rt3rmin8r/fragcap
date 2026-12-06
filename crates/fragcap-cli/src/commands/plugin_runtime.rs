@@ -1698,12 +1698,15 @@ mod tests {
             run_id: "run-1".into(),
             url: "ws://127.0.0.1:1234".into(),
         };
-        let valid = json!({"version":1,"type":"stop","plugin_id":"sample","host_session_id":"host-1","run_id":"run-1","nonce":"secret"});
-        assert!(stop_matches(&valid, &ready, "secret"));
-        assert!(!stop_matches(&valid, &ready, "other"));
+        let nonce = control_nonce().unwrap();
+        let mut wrong_nonce = nonce.clone();
+        wrong_nonce.replace_range(0..1, if nonce.starts_with('0') { "1" } else { "0" });
+        let valid = json!({"version":1,"type":"stop","plugin_id":"sample","host_session_id":"host-1","run_id":"run-1","nonce":nonce});
+        assert!(stop_matches(&valid, &ready, &nonce));
+        assert!(!stop_matches(&valid, &ready, &wrong_nonce));
         let mut extra = valid;
         extra["unexpected"] = json!(true);
-        assert!(!stop_matches(&extra, &ready, "secret"));
+        assert!(!stop_matches(&extra, &ready, &nonce));
     }
 
     #[cfg(windows)]
