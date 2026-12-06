@@ -3058,6 +3058,11 @@ mod tests {
         let mut findings = Vec::new();
         validate_exceptions(&valid, "2026-09-05", &mut findings);
         assert!(findings.is_empty());
+        validate_exceptions(&valid, "2026-12-05", &mut findings);
+        assert!(findings
+            .iter()
+            .any(|finding| finding.contains("exception-expired: exception S130-TOOL-001")));
+        findings.clear();
 
         let wildcard = Map::from_iter([
             (
@@ -3099,6 +3104,16 @@ mod tests {
         assert!(findings
             .iter()
             .any(|finding| finding.contains("future maintenance review")));
+        findings.clear();
+        validate_maintenance(
+            item.as_object().unwrap(),
+            "2027-01-01",
+            "tool cargo-deny",
+            &mut findings,
+        );
+        assert!(findings
+            .iter()
+            .any(|finding| finding.contains("critical-review-expired: tool cargo-deny")));
     }
 
     #[test]
@@ -3403,5 +3418,9 @@ mod tests {
             .iter()
             .any(|f| f.contains("unknown field surprise")));
         assert!(findings.iter().any(|f| f.contains("exception-expired")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("exception-expired: unsafe review")));
+        assert!(findings.iter().any(|f| f.contains("unsafe-review-drift")));
     }
 }

@@ -2,7 +2,7 @@
 # automated build are identical.
 #
 # This is NOT the minimum supported version. That is workspace.package
-# rust-version in Cargo.toml, currently 1.88, and it is checked separately by
+# rust-version in Cargo.toml, currently 1.89, and it is checked separately by
 # `cargo xtask msrv`. Pinning this channel at the minimum instead would hold
 # every later slice's dependencies back to an older toolchain in exchange for a
 # claim obtainable more cheaply. See specs/001-workspace-scaffold/research.md.

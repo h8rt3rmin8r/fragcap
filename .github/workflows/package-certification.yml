@@ -50,7 +50,7 @@ jobs:
             if ($attempt -eq 3) { throw 'Pinned cargo-cyclonedx installation failed after three attempts' }
             Start-Sleep -Seconds 5
           }
-          cargo install cargo-about --locked --version 0.9.2 --features cli
+          cargo install cargo-about --locked --version 0.9.3 --features cli
           if ($LASTEXITCODE -ne 0) { throw 'Pinned cargo-about installation failed' }
           cargo install cargo-wix --locked --version 0.3.9
           if ($LASTEXITCODE -ne 0) { throw 'Pinned cargo-wix installation failed' }
