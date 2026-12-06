@@ -2849,20 +2849,10 @@ fn build_authorization_plan(
         effective_direct_route(args),
     )
     .map_err(cli_error_from_library_refusal)?;
-    let direct_component = routing.direct_socket.as_ref().map(|component| {
-        json!({
-            "target_id": component.target_id,
-            "final_role": component.final_role,
-            "tcp": component.tcp,
-            "udp": component.udp,
-            "max_flows": component.max_flows,
-            "max_packets": component.max_packets,
-            "administrator_required": component.administrator_required,
-            "component_version": component.component_version,
-            "candidate_wait_ms": 100,
-            "component_identity": "certified WinDivert 2.2.2-A x64 exact SHA-256 set",
-        })
-    });
+    let direct_component = routing
+        .direct_socket
+        .as_ref()
+        .map(direct_component_authority);
     let bypass = routing
         .bypass
         .as_ref()
@@ -3066,6 +3056,22 @@ fn build_authorization_plan(
         bypass_inputs: args.proxy_bypass.clone(),
         target_id: prepared_target.id,
     }))
+}
+
+fn direct_component_authority(component: &fragcap::deep_capture::DirectSocketComponent) -> Value {
+    json!({
+        "target_id": component.target_id,
+        "final_role": component.final_role,
+        "tcp": component.tcp,
+        "udp": component.udp,
+        "max_flows": component.max_flows,
+        "max_packets": component.max_packets,
+        "administrator_required": component.administrator_required,
+        "component_version": component.component_version,
+        "candidate_wait_ms": fragcap::deep_capture::DIRECT_CANDIDATE_DECISION_WAIT_MS,
+        "selected_retirement_grace_ms": fragcap::deep_capture::DIRECT_SELECTED_RETIRE_GRACE_MS,
+        "component_identity": "certified WinDivert 2.2.2-A x64 exact SHA-256 set",
+    })
 }
 
 fn validate_authorization_target(
@@ -7365,6 +7371,34 @@ mod tests {
             planned_route_identity(&args),
             CompatibilityRouteIdentity::SocksOnlyDirectSocketV1
         );
+    }
+
+    #[test]
+    fn direct_plan_timing_uses_the_runtime_contract_and_names_retirement_separately() {
+        let component = fragcap::deep_capture::DirectSocketComponent {
+            target_id: 7,
+            final_role: "client",
+            tcp: true,
+            udp: true,
+            max_flows: 256,
+            max_packets: 4096,
+            administrator_required: true,
+            component_version: "test-component",
+        };
+        let authority = direct_component_authority(&component);
+        assert_eq!(
+            authority["candidate_wait_ms"],
+            fragcap::deep_capture::DIRECT_CANDIDATE_DECISION_WAIT_MS
+        );
+        assert_eq!(
+            authority["selected_retirement_grace_ms"],
+            fragcap::deep_capture::DIRECT_SELECTED_RETIRE_GRACE_MS
+        );
+        assert_ne!(
+            authority["candidate_wait_ms"],
+            authority["selected_retirement_grace_ms"]
+        );
+        assert!(authority.get("physical_hold_max_ms").is_none());
     }
 
     #[test]

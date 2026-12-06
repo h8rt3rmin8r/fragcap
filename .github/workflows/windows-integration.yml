@@ -28,6 +28,20 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
+      - name: Qualify installed field-test runner without a game
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Native field-test fixture requires an elevated hosted runner'
+          }
+          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/Test-InstalledFieldTest.ps1 -NativeEtw
+          if ($LASTEXITCODE -ne 0) { throw 'Installed field-test fixture failed' }
+          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/Test-InstalledFieldOrphan.ps1 -NativeOrphan
+          if ($LASTEXITCODE -ne 0) { throw 'Installed field-test orphan fixture failed' }
+
       - name: Acquire exact signed WinDivert probe component
         shell: pwsh
         run: |
@@ -116,6 +130,22 @@ jobs:
           Copy-Item -LiteralPath target\release\fragcap.exe -Destination target\windows-integration\stage\fragcap.exe
           foreach ($name in @('WinDivert.dll', 'WinDivert64.sys', 'WinDivert-LICENSE.txt', 'WinDivert-source.zip')) {
             Copy-Item -LiteralPath (Join-Path $env:WINDIVERT_VERIFIED_ROOT $name) -Destination (Join-Path 'target\windows-integration\stage' $name)
+          }
+
+      - name: Qualify native ordinary-Capture acquisition timeout when Npcap is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wpcap = Join-Path $env:WINDIR 'System32\wpcap.dll'
+          if (-not (Test-Path -LiteralPath $wpcap -PathType Leaf)) {
+            Write-Host 'Native acquisition timeout not qualified: hosted runner has no system-loadable Npcap runtime'
+          } else {
+            $env:FRAGCAP_WINDOWS_BINARY = (Resolve-Path 'target\windows-integration\stage\fragcap.exe').Path
+            $result = & cargo run --package xtask -- test-clean --locked -p fragcap-cli --features live,socket-table,etw,direct-route --test cli_capture native_acquisition_timeout_discards_observed_loopback_packets -- --ignored --exact --nocapture --test-threads=1 2>&1
+            $result | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0 -or -not [regex]::IsMatch(($result -join "`n"), 'test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw 'Native ordinary-Capture acquisition-timeout fixture failed'
+            }
           }
 
       - name: Qualify public composite direct-route plan and cleanup

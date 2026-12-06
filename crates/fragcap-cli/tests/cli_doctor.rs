@@ -11,7 +11,7 @@ mod common;
 use fragcap_cli::doctor::action::{offered_actions, ActionKind, Capabilities, ExtcapScope};
 use fragcap_cli::doctor::{
     checks, DeepCaptureCa, DeepCaptureInputs, IfaceInfo, Inputs, LoopbackReadiness, NpcapInfo,
-    Privilege, ProxyBackendInfo, Status, StorageObservation, Subsystem,
+    PacketApiReadiness, Privilege, ProxyBackendInfo, Status, StorageObservation, Subsystem,
 };
 
 fn ready() -> Inputs {
@@ -37,6 +37,9 @@ fn ready() -> Inputs {
             loopback_supported: Some(true),
             winpcap_api_mode: true,
         }),
+        packet_api: PacketApiReadiness::Loadable {
+            module: Some(std::path::PathBuf::from("C:\\Windows\\System32\\wpcap.dll")),
+        },
         etw_available: Some(true),
         live_available: Some(true),
         socket_table_available: Some(true),
@@ -194,6 +197,7 @@ fn the_two_npcap_options_have_their_own_severities() {
     if let Some(info) = api_absent.npcap.as_mut() {
         info.winpcap_api_mode = false;
     }
+    api_absent.packet_api = PacketApiReadiness::Missing;
     let report = checks::run(&api_absent);
     let loopback = report
         .checks
@@ -324,6 +328,7 @@ fn every_failing_check_names_a_remediation() {
         loopback_supported: Some(false),
         winpcap_api_mode: false,
     });
+    inputs.packet_api = PacketApiReadiness::Missing;
     inputs.etw_available = Some(false);
     let report = checks::run(&inputs);
     let fails: Vec<_> = report

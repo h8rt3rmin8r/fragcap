@@ -1,11 +1,11 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.140-draft \
+**Version:** 0.1.141-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
-**Date:** 2026-12-04 \
+**Date:** 2026-12-06 \
 **Repository:** `github.com/h8rt3rmin8r/fragcap` \
 **License:** Apache-2.0 \
 **Supersedes:** `fragcap-v0.1.0-Spec-Outline.md`
@@ -230,6 +230,7 @@ enforcement.
 | 0.1.138-draft | 2026-11-24 | Codex | S212 reconciles the public evidence queue, adds an optional observed HTTP/1.1 head-read failure byte count, and records a bounded response to the pre-existing dependency-audit blocker under #640. Updates sections 13, 24, 26, and 27; published v0.11.2 identity remains unchanged. |
 | 0.1.139-draft | 2026-11-24 | Codex | S213 removes the site-only exception for a withdrawn advisory, retains the unfiltered full site audit, and rejects workspace, package-manifest, and repository configuration bypasses before it runs. Updates sections 24.2, 24.3, and 27.3; the separate Rust exceptions and published v0.11.2 identity remain unchanged. |
 | 0.1.140-draft | 2026-12-04 | Codex | S214 adds a generic external plugin host lifecycle with local package installation, doctor, run, exact-run stop, and truthful terminal status. Updates sections 8.7 and 28; the first supported runtime uses a separately installed local wheel and does not change the published v0.11.2 installer. |
+| 0.1.141-draft | 2026-12-06 | Codex | S216 updates sections 10.3, 17.2, 20.3, 24.3, 26.3, and 27.3 for effective packet-API readiness, passive candidate path proof, ETW handle cleanup, honest Doctor history and direct-route timing, the maintained field-test workflow, and the patched Rust graph. Source and installed evidence remain separate. |
 
 ## 2. Purpose and Problem Statement
 
@@ -1492,6 +1493,12 @@ the owned Steam root and each declared publisher intermediary. A failed final
 acquisition keeps `acquisitiontimeout` as its terminal reason in the composed
 Deep Capture result; packet, proxy, manifest, and cleanup evidence each retain
 their own observed state.
+
+Ordinary Capture applies the same query-only path and process-generation proof
+to a basename-only ETW candidate in a stored publisher chain before binding a
+declared stage. A short-lived `PROCESS_QUERY_LIMITED_INFORMATION` handle reads
+only identity. Failed, ambiguous, stale, or unavailable proof leaves the stage
+unmatched; a basename alone cannot satisfy its exact path predicate.
 
 The managed packet gate normally requires the packet's own instant to fall
 inside an ETW-derived causal process interval. A native direct route may
@@ -3211,6 +3218,12 @@ fragcap capture (--target <SELECTOR> | --id <ID> | --process <IMAGE>) [OPTIONS]
   -h, --help                 Print help
 ```
 
+An ordinary Capture invocation with neither `--out` nor `--sink` has no file
+sink and creates no packet archive or session bundle. It can still report
+observation and loss, but a field test must supply an explicit output path to
+read back captured packets. An explicit output path is not evidence of default
+output placement.
+
 `--target`, `--id`, and `--process` are mutually exclusive and exactly one
 is required. `--target` is the human selector (handle, name, or listing row
 index); `--id` addresses a stored target by its durable identifier, the
@@ -4068,6 +4081,14 @@ is not default. `fragcap doctor` verifies it and names it when it is
 missing, because the `pcap` crate links against the WinPcap-compatible
 interface.
 
+The registry option is installation metadata, not proof that this process can
+load the effective `wpcap.dll` and its required entry points. Doctor reports
+the actual load result. Ordinary live Capture checks that same result before
+opening a driver, starting ETW, or creating output. A present but unloadable
+DLL is a blocking error with the load failure reported. A process-local DLL
+search path can make an API loadable even when the default installation marker
+is absent; the effective process result governs startup.
+
 Current npcap installs loopback capture support automatically, so it is
 no longer a separate installation option to enable. fragcap still
 captures loopback traffic, but reconnaissance found it carries
@@ -4533,6 +4554,16 @@ The docs workflow explicitly fetches locked Rust dependencies before executing t
 
 S212 pins the network-backed audit workflow and governed tool record to `cargo-deny 0.21.0` and keeps the complete all-features workspace plus six isolated Rust graph audits. A pre-existing `heapless 0.8.0` advisory set reached through `smoltcp 0.12.0` has nine exact advisory-ID exceptions, restricted to that parent and expiring 2026-12-15 UTC, while `unsound = "all"` remains blocking. The bounded source review found no use of the named affected collection APIs in that enabled parent path; its owned `Vec` iterator contains Copy address and CIDR values, so the identified panicking-Drop precondition was not found there. This review does not establish general safety of `heapless`. The offline governed policy mirrors the exact exception scope and rejects drift from `deny.toml`. Locked positive audits, an offline policy pass, and negative direct-parent, expired-exception, and policy-mirror canaries qualify the exception boundary. The two isolated spike locks use patched `url 2.5.9` and `form_urlencoded 1.2.3`; the product workspace lockfile is unchanged by this repair. A due `rustls 0.23.46` maintenance review was renewed after checking the unchanged package checksum, selected features, three graph digests, Rust floor, and current audit status; this was not an independent security assessment. [#640](https://github.com/h8rt3rmin8r/fragcap/issues/640) remains open for replacement and qualification before the exception expires.
 
+S216 replaces that historical exception graph with `smoltcp 0.14.0` and
+`heapless 0.9.4`, removes all nine temporary advisory exceptions, and raises
+the declared Rust floor to 1.91.0 with the pinned build consumers. The locked
+all-feature audit remains blocking for new unsound and actionable advisories.
+The maintained installed field-test runner is a separate bounded maintainer
+tool: its no-game fixture, exact package result, native observation, and real
+installed-product result retain distinct evidence grades. A READY marker
+requires a live child and a parsed `session.armed` event; a dead child or a
+header-only record cannot claim retained packet proof.
+
 S147 used `cargo xtask guided-calibration-acceptance` to validate issue #380 against thirteen controlled criteria. S207 retires the guided command and that command-specific registry and CI gate. Ordinary Deep Capture, direct routing, protocol classification, and historical store readback remain covered by the applicable unit, integration, and Windows package tests. Controlled evidence does not claim real-game compatibility.
 
 S208 makes cleanup part of repository test acceptance. The `test-clean` runner gives one invocation a unique effective canonical temporary root, directs child temporary output there, inventories only that exact root, and succeeds only when Cargo tests pass and the root is absent after fallible close. Fixture owners separately close unique Deep Capture bundles, CLI stores and session directories, skills test output, and technology test trees after success or assertion failure. A residual, cleanup error, or interrupted owner remains a distinct failed or unresolved result with exact path evidence; read-only `test-clean-inspect` does not authorize deletion. CI, platform, and Windows integration test steps use the runner. This synthetic test isolation does not establish installed-product default storage, field compatibility, or native recovery completion.
@@ -4916,6 +4947,16 @@ New Windows ownership and maintenance mutexes use a global namespace across desk
 Collection byte/file totals describe removed bundle contents; exact owner-registry retirement outcomes are separate. Registry metadata and retained external transaction bytes are excluded from those content totals. Terminal failed artifact production is collectible only after writing has ended and every external obligation is settled. Manifest and sidecar retention promises must agree.
 
 Routine collection preserves every session root container, including those made empty. Only separately requested `--purge-empty` can remove proven eligible exact empty containers. External terminal retirement records preserve empty-container ownership after content and obsolete owner-record retirement; new unknown files or replacements refuse. Read-only Doctor recognizes empty history without false malformed findings and reserves actionable finding capacity independently from healthy history. Enumeration and population limits remain visible. Controlled temporary-root tests establish source behavior without deletion of owner bundles, games or real trust changes.
+
+S216 keeps the healthy-history display cap at 200 entries plus a truncation
+marker, but that marker alone is a warning rather than a Deep Capture
+readiness failure. Actionable finding overflow, scan limitations, and unknown
+or unresolved ownership still block. The prelaunch recovery gate reads the
+underlying ownership state rather than treating a display limit as authority.
+The direct-route authorization plan reports the runtime's nominal 40 ms
+candidate decision wait separately from its 100 ms selected retirement grace.
+Actual packet hold duration requires measured route evidence; neither plan
+value claims a physical maximum.
 
 Historical v0.10.6/S170 shipped bounded read-only permission inspection and digest-authorized pinned historical repair, including provenance, inactive-owner and population checks. The full implementation and acceptance record remains in specs/170-initiating-user-bundle-access/ and that release's changelog. The S173 contract published in v0.10.7 retires both historical commands, their facade API and exclusive machinery after the owner recovered the affected output. v0.10.7 rejects those verbs and gives unresolved access status with normal Windows permission-administration guidance. It does not automatically change historical permissions. New-output protection and post-reconciliation access verification remain, as do explicit authenticated different-account authorization, collection, sensitive cleanup and Doctor recovery/retention including supported legacy bundles. Retirement changes neither evidence bytes nor retention/cleanup obligations.
 
@@ -5351,6 +5392,8 @@ The subsequent observed socket-epoch repair prevents a selected tuple from silen
 S212 (`specs/212-evidence-diagnostic-reconciliation`) follows the published v0.11.2 baseline. It reconciles the active Deep Capture epic and affected public issues against completed comparisons, independently actionable defects, and the constitution's controlled implementation gates. The obsolete composite #594 gate and completed comparison #635 close as tracker work without retroactively claiming the unverified physical matrix; #636 narrows to the bounded HTTP-head count, while #617's generic relay work remains independent. That count passes through the existing connection diagnostic and native lifecycle stream. Terminal diagnostics JSON projects it separately; the bundle debug report includes only sanitized, counted failures read from the native stream. Neither projection retains partial content or changes routing, TLS policy, or cleanup. A 20-file disposable-source ledger distinguishes six extracted diagnostic files and one newly authored bundle-report source file from unshipped experiments. Seven separately attributed CI repair files pin the hosted and governed dependency audit, validate a temporary nine-advisory exception against one reviewed parent and expiry, update maintainer guidance, and patch two isolated spike locks. #640 remains open for dependency replacement. Controlled source and same-record artifact readback tests qualify the additive diagnostic, and exception-qualified audits qualify only the finite CI repair; no installed-target outcome or broader relay repair is claimed.
 
 S213 (`specs/213-site-advisory-withdrawal`) removes the site-only exception for GHSA-fc5q-39xc-vjpf after GitHub withdrew it on 2026-11-18 because it is not a security issue. The previous CVE ignore, exception record, and exception-specific gate no longer qualify a green site audit. Offline and hosted gates reject top-level site workspace audit bypass settings, package-manifest `pnpm.auditConfig`, and repository `.npmrc` files. The hosted audit step also refuses pnpm/npm configuration environment variables and uses a new empty home and XDG configuration directory before the unchanged full-graph audit. The locked `picomatch` version remains unchanged solely on this disposition; no broader input-runtime guarantee follows from withdrawal. Historical v0.11.2 exception evidence remains true for its publication time, and #640's separate Rust exception remains open.
+
+S216 (`specs/216-installed-stability`) replaces the expiring `smoltcp 0.12` and `heapless 0.8` graph, removes nine scoped advisory exceptions, and aligns the declared Rust floor and hosted checks. Ordinary Capture and Doctor share effective Npcap API loadability, while healthy-history display truncation no longer blocks Deep Capture readiness. A stored publisher chain may bind a basename-only passive start only after query-only exact path and generation proof. An ETW consumer spawn failure closes its opened trace. The direct-route authorization plan names the runtime's nominal 40 ms candidate decision wait separately from the 100 ms selected retirement grace; neither number claims a measured physical hold maximum. A maintained hidden field-test runner distinguishes source, package, native, and installed observations, with optional exact output paths and no invented default Capture packet file. Controlled evidence does not establish universal installed-game behavior.
 
 ### 27.4 Critical Path
 
@@ -5865,7 +5908,7 @@ Established before any session, and applicable to both.
 
 | Property | Finding |
 | --- | --- |
-| Capture driver options | Both options required by section 20.3 are readable from the registry as `WinPcapCompatible` and the presence of a loopback device in the interface list. `fragcap doctor` can verify them without opening a handle. |
+| Capture driver options | The registry records `WinPcapCompatible` installation metadata, while the interface list records loopback presence. Current Doctor additionally loads the effective WinPcap-compatible API in its own process and checks required entry points; neither registry presence nor a DLL filename alone proves runtime loadability. |
 | Privilege for capture | **Not required** when the driver is installed permitting non-administrator access. Section 19.5 overstates this: only the process telemetry source requires elevation, and an unprivileged fallback exists for it. |
 | Socket table, remote endpoint | The UDP table carries no remote endpoint. UDP attribution keys on the local endpoint. See section 8.4. |
 | Socket table, creation time | The TCP table exposes a socket creation timestamp, so attribution can be back-dated to socket creation rather than to first observation. This narrows the section 11.3 race window to sockets that both open and close within one interval. |

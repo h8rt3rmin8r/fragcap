@@ -53,6 +53,13 @@ mod session;
 mod windivert;
 mod windivert_component;
 
+/// Nominal deadline for deciding whether an unknown-owner packet is selected.
+/// Queue scheduling and reinjection add physical hold time beyond this value.
+pub const DIRECT_CANDIDATE_DECISION_WAIT_MS: u64 = 40;
+
+/// Separate grace for a selected route after its socket close is observed.
+pub const DIRECT_SELECTED_RETIRE_GRACE_MS: u64 = 100;
+
 pub use access::*;
 pub use adapters::*;
 pub use application::*;

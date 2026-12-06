@@ -518,6 +518,220 @@ fn an_acquisition_timeout_with_no_target_captures_nothing_and_exits_one() {
     assert!(err.contains("acquisition-timeout"), "{err}");
 }
 
+#[test]
+fn acquisition_timeout_reconciles_machine_counters_and_never_promotes_header_only_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("unacquired.fcapng");
+    let args: Vec<String> = vec![
+        "capture".into(),
+        "--process".into(),
+        "game.exe".into(),
+        "--replay-source".into(),
+        fixture("udp-gameplay.pcap"),
+        "--attr-script".into(),
+        fixture("udp-gameplay.script"),
+        "--local-addr".into(),
+        "192.0.2.10".into(),
+        "--wait".into(),
+        "30s".into(),
+        "--json".into(),
+        "--out".into(),
+        output.to_string_lossy().into_owned(),
+    ];
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, _out, events) = common::run(&refs);
+    assert_eq!(code, 1, "an unacquired target must fail: {events}");
+
+    let complete: serde_json::Value = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "session.complete")
+        .expect("failed acquisition still emits a machine-readable summary");
+    assert_eq!(complete["acquired"], false, "{complete}");
+    assert_eq!(complete["stop_reason"], "acquisition-timeout", "{complete}");
+    for field in [
+        "packets",
+        "attributed",
+        "dropped",
+        "watching_discarded",
+        "discarded_out_of_window",
+        "scope_discarded",
+        "scope_unresolved_discarded",
+        "direction_discarded",
+        "direction_unknown_discarded",
+    ] {
+        assert_eq!(complete[field], 0, "{field} must reconcile: {complete}");
+    }
+    if output.exists() {
+        let bytes = fs::read(&output).expect("the requested output is readable");
+        assert_eq!(pcapng_epb_count(&bytes), 0, "no packet may be retained");
+    }
+}
+
+/// Run only on an elevated Windows host with the Npcap runtime and loopback
+/// adapter installed. This exercises the ordinary native Npcap + ETW path,
+/// which the offline timeout fixture above cannot establish.
+#[cfg(all(windows, feature = "live", feature = "etw"))]
+#[test]
+#[ignore = "requires an elevated Windows host with installed Npcap loopback capture"]
+fn native_acquisition_timeout_discards_observed_loopback_packets() {
+    use std::io::{BufRead, BufReader};
+    use std::net::UdpSocket;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("unacquired-native.fcapng");
+    let binary = std::env::var_os("FRAGCAP_WINDOWS_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fragcap")));
+    let mut child = OwnedChild(
+        Command::new(binary)
+            .args([
+                "capture",
+                "--process",
+                "fragcap-s216-absent-target.exe",
+                "--wait",
+                "6s",
+                "--duration",
+                "8s",
+                "--loopback",
+                "--json",
+                "--out",
+            ])
+            .arg(&output)
+            .env("FRAGCAP_STORAGE_ROOT", dir.path().join("storage"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .expect("start hidden native capture child"),
+    );
+    let stderr = child.0.stderr.take().expect("redirected machine events");
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            tx.send(line.expect("read capture event line"))
+                .expect("fixture receives capture event lines");
+        }
+    });
+    let mut lines = Vec::new();
+    let arm_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = arm_deadline.saturating_duration_since(Instant::now());
+        let line = rx.recv_timeout(remaining).unwrap_or_else(|err| {
+            panic!(
+                "native source did not arm ({err:?}); stderr: {}",
+                lines.join("\n")
+            )
+        });
+        let armed = serde_json::from_str::<serde_json::Value>(&line)
+            .is_ok_and(|event| event["event"] == "session.armed");
+        lines.push(line);
+        if armed {
+            break;
+        }
+    }
+
+    // Send only after the native source and ETW watcher report that they are
+    // armed. This removes process-start timing as a reason for an empty trace.
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind fixture loopback socket");
+    socket.set_nonblocking(true).unwrap();
+    let address = socket.local_addr().unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        socket
+            .send_to(b"fragcap-s216-native-timeout", address)
+            .expect("send finite loopback fixture");
+        let mut received = [0u8; 64];
+        let _ = socket.recv_from(&mut received);
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    let exit = loop {
+        if let Some(status) = child.0.try_wait().expect("query native capture child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < stop_deadline,
+            "native capture exceeded bound"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    reader.join().expect("collect machine events");
+    lines.extend(rx.try_iter());
+    let events = lines.join("\n");
+    assert_eq!(
+        exit.code(),
+        Some(1),
+        "native missing target must fail: {events}"
+    );
+    let records = lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|event| event["event"] == "session.armed")
+            .count(),
+        1,
+        "native source and watcher must arm: {events}"
+    );
+    let complete = records
+        .iter()
+        .find(|event| event["event"] == "session.complete")
+        .expect("native timeout reports final counters");
+    assert_eq!(complete["acquired"], false, "{complete}");
+    assert_eq!(complete["stop_reason"], "acquisition-timeout", "{complete}");
+    let count = |name: &str| complete[name].as_u64().expect("numeric terminal counter");
+    let captured = count("packets");
+    assert!(
+        captured > 0,
+        "native Npcap must observe fixture traffic: {complete}"
+    );
+    assert!(
+        count("watching_discarded") > 0,
+        "unacquired traffic must be counted as watching discards: {complete}"
+    );
+    let omitted = [
+        "dropped",
+        "watching_discarded",
+        "discarded_out_of_window",
+        "scope_discarded",
+        "scope_unresolved_discarded",
+        "direction_discarded",
+        "direction_unknown_discarded",
+    ]
+    .iter()
+    .map(|name| count(name))
+    .sum::<u64>();
+    assert_eq!(captured, omitted, "every native packet is accounted for");
+    let bytes = fs::read(&output).expect("native output is readable");
+    assert!(is_valid_pcapng(&bytes), "native output has a pcapng header");
+    assert_eq!(pcapng_epb_count(&bytes), 0, "no packet was retained");
+    println!(
+        "native acquisition timeout: acquired=false, stop_reason=acquisition-timeout, packets={captured}, watching_discarded={}, retained_epbs=0",
+        count("watching_discarded")
+    );
+}
+
 // Slice S16, US1. The first four bytes of a pcapng stream are the Section Header
 // Block magic in little-endian, so a dump that starts with them is a real file.
 fn is_valid_pcapng(bytes: &[u8]) -> bool {

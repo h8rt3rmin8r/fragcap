@@ -383,6 +383,7 @@ mod tests {
             subsystem: Subsystem::Native,
             privilege: Privilege::NotElevated,
             npcap: None,
+            packet_api: PacketApiReadiness::NotBuilt,
             etw_available: None,
             live_available: None,
             socket_table_available: None,

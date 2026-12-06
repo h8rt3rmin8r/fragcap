@@ -158,10 +158,17 @@ jobs:
           Copy-Item -LiteralPath target/release/catalog.db -Destination dist/catalog.db
           Get-ChildItem -LiteralPath dist -File | Where-Object { $_.Extension -in '.zip','.msi','.db' } | ForEach-Object { $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); [System.IO.File]::WriteAllText("$($_.FullName).sha256", "$hash  $($_.Name)`n", [System.Text.UTF8Encoding]::new($false)) }
 
+      - name: Select Python for generic installed plugin smoke
+        id: plugin-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
       - name: Certify final bytes and lifecycle
         shell: pwsh
         run: |
-          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/Test-PackageCertification.ps1 -ArtifactDirectory dist -PredecessorPath "$env:RUNNER_TEMP\fragcap-0.8.0-x86_64.msi" -ReportPath target/package-certification/report.json -RequireInstallationCa -Confirm:$false
+          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/Test-PackageCertification.ps1 -ArtifactDirectory dist -PredecessorPath "$env:RUNNER_TEMP\fragcap-0.8.0-x86_64.msi" -ReportPath target/package-certification/report.json -RequireInstallationCa -PluginSmokePython '${{ steps.plugin-python.outputs.python-path }}' -Confirm:$false
           if ($LASTEXITCODE -ne 0) { throw "Package certification exited $LASTEXITCODE" }
           cargo xtask package-certification validate-report target/package-certification/report.json dist
 

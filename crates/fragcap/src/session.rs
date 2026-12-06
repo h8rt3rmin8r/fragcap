@@ -332,9 +332,8 @@ pub struct CaptureSession {
     pending_nonservice: Vec<String>,
     /// Count of bound non-service processes still live.
     live_nonservice: u64,
-    /// Whether an allowed terminal stage has not yet bound exactly once. An
-    /// acquisition timeout remains active while this is true, even after a
-    /// launcher or intermediate stage begins capture.
+    /// Whether a selected terminal stage has not yet bound exactly once. An
+    /// acquisition timeout remains active while this is true.
     pending_terminal: bool,
     /// The predecessor whose exact owned descendants may supply a replacement
     /// terminal client. None outside the managed provisional handoff state.
@@ -342,12 +341,10 @@ pub struct CaptureSession {
     /// The current verified terminal client's observation clock origin.
     /// Cleared during a proven handoff so a successor receives its full bound.
     observation_started_at: Option<Timestamp>,
-    /// The roles the run was scoped to with `--roles` (specification FR-011b).
-    /// `None` means unscoped: every stage triggers and is captured. `Some` means
-    /// only a stage whose role is in the set may bind, so a stage outside it
-    /// never becomes pending, never stamps, and never influences the stop
-    /// conditions, exactly as if it were not in the profile.
-    allowed_roles: Option<Vec<String>>,
+    /// Stages needed to establish process identity. Exact stored chains also
+    /// bind the ancestors of selected roles. Packet retention still uses the
+    /// original `SessionConfig::allowed_roles` set in the write gate.
+    binding_roles: Option<Vec<String>>,
     owned_platform_root: Option<OwnedPlatformRoot>,
     fallback_client_root: Option<OwnedPlatformRoot>,
     /// A bounded read-only setup observation can keep folding candidate exits
@@ -365,19 +362,20 @@ impl CaptureSession {
     /// A new session scoped to a set of roles, per specification FR-011b.
     ///
     /// `allowed_roles` of `None` is the unscoped session [`new`](Self::new)
-    /// builds. `Some` restricts the run to those roles: a stage whose role is
-    /// not in the set is treated as if it were absent from the profile. It never
-    /// enters the pending set, so it never gates acquisition or
-    /// `AllProcessesExited`; it never binds in
-    /// [`match_and_bind`](Self::match_and_bind), so it never stamps a role or
-    /// stage and a terminal one outside the set never stops the run. This keeps
-    /// existing callers working: `new` delegates here with no restriction.
+    /// builds. An ordinary profile binds only selected roles. An exact stored
+    /// chain also binds the selected roles' declared ancestors so a scoped
+    /// terminal can prove ancestry. The write gate retains only selected roles.
     pub fn new_scoped(
         profile: Profile,
         config: SessionConfig,
         allowed_roles: Option<Vec<String>>,
     ) -> Self {
-        let allowed = |role: &str| role_in(&allowed_roles, role);
+        let binding_roles = if config.exact_stage_ownership {
+            ancestor_binding_roles(&profile, allowed_roles)
+        } else {
+            allowed_roles
+        };
+        let allowed = |role: &str| role_in(&binding_roles, role);
         let pending_nonservice = profile
             .stages()
             .iter()
@@ -405,7 +403,7 @@ impl CaptureSession {
             pending_terminal,
             provisional_client: None,
             observation_started_at: None,
-            allowed_roles,
+            binding_roles,
             owned_platform_root: None,
             fallback_client_root: None,
             observe_until_explicit_stop: false,
@@ -516,9 +514,30 @@ impl CaptureSession {
         self.on_process_event_with_verified_path(event, None);
     }
 
-    /// Fold an event with a separately verified executable path from the
-    /// managed event-to-process join. Ordinary Capture passes no path and
-    /// retains its original passive matching behavior.
+    /// Whether a basename-only live start could match a declared path-bound
+    /// stage. Callers use this before a narrow, query-only path observation;
+    /// an arbitrary process name never triggers a process handle.
+    pub fn needs_verified_start_path(&self, event: &ProcessEvent) -> bool {
+        let ProcessEvent::Started { image, .. } = event else {
+            return false;
+        };
+        if image.contains(['\\', '/']) {
+            return false;
+        }
+        self.profile.stages().iter().any(|stage| {
+            role_in(&self.binding_roles, stage.role())
+                && (stage.predicates().path_contains().is_some()
+                    || stage.predicates().path_regex().is_some())
+                && stage
+                    .predicates()
+                    .exe()
+                    .is_some_and(|pattern| pattern.matches(image))
+        })
+    }
+
+    /// Fold an event with a separately verified executable path. The producer
+    /// must prove the observed process generation before supplying this value;
+    /// neither managed nor ordinary Capture may promote an ETW basename alone.
     pub fn on_process_event_with_verified_path(
         &mut self,
         event: ProcessEvent,
@@ -682,11 +701,12 @@ impl CaptureSession {
         self.state
     }
 
-    /// Whether the exact terminal client has acquired the managed packet window.
-    /// Ordinary Capture continues to use its first non-service stage.
+    /// Whether the selected terminal client has acquired an exact-chain packet
+    /// window. Ordinary profiles continue to use their first non-service stage.
     pub fn acquired(&self) -> bool {
         self.state == SessionState::Capturing
-            && (!self.config.managed_client_handoff || !self.pending_terminal)
+            && (!(self.config.managed_client_handoff || self.config.exact_stage_ownership)
+                || !self.pending_terminal)
     }
 
     /// The session's accounting.
@@ -789,7 +809,7 @@ impl CaptureSession {
                 && self.owns_platform_client()
                 && self.profile.stages().iter().any(|stage| {
                     stage.is_terminal()
-                        && role_in(&self.allowed_roles, stage.role())
+                        && role_in(&self.binding_roles, stage.role())
                         && stage.predicates().descends_from() == Some("platform")
                         && stage_identity_holds(stage, &self.tree, id)
                 })
@@ -798,10 +818,10 @@ impl CaptureSession {
             }
             return;
         };
-        // A stage outside the scoped role set is treated as if it were not in
-        // the profile: no bind, so no stamp, no live count, and no stop
-        // condition (specification FR-011b).
-        if !role_in(&self.allowed_roles, &role) {
+        // A stage outside the identity set cannot bind. Exact-chain ancestors
+        // may bind for identity while the write gate still excludes their
+        // packets when they were not selected by `--roles`.
+        if !role_in(&self.binding_roles, &role) {
             return;
         }
         if self.config.managed_client_handoff && terminal {
@@ -870,6 +890,7 @@ impl CaptureSession {
             if !service
                 && self.state == SessionState::Watching
                 && (!self.config.managed_client_handoff || terminal)
+                && (!self.config.exact_stage_ownership || !self.pending_terminal)
             {
                 self.state = SessionState::Capturing;
             }
@@ -1029,6 +1050,28 @@ fn role_in(allowed: &Option<Vec<String>>, role: &str) -> bool {
     allowed
         .as_ref()
         .is_none_or(|set| set.iter().any(|r| r == role))
+}
+
+/// Include only declared ancestors needed to prove a selected exact stage's
+/// `descends_from` predicate. This does not widen packet retention: the write
+/// gate reads the original selected roles from `SessionConfig`.
+fn ancestor_binding_roles(profile: &Profile, selected: Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut roles = selected?;
+    let mut index = 0;
+    while index < roles.len() {
+        let parent = profile
+            .stages()
+            .iter()
+            .find(|stage| stage.role() == roles[index])
+            .and_then(|stage| stage.predicates().descends_from());
+        if let Some(parent) = parent {
+            if !roles.iter().any(|role| role == parent) {
+                roles.push(parent.to_string());
+            }
+        }
+        index += 1;
+    }
+    Some(roles)
 }
 
 /// Order snapshot records so a parent precedes its children.
@@ -2569,17 +2612,14 @@ mod gate_tests {
     // makes the run's roles line true of the file rather than only of which
     // stages trigger acquisition (issue #184).
     //
-    // This asserts the gate's own contract, not the whole system's behavior, and
-    // the difference matters. `CaptureSession::match_and_bind` already refuses to
-    // bind a stage outside the role set, so in a real run a launcher packet never
-    // carries a stamp and is rejected by the `bound` test rather than by this
-    // one. The packet below is stamped directly to reach the role test at all.
+    // This asserts the gate's own contract. Ordinary authored profiles do not
+    // bind excluded stages, but exact stored chains may bind an excluded
+    // ancestor to prove the selected client's identity. Its packets must still
+    // be rejected here, even when they carry a valid stage stamp.
     //
-    // That coupling is why `--scope profile` was removed in review of PR #191:
-    // it promised to retain "anything the profile binds regardless of --roles",
-    // and since a stamped packet's role is always inside the set, it could never
-    // admit anything `target` did not. A flag value that cannot differ from the
-    // default is a distinction the interface claims and the system cannot make.
+    // `--scope profile` was removed in review of PR #191. The selected-role
+    // gate remains the retention authority even when identity binding needs
+    // more stages than the selected packet roles.
     #[test]
     fn a_narrowed_role_set_scopes_retention_under_target() {
         let (target_gate, target_handle, _rx) = gate(SessionConfig {

@@ -25,6 +25,8 @@
 //! in the ordinary check set on every machine rather than only where the
 //! feature is on.
 
+#[cfg(any(test, all(windows, feature = "etw")))]
+pub mod path;
 pub mod record;
 
 #[cfg(all(windows, feature = "etw"))]

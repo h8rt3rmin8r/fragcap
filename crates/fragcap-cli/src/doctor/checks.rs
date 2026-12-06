@@ -239,18 +239,41 @@ fn socket_table_backend(inputs: &Inputs) -> Check {
 }
 
 fn winpcap_api(inputs: &Inputs) -> Check {
-    match &inputs.npcap {
-        None => Check::skip(DRIVER, "winpcap api mode", "npcap is not installed"),
-        Some(info) if info.winpcap_api_mode => {
-            Check::ok(DRIVER, "winpcap api mode", "WinPcap API compatible")
-        }
-        Some(_) => Check::fail_action(
+    match &inputs.packet_api {
+        super::PacketApiReadiness::NotBuilt => Check::skip(
             DRIVER,
             "winpcap api mode",
-            "WinPcap API compatibility mode is not installed",
+            "the live packet backend is not built into this binary",
+        ),
+        super::PacketApiReadiness::Loadable { module } => Check::ok(
+            DRIVER,
+            "winpcap api mode",
+            module.as_ref().map_or_else(
+                || "effective WinPcap-compatible packet API loaded".to_string(),
+                |path| {
+                    format!(
+                        "effective WinPcap-compatible packet API loaded from {}",
+                        path.display()
+                    )
+                },
+            ),
+        ),
+        super::PacketApiReadiness::Missing if inputs.npcap.is_none() => {
+            Check::skip(DRIVER, "winpcap api mode", "npcap is not installed")
+        }
+        super::PacketApiReadiness::Missing => Check::fail_action(
+            DRIVER,
+            "winpcap api mode",
+            "the effective WinPcap-compatible packet API is missing",
             "reinstall npcap with the \"Install Npcap in WinPcap API-compatible Mode\" option \
              enabled",
             Action::new(ActionKind::RelaunchNpcapInstaller),
+        ),
+        super::PacketApiReadiness::Unloadable(reason) => Check::fail(
+            DRIVER,
+            "winpcap api mode",
+            format!("the effective WinPcap-compatible packet API is unloadable: {reason}"),
+            "inspect the packet API load error and repair the Npcap installation before capture",
         ),
     }
 }
@@ -603,15 +626,27 @@ pub(crate) fn deep_capture(inputs: &Inputs) -> Vec<Check> {
 
 fn native_residue_checks(inventory: &super::residue::NativeResidueInventory) -> Vec<Check> {
     let mut checks = Vec::new();
-    if !inventory.limitations.is_empty() {
+    let (history_limits, readiness_limits): (Vec<&str>, Vec<&str>) = inventory
+        .limitations
+        .iter()
+        .map(String::as_str)
+        .partition(|limit| limit.starts_with("history-finding-limit"));
+    if !readiness_limits.is_empty() {
         checks.push(Check::fail(
             DEEP_CAPTURE,
             "native inventory",
-            format!(
-                "inventory is incomplete: {}",
-                inventory.limitations.to_vec().join("; ")
-            ),
+            format!("inventory is incomplete: {}", readiness_limits.join("; ")),
             "resolve the reported inventory limitations before Deep Capture",
+        ));
+    }
+    if !history_limits.is_empty() {
+        checks.push(Check::warn(
+            DEEP_CAPTURE,
+            "native inventory history",
+            format!(
+                "retained historical resource detail is truncated: {}",
+                history_limits.join("; ")
+            ),
         ));
     }
     if inventory.findings.is_empty() {
@@ -821,7 +856,8 @@ fn loopback_check(
 mod tests {
     use super::*;
     use crate::doctor::{
-        DeepCaptureInputs, IfaceInfo, LoopbackReadiness, NpcapInfo, ProxyBackendInfo, Status,
+        DeepCaptureInputs, IfaceInfo, LoopbackReadiness, NpcapInfo, PacketApiReadiness,
+        ProxyBackendInfo, Status,
     };
     use crate::exit::Exit;
 
@@ -848,6 +884,9 @@ mod tests {
                 loopback_supported: Some(true),
                 winpcap_api_mode: true,
             }),
+            packet_api: PacketApiReadiness::Loadable {
+                module: Some(std::path::PathBuf::from("C:\\Windows\\System32\\wpcap.dll")),
+            },
             etw_available: Some(true),
             live_available: Some(true),
             socket_table_available: Some(true),
@@ -898,6 +937,7 @@ mod tests {
     fn absent_npcap_fails_and_skips_its_options() {
         let mut inputs = ready_inputs();
         inputs.npcap = None;
+        inputs.packet_api = PacketApiReadiness::Missing;
         let report = run(&inputs);
         assert_eq!(report.exit(), Exit::FAILURE);
         assert_eq!(npcap(&inputs).status, Status::Fail);
@@ -931,9 +971,40 @@ mod tests {
         if let Some(info) = inputs.npcap.as_mut() {
             info.winpcap_api_mode = false;
         }
+        inputs.packet_api = PacketApiReadiness::Missing;
         assert_eq!(winpcap_api(&inputs).status, Status::Fail);
         assert_eq!(loopback(&inputs).status, Status::Ok);
         assert_eq!(run(&inputs).exit(), Exit::FAILURE);
+    }
+
+    #[test]
+    fn doctor_classifies_the_same_effective_packet_api_states_as_capture() {
+        let mut inputs = ready_inputs();
+        inputs.packet_api = PacketApiReadiness::Unloadable("missing packet dependency".into());
+        let broken = winpcap_api(&inputs);
+        assert_eq!(broken.status, Status::Fail);
+        assert!(broken.detail.contains("missing packet dependency"));
+        assert!(!run(&inputs).capture_ready());
+
+        inputs.packet_api = PacketApiReadiness::Missing;
+        let absent = winpcap_api(&inputs);
+        assert_eq!(absent.status, Status::Fail);
+        assert!(absent.detail.contains("missing"));
+
+        // An explicit child DLL search path can make the API loadable even
+        // when the System32 installation marker is absent. The effective
+        // load result governs this process's readiness; the marker remains
+        // separate installation metadata.
+        inputs.npcap.as_mut().unwrap().winpcap_api_mode = false;
+        inputs.packet_api = PacketApiReadiness::Loadable {
+            module: Some(std::path::PathBuf::from(
+                "C:\\Windows\\System32\\Npcap\\wpcap.dll",
+            )),
+        };
+        let loadable = winpcap_api(&inputs);
+        assert_eq!(loadable.status, Status::Ok);
+        assert!(loadable.detail.contains("Npcap"));
+        assert!(run(&inputs).capture_ready());
     }
 
     #[test]
@@ -990,6 +1061,7 @@ mod tests {
             loopback_supported: Some(false),
             winpcap_api_mode: false,
         });
+        inputs.packet_api = PacketApiReadiness::Missing;
         inputs.privilege = Privilege::Elevated;
         inputs.etw_available = Some(false);
         let report = run(&inputs);
@@ -1325,6 +1397,88 @@ mod tests {
             .unwrap()
             .contains("review and confirm cleanup"));
         assert!(check.native_resource.as_ref().unwrap().recovery_eligible);
+    }
+
+    #[test]
+    fn historical_display_cap_does_not_block_readiness_or_hide_actionable_limits() {
+        use crate::doctor::residue::{NativeResidueInventory, ResidueHealth, ResourceFinding};
+
+        let history = (0..200)
+            .map(|index| ResourceFinding {
+                session_id: format!("completed-{index}"),
+                bundle: std::path::PathBuf::from("completed"),
+                resource_id: "terminal".into(),
+                kind: "proxy".into(),
+                state: "released".into(),
+                health: ResidueHealth::Healthy,
+                recoverable: false,
+                ownership_authority: "resource-journal".into(),
+                detail: "terminal".into(),
+            })
+            .collect::<Vec<_>>();
+        let at_limit = NativeResidueInventory {
+            findings: history.clone(),
+            limitations: Vec::new(),
+        };
+        let at_limit_report = crate::doctor::Report {
+            checks: native_residue_checks(&at_limit),
+        };
+        assert!(at_limit_report.deep_capture_ready());
+        assert!(!at_limit_report
+            .checks
+            .iter()
+            .any(|check| check.name == "native inventory history"));
+
+        let truncated = NativeResidueInventory {
+            findings: history,
+            limitations: vec![
+                "history-finding-limit: additional historical resource findings omitted".into(),
+            ],
+        };
+        let report = crate::doctor::Report {
+            checks: native_residue_checks(&truncated),
+        };
+        assert!(report.deep_capture_ready());
+        assert!(report.ready());
+        assert_eq!(report.exit(), crate::exit::Exit::SUCCESS);
+        let history_check = report
+            .checks
+            .iter()
+            .find(|check| check.name == "native inventory history")
+            .unwrap();
+        assert_eq!(history_check.status, Status::Warn);
+        assert!(history_check.action.is_none());
+        assert!(report
+            .render_human()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("historical resource detail is truncated"));
+        assert!(report
+            .render_json()
+            .contains("\"name\":\"native inventory history\""));
+        assert!(report
+            .render_json()
+            .contains("\"mode\":\"deep_capture\",\"ready\":true"));
+
+        for actionable_limit in [
+            "finding-limit: additional actionable resource findings omitted",
+            "scan-entry-limit: additional entries omitted",
+        ] {
+            let mut mixed = truncated.clone();
+            mixed.limitations.push(actionable_limit.into());
+            let mixed_report = crate::doctor::Report {
+                checks: native_residue_checks(&mixed),
+            };
+            assert!(!mixed_report.deep_capture_ready());
+            assert!(mixed_report
+                .checks
+                .iter()
+                .any(|check| check.name == "native inventory" && check.status == Status::Fail));
+            assert!(mixed_report
+                .render_json()
+                .contains("\"mode\":\"deep_capture\",\"ready\":false"));
+        }
     }
 
     #[test]

@@ -28,6 +28,9 @@
 .PARAMETER RequireInstallationCa
     Qualify S185 installation CA behavior for newly built candidates. Historical published-package replay omits this switch and retains its original contract.
 
+.PARAMETER PluginSmokePython
+    Exact Python 3.12+ executable for the generic installed-MSI plugin CLI smoke. Required with RequireInstallationCa. The disposable protocol peer is a test fixture, not the separately maintained shared host.
+
 .PARAMETER Quiet
     Suppress informational, success, and debug output while preserving warnings and errors. Alias: q
 
@@ -75,6 +78,9 @@ Param(
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Switch]$RequireInstallationCa,
+
+    [Parameter(Mandatory=$false,ParameterSetName='Default')]
+    [string]$PluginSmokePython = '',
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias("q")]
@@ -798,6 +804,8 @@ Param(
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         $principal = [Security.Principal.WindowsPrincipal]::new($identity)
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-ShruggieLog 'Package certification requires an administrator runner.' -Level Error -Source Preflight; exit 2 }
+        if ($RequireInstallationCa -and [string]::IsNullOrWhiteSpace($PluginSmokePython)) { throw 'new candidate certification requires an exact Python path for installed plugin smoke' }
+        $pluginPython = if ([string]::IsNullOrWhiteSpace($PluginSmokePython)) { $null } else { Resolve-FullLiteralPath -Value $PluginSmokePython }
         $artifactRoot = Resolve-FullLiteralPath -Value $ArtifactDirectory
         $predecessor = Resolve-FullLiteralPath -Value $PredecessorPath
         $contractFile = Resolve-FullLiteralPath -Value $ContractPath
@@ -958,6 +966,14 @@ Param(
         $lifecycle.Add([pscustomobject]@{ id = 'clean-install'; terminal = 'passed'; cleanup = 'reconciled'; elapsed_seconds = [int]$clean.ElapsedSeconds; complete = $true })
         $installedExecutable = Join-Path $installDirectory 'fragcap.exe'
         $installedSmoke = Invoke-ControlledSmoke -Surface 'installed' -Executable $installedExecutable -ScratchRoot $scratch -BaseEnvironment $cleanEnvironment -ValidationManifest $validationManifest -RequireExactGameInspectionScope $requireExactGameInspectionScope -LegacyCalibrationReplay $legacyCalibrationReplay
+        if ($RequireInstallationCa) {
+            $pluginFixture = Join-Path $PSScriptRoot 'tests/Test-InstalledPluginHost.py'
+            $pluginSmoke = Invoke-HiddenProcess -FilePath $pluginPython -ArgumentList @($pluginFixture, '--fragcap', $installedExecutable, '--python', $pluginPython, '--scratch-root', $scratch, '--expected-sha256', (Get-Sha256 -Path $zipExe)) -TimeoutSeconds 120 -Environment $cleanEnvironment
+            if ($pluginSmoke.ExitCode -ne 0) { throw "installed plugin CLI smoke failed: $($pluginSmoke.Stderr.Substring(0, [math]::Min(300, $pluginSmoke.Stderr.Length)))" }
+            $pluginSummary = $pluginSmoke.Stdout | ConvertFrom-Json -Depth 8
+            if ($pluginSummary.fixture -cne 'installed_plugin_cli' -or $pluginSummary.status -cne 'passed' -or $pluginSummary.events -ne 1 -or -not $pluginSummary.ready -or -not $pluginSummary.wrong_stop_refused -or -not $pluginSummary.exact_stop -or $pluginSummary.terminal -cne 'complete' -or $pluginSummary.bulk_archives -ne 0) { throw 'installed plugin CLI smoke summary did not reconcile' }
+            Write-ShruggieLog 'Installed MSI plugin CLI: READY, one streamed event, exact stop, and complete terminal verified.' -Level Success -Source PluginSmoke
+        }
         if ($PSCmdlet.ShouldProcess((Join-Path $installDirectory 'NOTICE'), 'Delete owned file before repair')) { Remove-Item -LiteralPath (Join-Path $installDirectory 'NOTICE') -Force }
         if ($PSCmdlet.ShouldProcess((Join-Path $installDirectory 'LICENSE'), 'Alter owned file before repair')) { [System.IO.File]::WriteAllText((Join-Path $installDirectory 'LICENSE'), 'altered', [System.Text.UTF8Encoding]::new($false)) }
         $repair = Invoke-MsiOperation -Case 'repair' -Arguments @('/fa', $candidateMsi[0].FullName) -LogPath (Join-Path $scratch 'repair.log')
@@ -1000,6 +1016,11 @@ Param(
         Test-UserFixture -Digests $userDigests
         $lifecycle.Add([pscustomobject]@{ id = 'downgrade-refusal'; terminal = 'refused_as_expected'; cleanup = 'reconciled'; elapsed_seconds = [int][math]::Ceiling($downgradeWatch.Elapsed.TotalSeconds); complete = $true })
         $installedExecutable = Join-Path $installDirectory 'fragcap.exe'
+        Import-Module (Join-Path $PSScriptRoot 'InstalledFieldTest.psm1') -Force
+        $fieldProvenance = Get-FieldMsiProvenance -Executable $installedExecutable
+        if ($fieldProvenance.state -ne 'msi_registered_path') {
+            throw "installed field-test provenance disagrees with certified MSI: $($fieldProvenance.reason)"
+        }
         $installedPe = Get-PeInspection -ExecutablePath $installedExecutable -Dumper $dumper -Policy $contract.pe_imports -Surface 'installed-msi'
         $installedIdentity = (Invoke-Fragcap -Executable $installedExecutable -Arguments @('__build-identity') -Environment $cleanEnvironment).Stdout | ConvertFrom-Json
         if (-not $legacyCalibrationReplay) {

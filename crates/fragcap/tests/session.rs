@@ -4,6 +4,7 @@
 //! through 10.6. Driven by scripted process events and packets, with no capture
 //! driver, no elevation, and no game.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use fragcap::{
@@ -42,6 +43,186 @@ fn platform_profile() -> Profile {
 fn exact_platform_profile() -> Profile {
     let text = r#"{"schema":1,"kind":"profile","fidelity":"verified","game":{"id":"t","name":"T","platform":"steam","app_id":"42"},"stage":[{"role":"client","lifecycle":"session","terminal":true,"match":{"exe":"game.exe","descends_from":"platform"}},{"role":"platform","lifecycle":"service","match":{"exe":"steam.exe","path_regex":"(?i)^C:\\\\Steam\\\\steam\\.exe$"}}]}"#;
     Profile::parse(text).unwrap_or_else(|d| panic!("exact platform profile invalid: {d:?}"))
+}
+
+fn exact_publisher_profile() -> Profile {
+    let text = r#"{"schema":1,"kind":"profile","fidelity":"verified","game":{"id":"t","name":"T"},"stage":[{"role":"client","lifecycle":"session","terminal":true,"match":{"exe":"game.exe","path_regex":"(?i)^C:\\\\Game\\\\game\\.exe$","descends_from":"publisher"}},{"role":"publisher","lifecycle":"session","match":{"exe":"launcher.exe","path_regex":"(?i)^C:\\\\Publisher\\\\launcher\\.exe$"}}]}"#;
+    Profile::parse(text).unwrap_or_else(|d| panic!("publisher profile invalid: {d:?}"))
+}
+
+#[test]
+fn passive_exact_stage_queries_only_declared_basename_candidates() {
+    let session = CaptureSession::new(exact_publisher_profile(), SessionConfig::default());
+    assert!(session.needs_verified_start_path(&start(10, 0, "launcher.exe", 1)));
+    assert!(session.needs_verified_start_path(&start(11, 10, "game.exe", 2)));
+    assert!(!session.needs_verified_start_path(&start(12, 0, "unrelated.exe", 3)));
+    assert!(!session.needs_verified_start_path(&start(13, 0, r"C:\Other\launcher.exe", 4)));
+    assert!(!session.needs_verified_start_path(&exit(10, 5)));
+    let scoped = CaptureSession::new_scoped(
+        exact_publisher_profile(),
+        SessionConfig {
+            exact_stage_ownership: true,
+            allowed_roles: Some(vec!["client".into()]),
+            ..SessionConfig::default()
+        },
+        Some(vec!["client".into()]),
+    );
+    assert!(scoped.needs_verified_start_path(&start(10, 0, "launcher.exe", 1)));
+    assert!(scoped.needs_verified_start_path(&start(11, 10, "game.exe", 2)));
+    assert!(!scoped.needs_verified_start_path(&start(12, 0, "unrelated.exe", 3)));
+}
+
+#[test]
+fn passive_exact_publisher_chain_requires_verified_path_and_ancestry() {
+    let fresh = || {
+        let mut session = CaptureSession::new(
+            exact_publisher_profile(),
+            SessionConfig {
+                exact_stage_ownership: true,
+                acquisition_timeout: Some(Duration::from_nanos(20)),
+                ..SessionConfig::default()
+            },
+        );
+        session.attach(at(0));
+        session
+    };
+    let mut good = fresh();
+    good.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Publisher\launcher.exe")),
+    );
+    assert!(!good.acquired());
+    assert_eq!(good.state(), SessionState::Watching);
+    assert_eq!(good.on_packet(64), PacketDisposition::Discarded);
+    good.on_process_event_with_verified_path(
+        start(11, 10, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(good.acquired());
+    assert_eq!(good.role_bindings().len(), 2);
+    assert_eq!(good.on_packet(64), PacketDisposition::Retained);
+
+    let mut missing = fresh();
+    missing.on_process_event(start(10, 0, "launcher.exe", 1));
+    missing.on_process_event_with_verified_path(
+        start(11, 10, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(!missing.acquired());
+    assert!(missing.role_bindings().is_empty());
+
+    let mut wrong = fresh();
+    wrong.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Other\launcher.exe")),
+    );
+    wrong.on_process_event_with_verified_path(
+        start(11, 10, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(!wrong.acquired());
+    assert!(wrong.role_bindings().is_empty());
+
+    let mut escaped = fresh();
+    escaped.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Publisher\launcher.exe")),
+    );
+    escaped.on_process_event_with_verified_path(
+        start(11, 99, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(!escaped.acquired());
+    assert_eq!(escaped.state(), SessionState::Watching);
+    assert_eq!(escaped.role_bindings().len(), 1);
+    escaped.on_tick(at(20));
+    assert_eq!(escaped.stop_reason(), Some(StopReason::AcquisitionTimeout));
+
+    let mut ambiguous = CaptureSession::new(
+        exact_publisher_profile(),
+        SessionConfig {
+            exact_stage_ownership: true,
+            ..SessionConfig::default()
+        },
+    );
+    ambiguous.attach(at(0));
+    for pid in [10, 12] {
+        ambiguous.on_process_event_with_verified_path(
+            start(pid, 0, "launcher.exe", i64::from(pid)),
+            Some(Arc::from(r"C:\Publisher\launcher.exe")),
+        );
+    }
+    assert_eq!(
+        ambiguous.stop_reason(),
+        Some(StopReason::AmbiguousStageMatch)
+    );
+}
+
+#[test]
+fn client_only_exact_chain_binds_ancestor_but_awaits_valid_terminal() {
+    let fresh = || {
+        let mut session = CaptureSession::new_scoped(
+            exact_publisher_profile(),
+            SessionConfig {
+                exact_stage_ownership: true,
+                allowed_roles: Some(vec!["client".into()]),
+                acquisition_timeout: Some(Duration::from_nanos(20)),
+                ..SessionConfig::default()
+            },
+            Some(vec!["client".into()]),
+        );
+        session.attach(at(0));
+        session
+    };
+    let mut valid = fresh();
+    valid.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Publisher\launcher.exe")),
+    );
+    assert!(!valid.acquired());
+    assert_eq!(valid.role_bindings().len(), 1);
+    valid.on_process_event_with_verified_path(
+        start(11, 10, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(valid.acquired());
+    assert_eq!(valid.role_bindings().len(), 2);
+
+    let mut escaped = fresh();
+    escaped.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Publisher\launcher.exe")),
+    );
+    escaped.on_process_event_with_verified_path(
+        start(11, 99, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(!escaped.acquired());
+    escaped.on_tick(at(20));
+    assert_eq!(escaped.stop_reason(), Some(StopReason::AcquisitionTimeout));
+
+    let mut wrong_ancestor = fresh();
+    wrong_ancestor.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Other\launcher.exe")),
+    );
+    wrong_ancestor.on_process_event_with_verified_path(
+        start(11, 10, "game.exe", 2),
+        Some(Arc::from(r"C:\Game\game.exe")),
+    );
+    assert!(!wrong_ancestor.acquired());
+    assert!(wrong_ancestor.role_bindings().is_empty());
+}
+
+#[test]
+fn ordinary_authored_chain_retains_first_nonservice_acquisition() {
+    let mut session = CaptureSession::new(exact_publisher_profile(), SessionConfig::default());
+    session.attach(at(0));
+    session.on_process_event_with_verified_path(
+        start(10, 0, "launcher.exe", 1),
+        Some(Arc::from(r"C:\Publisher\launcher.exe")),
+    );
+    assert!(session.acquired());
 }
 
 #[test]
@@ -510,12 +691,26 @@ fn acquisition_timeout_remains_active_until_the_terminal_stage_binds() {
     let mut s = CaptureSession::new(terminal_chain(), cfg);
     s.attach(at(0));
     s.on_process_event(start(100, 0, "C:\\L\\launcher.exe", 1));
-    assert_eq!(s.state(), SessionState::Capturing);
+    assert_eq!(s.state(), SessionState::Watching);
+
+    let offered = 3;
+    for _ in 0..offered {
+        assert_eq!(s.on_packet(64), PacketDisposition::Discarded);
+    }
+    assert!(!s.acquired(), "launcher alone cannot bind the final client");
 
     s.on_tick(at(30_000_000_000));
 
-    assert_eq!(s.state(), SessionState::Draining);
+    assert_eq!(s.state(), SessionState::Complete);
     assert_eq!(s.stop_reason(), Some(StopReason::AcquisitionTimeout));
+    assert_eq!(s.stats().observed(), offered);
+    assert_eq!(s.stats().watching_discarded, offered);
+    assert_eq!(s.stats().retained, 0);
+    assert_eq!(
+        s.stats().observed(),
+        s.stats().watching_discarded + s.stats().retained,
+        "all pre-acquisition packets are counted without a retained success"
+    );
     s.on_tick(at(31_000_000_000));
     assert_eq!(
         s.stop_reason(),

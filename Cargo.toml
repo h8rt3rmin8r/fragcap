@@ -8,7 +8,7 @@ edition      = "2021"
 # The minimum version a consumer needs. Distinct from the toolchain this
 # repository builds with, which rust-toolchain.toml pins. Verified by
 # `cargo xtask msrv`; see specs/001-workspace-scaffold/research.md R-1.
-rust-version = "1.89"
+rust-version = "1.91"
 license      = "Apache-2.0"
 repository   = "https://github.com/h8rt3rmin8r/fragcap"
 homepage     = "https://github.com/h8rt3rmin8r/fragcap"
@@ -69,9 +69,9 @@ rcgen = { version = "=0.14.10", default-features = false, features = [
 ] }
 rustls-native-certs = { version = "=0.8.4", default-features = false }
 ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
-# S200 exact owner-approved 0BSD exception for the selected direct-route
-# packet-to-stream boundary. The only other 0BSD graph member is managed 0.8.0.
-smoltcp = { version = "=0.12.0", default-features = false, features = [
+# S216 updates the selected direct-route stack to the maintained 0.14 line.
+# The exact 0BSD exception remains scoped to smoltcp and managed.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
     "std",
     "medium-ip",
     "proto-ipv4",

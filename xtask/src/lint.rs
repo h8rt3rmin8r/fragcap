@@ -380,6 +380,7 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<(
 /// deliberately and argues for it, which is the point.
 const SHELL_TOKEN_SOURCE: &str = "crates/fragcap/src/deep_capture/access/windows/shell.rs";
 const MANAGED_SHUTDOWN_SOURCE: &str = "crates/fragcap/src/managed_shutdown.rs";
+const ETW_PATH_SOURCE: &str = "crates/fragcap-attr/src/etw/path.rs";
 const DIRECT_ROUTE_SOURCE: &str = "crates/fragcap/src/deep_capture/direct_runtime.rs";
 
 fn allowed_shell_token_call(shown: &str, code: &str) -> bool {
@@ -397,6 +398,17 @@ fn allowed_managed_shutdown_call(shown: &str, code: &str) -> bool {
             "getcurrentprocessid, getprocesstimes, openprocess, openprocesstoken,"
                 | "let value = unsafe { openprocess(rights, 0, pid) };"
                 | "if unsafe { openprocesstoken(handle, token_query, &mut token) } == 0 {"
+        )
+}
+
+fn allowed_etw_path_query(shown: &str, code: &str) -> bool {
+    shown == ETW_PATH_SOURCE
+        && matches!(
+            code.trim(),
+            "getcurrentprocess, getprocesstimes, openprocess, openprocesstoken,"
+                | "let raw = unsafe { openprocess(process_query_limited_information, 0, *pid) };"
+                | "if unsafe { openprocesstoken(process, token_query, &mut target) } == 0 {"
+                | "if unsafe { openprocesstoken(getcurrentprocess(), token_query, &mut current) } == 0 {"
         )
 }
 
@@ -629,6 +641,7 @@ pub fn run(root: &Path) -> std::io::Result<usize> {
                         if code.contains(call)
                             && !allowed_shell_token_call(&shown, &code)
                             && !allowed_managed_shutdown_call(&shown, &code)
+                            && !allowed_etw_path_query(&shown, &code)
                             && !allowed_direct_route_reinjection(&shown, &code)
                         {
                             println!("{}:{}: forbidden-call: {call} {why}", shown, line_no + 1);
@@ -724,6 +737,31 @@ mod tests {
         ] {
             assert!(!allowed_managed_shutdown_call(
                 MANAGED_SHUTDOWN_SOURCE,
+                &line.to_ascii_lowercase()
+            ));
+        }
+    }
+
+    #[test]
+    fn etw_path_exception_is_query_only_and_exact_to_the_adapter() {
+        for line in [
+            "GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,",
+            "let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *pid) };",
+            "if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut target) } == 0 {",
+            "if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut current) } == 0 {",
+        ] {
+            let code = line.to_ascii_lowercase();
+            assert!(allowed_etw_path_query(ETW_PATH_SOURCE, &code), "{line}");
+            assert!(!allowed_etw_path_query(SHELL_TOKEN_SOURCE, &code));
+        }
+        for line in [
+            "let raw = unsafe { OpenProcess(PROCESS_ALL_ACCESS, 0, *pid) };",
+            "let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, *pid) };",
+            "let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 1, *pid) };",
+            "if unsafe { OpenProcessToken(process, TOKEN_DUPLICATE, &mut target) } == 0 {",
+        ] {
+            assert!(!allowed_etw_path_query(
+                ETW_PATH_SOURCE,
                 &line.to_ascii_lowercase()
             ));
         }
