@@ -20,27 +20,13 @@ launched indirectly through platform and publisher launchers, and writes it
 into an extended pcapng profile that unmodified analyzers still read as
 ordinary pcapng.
 
-Capture observes traffic without reaching inside the processes it names.
-Explicit Deep Capture adds scoped local proxy inspection as documented in the
-master specification. Separately packaged plugins run as external processes,
-not as Fragcap core code.
+Capture observes traffic without reaching inside the processes it names. Explicit Deep Capture adds scoped local proxy inspection as documented in the master specification. Separately packaged plugins run as external processes, not as Fragcap core code.
 
 ## Local plugin host integration
 
-The first local integration supports `fragcap plugins install`, `list`,
-`doctor`, `run`, and exact-identity `stop`. It requires an absolute Python
-3.12+ interpreter where the separate shared host wheel and its pinned
-dependency are already installed. Fragcap copies only declared package files
-under the current user's canonical plugin store, then runs the host through
-that interpreter. `doctor` distinguishes package validity from an unavailable
-optional plugin preflight. The run command reports the host-generated session
-and run IDs, an authenticated loopback consumer URL, and the token file path;
-it does not print the token value or create a default bulk archive. See the
-[S214 local integration quickstart](../../specs/214-external-plugin-host/quickstart.md).
+The first local integration supports `fragcap plugins install`, `list`, `doctor`, `run`, and exact-identity `stop`. It requires an absolute Python 3.12+ interpreter where the separate shared host wheel and its pinned dependency are already installed. Fragcap copies only declared package files under the current user's canonical plugin store, then runs the host through that interpreter. `doctor` distinguishes package validity from an unavailable optional plugin preflight. The run command reports the host-generated session and run IDs, an authenticated loopback consumer URL, and the token file path; it does not print the token value or create a default bulk archive. See the [S214 local integration quickstart](../../specs/214-external-plugin-host/quickstart.md).
 
-The public installer does not yet provision the Python host runtime or
-associate plugins with targets. This integration is distinct from the
-provisional in-process `Dissector` trait.
+The public installer does not yet provision the Python host runtime or associate plugins with targets. This integration is distinct from the provisional in-process `Dissector` trait.
 
 ## This crate
 

@@ -1073,7 +1073,47 @@ fn gate_python_after_go(
         .stderr(Stdio::inherit());
     use std::os::windows::process::CommandExt;
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    Ok(command.status()?.code().unwrap_or(1))
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    // Python receives only the handles Rust supplies as its standard streams.
+    // Do not also inherit the relay's original pipe writers as spare handles.
+    for selector in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(selector) };
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "host gate output unavailable",
+            ));
+        }
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut child = command.spawn()?;
+    drop(command);
+    // The relay no longer writes after spawning Python. Release its copies of
+    // the output pipes so the supervisor can observe host EOF even if Python
+    // closes stdout and stays alive. The Python child retains its own handles.
+    for (stream, selector) in [("stdout", STD_OUTPUT_HANDLE), ("stderr", STD_ERROR_HANDLE)] {
+        let handle = unsafe { GetStdHandle(selector) };
+        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("host gate {stream} unavailable"),
+            ));
+        }
+        if unsafe { CloseHandle(handle) } == 0 {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
+    Ok(child.wait()?.code().unwrap_or(1))
 }
 
 /// Start the interpreter only after a hidden relay is inside its kill-on-close
@@ -1269,6 +1309,12 @@ fn run_host_inner(
                     ))
                 }
                 Ok(Err(error)) => return Err(error),
+                Ok(Ok(None)) if terminal.is_none() => {
+                    return Err(RuntimeError::new(
+                        "host_result_missing",
+                        "host stdout ended before its terminal result",
+                    ))
+                }
                 Ok(Ok(None)) => stdout_eof = true,
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) if stdout_eof => {}

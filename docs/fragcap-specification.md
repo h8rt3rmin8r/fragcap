@@ -1284,30 +1284,9 @@ stock pipeline without forking.
 `Dissector` is declared and unimplemented, reserved for protocol
 analysis in a later version.
 
-S214 also introduces a separate, external-process plugin host lifecycle at
-the CLI boundary. `fragcap plugins install` copies one declared local package
-under the current user's canonical roaming plugin tree. The package's
-configuration and prepared package lock are siblings of its immutable package
-root; volatile output and run control are under the canonical local plugin
-tree. `plugins list` reads installation metadata without executing a plugin,
-and `plugins doctor` delegates package verification and optional preflight to
-the separately installed host. An unavailable optional preflight is reported
-as `package_valid`, not as proven plugin readiness.
+S214 also introduces a separate, external-process plugin host lifecycle at the CLI boundary. `fragcap plugins install` copies one declared local package under the current user's canonical roaming plugin tree. The package's configuration and prepared package lock are siblings of its immutable package root; volatile output and run control are under the canonical local plugin tree. `plugins list` reads installation metadata without executing a plugin, and `plugins doctor` delegates package verification and optional preflight to the separately installed host. An unavailable optional preflight is reported as `package_valid`, not as proven plugin readiness.
 
-`plugins run <id>` starts the explicit installed host interpreter with
-`python -I -m fragcap_plugins.host serve`, a prepared config, and a package
-lock. Fragcap announces the host-generated session and run IDs, its
-authenticated loopback consumer address, and the token **file path**, never
-the token value. A second CLI invocation can request stop only with the exact
-host and run IDs through a same-user local control record. The owning run
-process relays the versioned stop record to host stdin. Final host status and
-cleanup status remain separate; only two complete states and a zero host exit
-produce a complete CLI result. The host's bounded volatile stream does not
-create a default packet, frame, or event archive. This local integration
-requires an explicit Python 3.12+ interpreter with the shared host wheel and
-its pinned dependency already installed. It is not yet provisioned by the
-public installer, associated automatically with a target, or connected to
-Capture/Deep Capture packet sinks. It does not implement `Dissector`.
+`plugins run <id>` starts the explicit installed host interpreter with `python -I -m fragcap_plugins.host serve`, a prepared config, and a package lock. Fragcap announces the host-generated session and run IDs, its authenticated loopback consumer address, and the token **file path**, never the token value. A second CLI invocation can request stop only with the exact host and run IDs through a same-user local control record. The owning run process relays the versioned stop record to host stdin. Final host status and cleanup status remain separate; only two complete states and a zero host exit produce a complete CLI result. The host's bounded volatile stream does not create a default packet, frame, or event archive. This local integration requires an explicit Python 3.12+ interpreter with the shared host wheel and its pinned dependency already installed. It is not yet provisioned by the public installer, associated automatically with a target, or connected to Capture/Deep Capture packet sinks. It does not implement `Dissector`.
 
 ## 9. Platform Strategy
 
@@ -5775,11 +5754,7 @@ attribution in binary form alongside the text comment, reducing size
 and parsing cost. Requires a Private Enterprise Number. Contingent on
 measurement showing the text encoding is a real cost.
 
-**Dissector plugins.** Implementations of the provisional `Dissector` trait
-declared in section 8.5, enabling in-process protocol interpretation. These
-remain deferred separate crates, never in core, per NG-4. The S214
-external-process host lifecycle in section 8.7 is a distinct seam; it does
-not turn the declared trait into an implementation.
+**Dissector plugins.** Implementations of the provisional `Dissector` trait declared in section 8.5, enabling in-process protocol interpretation. These remain deferred separate crates, never in core, per NG-4. The S214 external-process host lifecycle in section 8.7 is a distinct seam; it does not turn the declared trait into an implementation.
 
 **Additional platform integrations.** Crates parallel to
 `fragcap-steam` for other distribution platforms.

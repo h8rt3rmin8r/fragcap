@@ -270,6 +270,114 @@ def main() -> None:
         assert checked["status"] == "package_valid", checked
         assert checked["preflight"] == "not_available", checked
 
+        # A real installed host exits one for a valid named `unready` result.
+        # Doctor and run must retain its preflight stage and avoid a plugin run.
+        unready_package = root / "named-unready-package"
+        shutil.copytree(PACKAGE, unready_package)
+        (unready_package / "check.py").write_text(
+            "import json\n"
+            "print(json.dumps({'version':1,'type':'preflight_result',"
+            "'status':'unready','reason':'fixture_unready'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        descriptor_path = unready_package / "package.json"
+        descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
+        descriptor["resources"] = ["check.py", "entry.py"]
+        descriptor["preflight"] = [
+            "{host_python}", "{manifest_dir}/check.py", "{host_config}",
+        ]
+        descriptor_path.write_text(json.dumps(descriptor), encoding="utf-8")
+        unready_storage = root / "named-unready-storage"
+        unready_env = env.copy()
+        unready_env["FRAGCAP_STORAGE_ROOT"] = str(unready_storage)
+        unready_config = root / "named-unready-config.json"
+        unready_output = unready_storage / "local" / "plugins" / PLUGIN_ID / "runs"
+        unready_config.write_text(
+            json.dumps({"output_root": str(unready_output)}), encoding="utf-8"
+        )
+        unready_install = checked_run(command(
+            exe, "install", "--package-root", str(unready_package),
+            "--plugin-config", str(unready_config), "--host-python", str(python),
+        ), unready_env, timeout=20)
+        assert unready_install.returncode == 0, (unready_install.stdout, unready_install.stderr)
+        for action in ("doctor", "run"):
+            refused = checked_run(command(exe, action, PLUGIN_ID), unready_env, timeout=20)
+            assert refused.returncode == 1, (action, refused.stdout, refused.stderr)
+            assert "plugin_preflight_unready: fixture_unready" in refused.stderr, (
+                action, refused.stdout, refused.stderr
+            )
+            assert "plugins.ready" not in refused.stdout, (action, refused.stdout)
+        assert not list(unready_output.iterdir()), "unready preflight created a run"
+
+        if os.name == "nt":
+            # A Windows venv redirector retains stdout after its Python worker
+            # closes the stream. Exercise the real installed host's integrity
+            # watchdog with a test-only sitecustomize hook in another venv.
+            closed_env_root = root / "closed-stdout-venv"
+            venv.EnvBuilder(with_pip=False).create(closed_env_root)
+            closed_python = closed_env_root / "Scripts" / "python.exe"
+            closed_site = closed_env_root / "Lib" / "site-packages"
+            installed_site = python.parent.parent / "Lib" / "site-packages"
+            (closed_site / "shared-host.pth").write_text(
+                str(installed_site) + "\n", encoding="utf-8"
+            )
+            (closed_site / "sitecustomize.py").write_text(
+                """import builtins, ctypes, json, os, pathlib, sys
+if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
+    original_print = builtins.print
+    def close_after_ready(*args, **kwargs):
+        original_print(*args, **kwargs)
+        if len(args) != 1 or not isinstance(args[0], str):
+            return
+        try:
+            record = json.loads(args[0])
+        except ValueError:
+            return
+        if (record.get('version') != 2 or record.get('state') != 'ready'
+                or not record.get('host_session_id') or not record.get('url')):
+            return
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetStdHandle.argtypes = [ctypes.c_ulong]
+        kernel.GetStdHandle.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.CloseHandle.restype = ctypes.c_int
+        handle = kernel.GetStdHandle(0xFFFFFFF5)
+        sys.stdout.close()
+        if not kernel.CloseHandle(handle):
+            raise OSError(ctypes.get_last_error(), 'close native stdout failed')
+        pathlib.Path(os.environ['S214_STDOUT_CLOSED_MARKER']).write_text(
+            'closed', encoding='utf-8')
+    builtins.print = close_after_ready
+""", encoding="utf-8"
+            )
+            closed_storage = root / "closed-stdout-storage"
+            closed_env = env.copy()
+            closed_env["FRAGCAP_STORAGE_ROOT"] = str(closed_storage)
+            closed_config = root / "closed-stdout-config.json"
+            closed_config.write_text(json.dumps({
+                "output_root": str(closed_storage / "local" / "plugins" / PLUGIN_ID / "runs")
+            }), encoding="utf-8")
+            closed_install = checked_run(command(
+                exe, "install", "--package-root", str(package),
+                "--plugin-config", str(closed_config), "--host-python", str(closed_python),
+            ), closed_env, timeout=20)
+            assert closed_install.returncode == 0, (
+                closed_install.stdout, closed_install.stderr
+            )
+            closed_marker = root / "closed-host-stdout.marker"
+            closed_env["S214_CLOSE_HOST_STDOUT_AFTER_READY"] = "1"
+            closed_env["S214_STDOUT_CLOSED_MARKER"] = str(closed_marker)
+            start = time.monotonic()
+            closed_run = checked_run(command(exe, "run", PLUGIN_ID), closed_env, timeout=12)
+            elapsed = time.monotonic() - start
+            assert elapsed < 10 and closed_run.returncode != 0, (
+                elapsed, closed_run.stdout, closed_run.stderr
+            )
+            assert "plugins.ready" in closed_run.stdout, closed_run.stdout
+            assert "plugins.result" not in closed_run.stdout, closed_run.stdout
+            assert "host_result_missing" in closed_run.stderr, closed_run.stderr
+            assert closed_marker.read_text(encoding="utf-8") == "closed"
+
         process = subprocess.Popen(command(exe, "run", PLUGIN_ID), env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True,
@@ -432,16 +540,23 @@ def main() -> None:
             fault_env = root / "fault-venv"
             venv.EnvBuilder(with_pip=False).create(fault_env)
             fault_python = fault_env / "Scripts" / "python.exe"
+            # The Windows venv redirector retains an extra stdout writer while
+            # the Python process is alive. Use the base executable in this
+            # isolated venv to exercise an observable host stdout EOF.
+            shutil.copy2(sys._base_executable, fault_python)
             fault_site = fault_env / "Lib" / "site-packages" / "fragcap_plugins"
             fault_site.mkdir()
             (fault_site / "__init__.py").write_text("", encoding="utf-8")
             (fault_site / "host.py").write_text(
-                """import json, os, sys
+                """import ctypes, json, os, sys, time
 command = sys.argv[1]
 if command == 'inspect-package':
     print(json.dumps({'plugin_id':'generic.stream.sample','package_format_version':1,
                       'contract_version':2}), flush=True)
 elif command == 'preflight':
+    if os.environ.get('S214_FAULT_MODE') == 'preflight_malformed':
+        print(json.dumps({'version':1,'type':'preflight_result','status':'unready'}), flush=True)
+        raise SystemExit(1)
     print(json.dumps({'version':1,'type':'preflight_result','status':'ready'}), flush=True)
 elif command == 'serve':
     mode = os.environ['S214_FAULT_MODE']
@@ -452,6 +567,17 @@ elif command == 'serve':
     if mode == 'bad_ready':
         ready['plugin_id'] = 'wrong.plugin'
     print(json.dumps(ready), flush=True)
+    if mode == 'stdout_closed_alive':
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetStdHandle.argtypes = [ctypes.c_ulong]
+        kernel.GetStdHandle.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.CloseHandle.restype = ctypes.c_int
+        handle = kernel.GetStdHandle(0xFFFFFFF5)
+        sys.stdout.close()
+        if not kernel.CloseHandle(handle):
+            raise OSError(ctypes.get_last_error(), 'close native stdout failed')
+        time.sleep(30)
     if mode != 'bad_ready':
         result = {'version':1,'type':'host_result','host_session_id':'fault-host',
                   'run_id':'fault-run','status':'complete','cleanup_status':'complete',
@@ -473,6 +599,15 @@ elif command == 'serve':
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             metadata["host_python"] = str(fault_python)
             metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            malformed_preflight_env = env.copy()
+            malformed_preflight_env["S214_FAULT_MODE"] = "preflight_malformed"
+            for action in ("doctor", "run"):
+                observed = checked_run(command(exe, action, PLUGIN_ID), malformed_preflight_env)
+                assert observed.returncode != 0, (action, observed.stdout, observed.stderr)
+                assert "plugin_host_command_failed" in observed.stderr, (
+                    action, observed.stdout, observed.stderr
+                )
+                assert "plugins.ready" not in observed.stdout, (action, observed.stdout)
             for mode, expected in (
                 ("early_exit", "host_exited_before_ready"),
                 ("bad_ready", "host_ready_identity"),
@@ -489,6 +624,22 @@ elif command == 'serve':
                     assert records[-1]["cleanup_status"] == "partial", records
                 else:
                     assert expected in observed.stderr, (mode, observed.stdout, observed.stderr)
+            early_eof_env = env.copy()
+            early_eof_env["S214_FAULT_MODE"] = "stdout_closed_alive"
+            start = time.monotonic()
+            try:
+                early_eof = checked_run(command(exe, "run", PLUGIN_ID), early_eof_env, timeout=12)
+            except subprocess.TimeoutExpired as exc:
+                raise AssertionError(
+                    f"early stdout EOF hung: stdout={exc.stdout!r}, stderr={exc.stderr!r}"
+                ) from exc
+            elapsed = time.monotonic() - start
+            assert elapsed < 10 and early_eof.returncode != 0, (
+                elapsed, early_eof.stdout, early_eof.stderr
+            )
+            assert "plugins.ready" in early_eof.stdout, early_eof.stdout
+            assert "plugins.result" not in early_eof.stdout, early_eof.stdout
+            assert "host_result_missing" in early_eof.stderr, early_eof.stderr
             stop_failed_env = env.copy()
             stop_failed_env["S214_FAULT_MODE"] = "stop_failed"
             fault_process = subprocess.Popen(command(exe, "run", PLUGIN_ID),
@@ -552,11 +703,12 @@ elif command == 'serve':
             "consumer_events": consumed["events"], "consumer_frames": consumed["frames"],
             "first": first_result["status"], "stop": "complete",
             "stale_stop": "refused", "package_drift": "refused",
-            "invalid_package_sources": 2, "supervisor_faults": 5,
+            "invalid_package_sources": 2, "supervisor_faults": 7,
             "parent_death_cleanup": "descendants_exited_and_restart_succeeded",
             "held_pipe_command": "bounded",
             "installer_failure_cleanup": "spawn_and_timeout_reaped",
             "pre_job_gate": "no_go_refused_and_child_exit_preserved",
+            "venv_stdout_loss": "bounded_incomplete",
             "default_bulk_archives": 0,
         }, sort_keys=True))
 

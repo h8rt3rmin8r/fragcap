@@ -236,6 +236,15 @@ fn file_digest(path: &Path) -> Result<blake3::Hash, CliError> {
     Ok(hasher.finalize())
 }
 
+fn stable_host_reason(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn host_command(python: &Path, args: &[&str], timeout: Duration) -> Result<Value, CliError> {
     let arguments: Vec<OsString> = ["-I", "-m", "fragcap_plugins.host"]
         .into_iter()
@@ -309,17 +318,27 @@ fn host_command(python: &Path, args: &[&str], timeout: Duration) -> Result<Value
     let value: Value = serde_json::from_str(line.trim_end())
         .map_err(|_| CliError::failure("plugin_host_output_invalid"))?;
     if !status.success() {
+        // The shared preflight contract returns a structured `unready` result
+        // with exit 1. Preserve it for doctor to report the preflight stage.
+        // Other failed host commands must remain failures here.
+        if args.first() == Some(&"preflight")
+            && status.code() == Some(1)
+            && value.as_object().is_some_and(|fields| fields.len() == 4)
+            && value.get("version").and_then(Value::as_u64) == Some(1)
+            && value.get("type").and_then(Value::as_str) == Some("preflight_result")
+            && value.get("status").and_then(Value::as_str) == Some("unready")
+            && value
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(stable_host_reason)
+        {
+            return Ok(value);
+        }
         let code = value
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("plugin_host_command_failed");
-        let stable = !code.is_empty()
-            && code.len() <= 64
-            && code.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        return Err(CliError::failure(if stable {
+        return Err(CliError::failure(if stable_host_reason(code) {
             code
         } else {
             "plugin_host_command_failed"
