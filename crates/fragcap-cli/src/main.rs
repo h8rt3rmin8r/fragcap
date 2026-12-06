@@ -10,5 +10,14 @@
 use std::process::exit;
 
 fn main() {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os();
+        args.next();
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(fragcap_cli::INTERNAL_HOST_GATE_ARG))
+        {
+            exit(fragcap_cli::run_internal_host_gate(args));
+        }
+    }
     exit(fragcap_cli::run(std::env::args_os()).code() as i32);
 }

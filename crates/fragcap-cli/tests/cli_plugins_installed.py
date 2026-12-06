@@ -102,6 +102,49 @@ def main() -> None:
         env["FRAGCAP_STORAGE_ROOT"] = str(storage)
         env["PYTHONNOUSERSITE"] = "1"
         env.pop("PYTHONPATH", None)
+        if os.name == "nt":
+            # The internal relay must wait for its parent's GO byte before
+            # starting Python. An abandoned parent pipe must leave no child.
+            marker = root / "gate-probe-started"
+            probe = root / "gate_probe.py"
+            probe.write_text(
+                "import pathlib, sys\n"
+                "pathlib.Path(sys.argv[1]).write_text('started', encoding='utf-8')\n"
+                "print('gate_started', flush=True)\n"
+                "raise SystemExit(7)\n",
+                encoding="utf-8",
+            )
+            gated = [str(exe), "--fragcap-internal-host-gate-v1", str(python),
+                     str(probe), str(marker)]
+            waiting = subprocess.Popen(gated, env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       creationflags=FLAGS)
+            try:
+                time.sleep(0.2)
+                assert waiting.poll() is None and not marker.exists(), "host ran before GO"
+                waiting.stdin.close()
+                waiting.stdin = None
+                out, error = waiting.communicate(timeout=5)
+                assert waiting.returncode != 0 and not marker.exists(), (out, error)
+            finally:
+                if waiting.poll() is None:
+                    waiting.kill()
+                    waiting.communicate(timeout=5)
+            started = subprocess.Popen(gated, env=env, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       creationflags=FLAGS)
+            try:
+                started.stdin.write(b"\xa5")
+                started.stdin.flush()
+                started.stdin.close()
+                started.stdin = None
+                out, error = started.communicate(timeout=5)
+                assert started.returncode == 7 and out.strip() == b"gate_started", (out, error)
+                assert marker.read_text(encoding="utf-8") == "started"
+            finally:
+                if started.poll() is None:
+                    started.kill()
+                    started.communicate(timeout=5)
         install = command(exe, "install", "--package-root", str(package),
                           "--plugin-config", str(config), "--host-python", str(python))
         for bad_name, corrupt in (
@@ -447,6 +490,7 @@ elif command == 'serve':
             "invalid_package_sources": 2, "supervisor_faults": 5,
             "parent_death_cleanup": "descendants_exited_and_restart_succeeded",
             "held_pipe_command": "bounded",
+            "pre_job_gate": "no_go_refused_and_child_exit_preserved",
             "default_bulk_archives": 0,
         }, sort_keys=True))
 

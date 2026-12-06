@@ -6,6 +6,7 @@
 //! a plugin into Fragcap or opens a target process. The host owns its plugin
 //! child and generated session identity; Fragcap owns this host process.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -25,6 +26,7 @@ const MAX_STDERR_PREFIX: usize = 8_192;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const AFTER_EXIT_DRAIN: Duration = Duration::from_secs(2);
 const AFTER_RESULT_EXIT: Duration = Duration::from_secs(15);
+const AFTER_STOP_GRACE: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
 const ACTIVE_NAME: &str = "active.json";
 const STOP_NAME: &str = "stop.request";
@@ -115,10 +117,15 @@ fn parse_ready(line: &[u8], expected_plugin: &str) -> Result<HostReady, RuntimeE
         ));
     }
     let url = required_string(&value, "url")?;
-    if !url.starts_with("ws://127.0.0.1:") || url.contains('@') {
+    let port = url
+        .strip_prefix("ws://127.0.0.1:")
+        .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0);
+    if port.is_none() {
         return Err(RuntimeError::new(
             "host_ready_invalid",
-            "consumer URL is not loopback WebSocket",
+            "consumer URL must be an exact loopback WebSocket endpoint",
         ));
     }
     Ok(HostReady {
@@ -541,19 +548,87 @@ fn stale_stop_is_ours(value: &Value, plugin_id: &str) -> bool {
         })
 }
 
+fn temporary_control_kind(name: &std::ffi::OsStr) -> Option<&'static str> {
+    let name = name.to_str()?;
+    let (kind, suffix) = if let Some(suffix) = name.strip_prefix(".active.json.") {
+        (ACTIVE_NAME, suffix)
+    } else {
+        (STOP_NAME, name.strip_prefix(".stop.request.")?)
+    };
+    let (pid, nanos) = suffix.strip_suffix(".tmp")?.split_once('.')?;
+    if pid.is_empty()
+        || nanos.is_empty()
+        || !pid.bytes().all(|byte| byte.is_ascii_digit())
+        || !nanos.bytes().all(|byte| byte.is_ascii_digit())
+        || pid.parse::<u32>().ok().filter(|value| *value > 0).is_none()
+        || nanos
+            .parse::<u128>()
+            .ok()
+            .filter(|value| *value > 0)
+            .is_none()
+    {
+        return None;
+    }
+    Some(kind)
+}
+
+fn verify_temporary_control(path: &Path, kind: &str, plugin_id: &str) -> Result<(), RuntimeError> {
+    let bytes = bounded_file(path, MAX_STOP_LINE).map_err(|_| {
+        RuntimeError::new(
+            "plugin_control_unproven",
+            "temporary control is unreadable or oversized",
+        )
+    })?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) => {
+            let ours = if kind == ACTIVE_NAME {
+                active_identity(&bytes)
+                    .is_ok_and(|(active_plugin, _, _, _)| active_plugin == plugin_id)
+            } else {
+                stale_stop_is_ours(&value, plugin_id)
+            };
+            if ours {
+                Ok(())
+            } else {
+                Err(RuntimeError::new(
+                    "plugin_control_unproven",
+                    "temporary control belongs to an unproven run",
+                ))
+            }
+        }
+        // An interrupted write can leave a JSON prefix. Its exact generated
+        // filename, protected parent directory, and released owner lock are
+        // the available proof before the identity field has been written.
+        Err(error) if error.is_eof() && bytes[0] == b'{' => Ok(()),
+        Err(_) => Err(RuntimeError::new(
+            "plugin_control_unproven",
+            "temporary control is not a generated JSON prefix",
+        )),
+    }
+}
+
 fn recover_control_records(path: &Path, plugin_id: &str) -> Result<(), RuntimeError> {
+    let mut temporary = Vec::new();
     for item in fs::read_dir(path)
         .map_err(|e| RuntimeError::new("plugin_control_unproven", e.to_string()))?
     {
         let item = item.map_err(|e| RuntimeError::new("plugin_control_unproven", e.to_string()))?;
         let name = item.file_name();
-        if name != LOCK_NAME && name != ACTIVE_NAME && name != STOP_NAME {
+        let kind = temporary_control_kind(&name);
+        if name != LOCK_NAME && name != ACTIVE_NAME && name != STOP_NAME && kind.is_none() {
             return Err(RuntimeError::new(
                 "plugin_control_unproven",
                 "control directory contains an unknown entry",
             ));
         }
         control_entry_is_plain(&item.path(), false)?;
+        if let Some(kind) = kind {
+            verify_temporary_control(&item.path(), kind, plugin_id)?;
+            temporary.push(item.path());
+        }
     }
     let active = path.join(ACTIVE_NAME);
     let stop = path.join(STOP_NAME);
@@ -593,6 +668,10 @@ fn recover_control_records(path: &Path, plugin_id: &str) -> Result<(), RuntimeEr
                 ));
             }
         }
+    }
+    for item in temporary {
+        fs::remove_file(item)
+            .map_err(|e| RuntimeError::new("plugin_control_cleanup", e.to_string()))?;
     }
     cleanup_control_records(path)
 }
@@ -929,10 +1008,17 @@ impl Drop for ChildJob {
     }
 }
 
-struct OwnedHost {
-    child: Child,
+pub(crate) struct OwnedHost {
+    pub(crate) child: Child,
     #[cfg(windows)]
     job: Option<ChildJob>,
+}
+
+impl OwnedHost {
+    pub(crate) fn close_job(&mut self) {
+        #[cfg(windows)]
+        self.job.take();
+    }
 }
 
 impl Drop for OwnedHost {
@@ -944,6 +1030,106 @@ impl Drop for OwnedHost {
         }
         let _ = self.child.wait();
     }
+}
+
+#[cfg(windows)]
+const HOST_GATE_GO: u8 = 0xA5;
+
+/// The CLI binary handles this before public argument parsing or startup work.
+/// It reads exactly one parent-controlled byte. Until that byte arrives, it
+/// cannot start Python; a closed pipe or any other byte exits without a child.
+#[cfg(windows)]
+pub(crate) fn run_internal_host_gate(args: impl IntoIterator<Item = OsString>) -> i32 {
+    gate_python_after_go(args.into_iter(), &mut io::stdin()).unwrap_or(2)
+}
+
+#[cfg(windows)]
+fn gate_python_after_go(
+    mut args: impl Iterator<Item = OsString>,
+    input: &mut impl Read,
+) -> io::Result<i32> {
+    let python = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing host interpreter"))?;
+    if !Path::new(&python).is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host interpreter is not absolute",
+        ));
+    }
+    let mut go = [0u8; 1];
+    input.read_exact(&mut go)?;
+    if go[0] != HOST_GATE_GO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid host start signal",
+        ));
+    }
+    let mut command = Command::new(python);
+    command
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    Ok(command.status()?.code().unwrap_or(1))
+}
+
+/// Start the interpreter only after a hidden relay is inside its kill-on-close
+/// Job. Its child inherits that Job at process creation. The same pipe carries
+/// the GO byte first and later the host's ordinary stop protocol.
+pub(crate) fn spawn_gated_host(
+    python: &Path,
+    args: &[OsString],
+    retain_stdin: bool,
+) -> Result<OwnedHost, RuntimeError> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let executable = std::env::current_exe()
+            .map_err(|e| RuntimeError::new("host_gate_unavailable", e.to_string()))?;
+        let mut command = Command::new(executable);
+        command
+            .arg(crate::INTERNAL_HOST_GATE_ARG)
+            .arg(python)
+            .args(args)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new(python);
+        command.args(args);
+        command
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command
+        .spawn()
+        .map_err(|e| RuntimeError::new("host_launch_failed", e.to_string()))?;
+    let mut host = OwnedHost {
+        child,
+        #[cfg(windows)]
+        job: None,
+    };
+    #[cfg(windows)]
+    {
+        host.job = Some(ChildJob::attach(&host.child)?);
+        let stdin = host.child.stdin.as_mut().ok_or_else(|| {
+            RuntimeError::new("host_gate_unavailable", "host gate stdin unavailable")
+        })?;
+        stdin
+            .write_all(&[HOST_GATE_GO])
+            .and_then(|_| stdin.flush())
+            .map_err(|e| RuntimeError::new("host_gate_unavailable", e.to_string()))?;
+    }
+    if !retain_stdin {
+        host.child.stdin.take();
+    }
+    Ok(host)
 }
 
 fn take_stdout(
@@ -959,6 +1145,20 @@ fn take_stdout(
             RuntimeError::new("host_stdout_closed", "host stdout reader ended")
         }
     })?
+}
+
+fn stop_wait_expired(
+    stopped_at: Option<Instant>,
+    terminal_seen: bool,
+    exited: bool,
+    delivery_grace: Duration,
+    now: Instant,
+) -> bool {
+    !terminal_seen
+        && !exited
+        && stopped_at.is_some_and(|when| {
+            now.saturating_duration_since(when) >= delivery_grace + AFTER_STOP_GRACE
+        })
 }
 
 /// Run one already prepared installation and announce READY as soon as the
@@ -1002,34 +1202,19 @@ fn run_host_inner(
     request: &HostRunRequest,
     on_ready: &mut impl FnMut(&HostReady) -> Result<(), RuntimeError>,
 ) -> Result<HostOutcome, RuntimeError> {
-    let mut command = Command::new(&request.host_python);
-    command
-        .args(["-I", "-m", "fragcap_plugins.host", "serve", "--config"])
-        .arg(&request.host_config)
-        .arg("--package-lock")
-        .arg(&request.package_lock)
-        .arg("--delivery-grace-seconds")
-        .arg(request.delivery_grace_seconds.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let child = command
-        .spawn()
-        .map_err(|e| RuntimeError::new("host_launch_failed", e.to_string()))?;
-    let mut host = OwnedHost {
-        child,
-        #[cfg(windows)]
-        job: None,
-    };
-    #[cfg(windows)]
-    {
-        host.job = Some(ChildJob::attach(&host.child)?);
-    }
+    let args = vec![
+        "-I".into(),
+        "-m".into(),
+        "fragcap_plugins.host".into(),
+        "serve".into(),
+        "--config".into(),
+        request.host_config.as_os_str().to_owned(),
+        "--package-lock".into(),
+        request.package_lock.as_os_str().to_owned(),
+        "--delivery-grace-seconds".into(),
+        request.delivery_grace_seconds.to_string().into(),
+    ];
+    let mut host = spawn_gated_host(&request.host_python, &args, true)?;
     let stdout = host
         .child
         .stdout
@@ -1060,6 +1245,7 @@ fn run_host_inner(
     )?;
     on_ready(&ready)?;
     let mut stopped = false;
+    let mut stopped_at: Option<Instant> = None;
     let mut terminal: Option<Vec<u8>> = None;
     let mut stdout_eof = false;
     let mut terminal_at: Option<Instant> = None;
@@ -1108,7 +1294,12 @@ fn run_host_inner(
                 && request.control_dir.join(STOP_NAME).exists()
             {
                 match relay_stop(&mut host.child, &request.control_dir, &ready, &nonce) {
-                    Ok(sent) => stopped = sent,
+                    Ok(sent) => {
+                        stopped = sent;
+                        if sent {
+                            stopped_at = Some(Instant::now());
+                        }
+                    }
                     Err(error) if error.code == "plugin_stop_invalid" => { /* A rejected request cannot stop this run. */
                     }
                     Err(error) => return Err(error),
@@ -1143,6 +1334,18 @@ fn run_host_inner(
             }
             if exited_at.is_some_and(|when| when.elapsed() >= AFTER_EXIT_DRAIN) {
                 break;
+            }
+            if stop_wait_expired(
+                stopped_at,
+                terminal.is_some(),
+                exit.is_some(),
+                Duration::from_secs(u64::from(request.delivery_grace_seconds)),
+                Instant::now(),
+            ) {
+                return Err(RuntimeError::new(
+                    "host_stop_timeout",
+                    "host did not terminate after the requested stop",
+                ));
             }
             if exit.is_none() && terminal_at.is_some_and(|when| when.elapsed() >= AFTER_RESULT_EXIT)
             {
@@ -1188,6 +1391,106 @@ mod tests {
         ] {
             assert_eq!(parse_result(malformed, &ready, Some(0)).unwrap_err().code, "host_result_invalid");
         }
+    }
+
+    #[test]
+    fn ready_url_is_only_an_exact_loopback_endpoint_without_a_token() {
+        for url in ["ws://127.0.0.1:1", "ws://127.0.0.1:65535"] {
+            let line = serde_json::to_vec(&json!({"version":2,"state":"ready","plugin_id":"sample","host_session_id":"host-1","run_id":"run-1","url":url})).unwrap();
+            assert_eq!(parse_ready(&line, "sample").unwrap().url, url);
+        }
+        for url in [
+            "ws://127.0.0.1:0",
+            "ws://127.0.0.1:",
+            "ws://127.0.0.1:65536",
+            "ws://127.0.0.1:abc",
+            "ws://127.0.0.1:1234/path",
+            "ws://127.0.0.1:1234/?token=secret-token-value",
+            "ws://127.0.0.1:1234#secret-token-value",
+            "ws://127.0.0.1:1234@elsewhere",
+            "ws://127.0.0.1:1234\nplugins.complete",
+            "ws://127.0.0.2:1234",
+            "wss://127.0.0.1:1234",
+        ] {
+            let line = serde_json::to_vec(&json!({"version":2,"state":"ready","plugin_id":"sample","host_session_id":"host-1","run_id":"run-1","url":url})).unwrap();
+            let error = parse_ready(&line, "sample").unwrap_err();
+            assert_eq!(error.code, "host_ready_invalid", "{url:?}");
+            assert!(!error.detail.contains("secret-token-value"));
+        }
+    }
+
+    #[test]
+    fn stop_deadline_only_applies_while_host_ignores_stop_without_terminal() {
+        let stopped_at = Instant::now();
+        let grace = Duration::from_secs(3);
+        let deadline = grace + AFTER_STOP_GRACE;
+        assert!(!stop_wait_expired(
+            None,
+            false,
+            false,
+            grace,
+            stopped_at + deadline
+        ));
+        assert!(!stop_wait_expired(
+            Some(stopped_at),
+            false,
+            false,
+            grace,
+            stopped_at + deadline - Duration::from_nanos(1)
+        ));
+        assert!(stop_wait_expired(
+            Some(stopped_at),
+            false,
+            false,
+            grace,
+            stopped_at + deadline
+        ));
+        assert!(!stop_wait_expired(
+            Some(stopped_at),
+            true,
+            false,
+            grace,
+            stopped_at + deadline
+        ));
+        assert!(!stop_wait_expired(
+            Some(stopped_at),
+            false,
+            true,
+            grace,
+            stopped_at + deadline
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn internal_gate_does_not_launch_an_interpreter_without_go() {
+        let nonexistent = std::env::temp_dir().join(format!(
+            "fragcap-s214-no-interpreter-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let args = || [nonexistent.as_os_str().to_owned()].into_iter();
+        assert_eq!(
+            gate_python_after_go(args(), &mut io::empty())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            gate_python_after_go(args(), &mut [0u8].as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            gate_python_after_go(args(), &mut [HOST_GATE_GO].as_slice())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -1270,6 +1573,52 @@ mod tests {
         );
         assert!(root.join("unknown.txt").exists());
         fs::remove_file(root.join("unknown.txt")).unwrap();
+        fs::remove_file(root.join(LOCK_NAME)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_control_publish_recovers_only_proven_temporary_files() {
+        let root = std::env::temp_dir().join(format!(
+            "fragcap-s214-interrupted-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut first = claim_control_dir(&root, "sample").unwrap();
+        first.cleanup().unwrap();
+        drop(first);
+
+        let pid = std::process::id();
+        let partial = root.join(format!(".active.json.{pid}.1.tmp"));
+        let complete = root.join(format!(".stop.request.{pid}.2.tmp"));
+        fs::write(&partial, b"{\"host_session_id\":").unwrap();
+        fs::write(&complete, serde_json::to_vec(&json!({"version":1,"type":"stop","plugin_id":"sample","host_session_id":"old-host","run_id":"old-run","nonce":"old-nonce"})).unwrap()).unwrap();
+        let mut recovered = claim_control_dir(&root, "sample").unwrap();
+        assert!(!partial.exists());
+        assert!(!complete.exists());
+        recovered.cleanup().unwrap();
+        drop(recovered);
+
+        let foreign = root.join(format!(".active.json.{pid}.3.tmp"));
+        fs::write(&foreign, serde_json::to_vec(&json!({"version":1,"type":"active","plugin_id":"other","host_session_id":"old-host","run_id":"old-run","nonce":"old-nonce"})).unwrap()).unwrap();
+        assert_eq!(
+            claim_control_dir(&root, "sample").err().unwrap().code,
+            "plugin_control_unproven"
+        );
+        assert!(foreign.exists());
+        fs::remove_file(foreign).unwrap();
+
+        let unknown = root.join(format!(".active.json.{pid}.4.tmp.extra"));
+        fs::write(&unknown, b"{}").unwrap();
+        assert_eq!(
+            claim_control_dir(&root, "sample").err().unwrap().code,
+            "plugin_control_unproven"
+        );
+        assert!(unknown.exists());
+        fs::remove_file(unknown).unwrap();
         fs::remove_file(root.join(LOCK_NAME)).unwrap();
         fs::remove_dir(root).unwrap();
     }

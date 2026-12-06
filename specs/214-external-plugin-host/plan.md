@@ -42,6 +42,7 @@ Connect one locally installed, separately implemented plugin to Fragcap's public
 4. **Local stop mailbox**: The long-running `plugins run` process owns host stdin and holds an exclusive operating-system lock on a stable file in the current user's plugin control directory. A second `plugins stop` process proves that lock is held before writing one atomic request; the request must include exact host and run IDs printed at READY. The run process compares both with its live record before forwarding shared v1 stop JSON to host stdin. On abrupt owner death, the OS releases the lock; the next run clears only known stale active/stop records while holding its new lock. PID reuse cannot make an old record live. No stop TCP listener is introduced.
 5. **No Fragcap packet feed yet**: The first external plugin owns its acquisition and decoding; S214 need not add a Deep Capture sink or reinterpret the unused in-process `Dissector` trait. A later generic packet-feed slice can be justified by a real plugin requirement and a separate acceptance gate.
 6. **Shared preflight authority**: S214 doctor delegates package preflight expansion, 30-second limit, and strict JSON result to the shared host's S006 follow-up `preflight --config --package-lock` command. Rust does not duplicate that package parser.
+7. **Job membership before host execution**: On Windows, Fragcap starts a hidden copy of its own CLI in an internal gated relay mode. The relay waits for one parent control byte before it can launch the selected Python host. Fragcap assigns the waiting relay to its kill-on-close Job first, then sends the byte. The Python host and its descendants inherit the Job. This closes the launch-to-Job assignment window without replacing Rust's bounded child and pipe supervision.
 
 ## Project Structure
 
@@ -67,6 +68,7 @@ docs/glossary/
 ```text
 crates/fragcap-cli/src/cli.rs
 crates/fragcap-cli/src/lib.rs
+crates/fragcap-cli/src/main.rs
 crates/fragcap-cli/src/paths.rs
 crates/fragcap-cli/src/commands/mod.rs
 crates/fragcap-cli/src/commands/plugins.rs
@@ -86,4 +88,4 @@ crates/fragcap-cli/tests/fixtures/plugin-generic/
 
 ## Completion Boundary
 
-Commit the public S214 code and docs to its local feature branch after verification. No push, PR, release, or private plugin qualification is claimed by this slice. The parent work sequence proceeds to private S006 after this local result.
+Commit the public S214 code and docs to its local feature branch after verification. Push and PR publication require the operator's explicit authorization and hosted review gates. This slice does not claim a release, an installed public Fragcap package, or qualification of a private plugin.

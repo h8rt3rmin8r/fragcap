@@ -30,7 +30,7 @@
 
 - [x] T012 [P] Document first supported local wheel provisioning and its limits, CLI use, authenticated consumer token path, and default storage in `specs/214-external-plugin-host/quickstart.md` and public CLI reference without claiming a released installer (FR-001, FR-008, FR-009).
 - [x] T013 Run non-destructive Spec-Kit analyze against every FR/SC and reconcile any finding before implementation or closeout; complete `checklists/control-boundary.md` from actual evidence.
-- [ ] T014 Run Rust format, clippy, xtask CI-parity and controlled installed-host fixture in the foreground; record result and cleanup in `specs/214-external-plugin-host/verification.md`.
-- [x] T015 Add unreleased changelog feature/decision entries, check UTF-8/LF, privacy, and `git diff --check`, then commit only S214 public files locally with the repository's message/trailer convention. Do not push or release.
+- [x] T014 Run Rust format, clippy, xtask CI-parity and controlled installed-host fixture in the foreground; record result and cleanup in `specs/214-external-plugin-host/verification.md`.
+- [x] T015 Add unreleased changelog feature/decision entries, check UTF-8/LF, privacy, and `git diff --check`, then commit only S214 public files locally with the repository's message/trailer convention. PR publication and release are separate gates.
 
-The code and controlled fixture satisfy T001 through T013 and the local candidate commit closes T015. T014 remains open because the unchanged supply-chain policy inventory has 21 date expiries tracked in [#645](https://github.com/h8rt3rmin8r/fragcap/issues/645). See [verification.md](verification.md) for exact evidence and limits.
+T001 through T015 are complete for the local implementation gate. The previous T014 supply-chain blocker in [#645](https://github.com/h8rt3rmin8r/fragcap/issues/645) was resolved by S215; the rebased S214 branch passed the full CI-parity gate and controlled installed-host fixture. See [verification.md](verification.md) for exact evidence and limits. Hosted PR checks, reviews, and release qualification remain separate.

@@ -28,6 +28,19 @@ mod ca;
 mod cli;
 mod color;
 mod commands;
+
+/// Reserved binary entrypoint for the Windows plugin host's Job-owned relay.
+#[cfg(windows)]
+#[doc(hidden)]
+pub const INTERNAL_HOST_GATE_ARG: &str = "--fragcap-internal-host-gate-v1";
+
+/// Called only by the binary before ordinary command parsing. The relay does
+/// not launch its interpreter until its parent assigns the relay to a Job.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_internal_host_gate(args: impl IntoIterator<Item = OsString>) -> i32 {
+    commands::plugin_runtime::run_internal_host_gate(args)
+}
 mod display;
 mod emit;
 mod events;

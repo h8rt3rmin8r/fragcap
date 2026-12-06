@@ -6,10 +6,10 @@
 //! command owns only a declared package copy, local configuration, and the
 //! host's process lifetime; it does not interpret game traffic or target memory.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -237,37 +237,20 @@ fn file_digest(path: &Path) -> Result<blake3::Hash, CliError> {
 }
 
 fn host_command(python: &Path, args: &[&str], timeout: Duration) -> Result<Value, CliError> {
-    let mut command = Command::new(python);
-    command.args(["-I", "-m", "fragcap_plugins.host"]);
-    command.args(args);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| CliError::failure(format!("plugin_host_unavailable: {error}")))?;
-    #[cfg(windows)]
-    let job = match plugin_runtime::ChildJob::attach(&child) {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill();
-            return Err(CliError::failure(format!(
-                "plugin_host_job_unavailable: {}",
-                error.code
-            )));
-        }
-    };
-    let stdout = child
+    let arguments: Vec<OsString> = ["-I", "-m", "fragcap_plugins.host"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(OsString::from)
+        .collect();
+    let mut host = plugin_runtime::spawn_gated_host(python, &arguments, false)
+        .map_err(|error| CliError::failure(format!("plugin_host_unavailable: {}", error.code)))?;
+    let stdout = host
+        .child
         .stdout
         .take()
         .ok_or_else(|| CliError::failure("plugin_host_stdout_unavailable"))?;
-    let stderr = child
+    let stderr = host
+        .child
         .stderr
         .take()
         .ok_or_else(|| CliError::failure("plugin_host_stderr_unavailable"))?;
@@ -289,22 +272,19 @@ fn host_command(python: &Path, args: &[&str], timeout: Duration) -> Result<Value
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child
+        if let Some(status) = host
+            .child
             .try_wait()
             .map_err(|error| CliError::failure(format!("plugin_host_wait_failed: {error}")))?
         {
             break status;
         }
         if Instant::now() >= deadline {
-            #[cfg(windows)]
-            drop(job);
-            let _ = child.kill();
             return Err(CliError::failure("plugin_host_command_timeout"));
         }
         thread::sleep(Duration::from_millis(25));
     };
-    #[cfg(windows)]
-    drop(job);
+    host.close_job();
     // An exited host may have left a descendant holding a pipe handle. Even if
     // job cleanup fails, neither installation nor doctor may wait forever.
     let bytes = out_rx
@@ -402,6 +382,57 @@ fn installed_from_id(id: &str) -> Result<Installed, CliError> {
         output_root: local.join("runs"),
         control_dir: local.join("control"),
     })
+}
+
+fn write_staged_installation_metadata(
+    root: &Path,
+    id: &str,
+    python: &Path,
+) -> Result<PathBuf, CliError> {
+    let staged = root.join("installation.json.pending");
+    let bytes = serde_json::to_vec(
+        &json!({"version":1,"plugin_id":id,"host_python":python.to_string_lossy()}),
+    )
+    .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
+    Ok(staged)
+}
+
+fn publish_installation_metadata(root: &Path, staged: &Path) -> Result<(), CliError> {
+    fs::rename(staged, root.join("installation.json"))
+        .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))
+}
+
+fn installed_ids(base: &Path) -> Result<Vec<String>, CliError> {
+    let mut ids = Vec::new();
+    if base.exists() {
+        for entry in fs::read_dir(base)
+            .map_err(|e| CliError::failure(format!("plugin_store_unreadable: {e}")))?
+        {
+            let entry =
+                entry.map_err(|e| CliError::failure(format!("plugin_store_unreadable: {e}")))?;
+            if entry
+                .file_type()
+                .map_err(|e| CliError::failure(e.to_string()))?
+                .is_dir()
+            {
+                let id = entry.file_name().to_string_lossy().to_string();
+                if safe_id(&id) && entry.path().join("installation.json").is_file() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids)
 }
 
 fn install(
@@ -517,21 +548,19 @@ fn install(
             &final_root.join("host-config.json.package-lock.json"),
             "plugin_package_lock",
         )?;
-        let metadata = final_root.join("installation.json");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&metadata)
-            .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
-        let bytes = serde_json::to_vec(
-            &json!({"version":1,"plugin_id":id,"host_python":python.to_string_lossy()}),
-        )
-        .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all())
-            .map_err(|e| CliError::failure(format!("plugin_install_metadata_failed: {e}")))?;
-        installed_from_id(&id)
+        // The registry filename appears only after complete metadata is synced.
+        // A concurrent list must never observe an incomplete installation.
+        let staged = write_staged_installation_metadata(&final_root, &id, &python)?;
+        publish_installation_metadata(&final_root, &staged)?;
+        Ok(Installed {
+            id: id.clone(),
+            package,
+            host_python: python.clone(),
+            host_config: config_path.clone(),
+            lock: final_root.join("host-config.json.package-lock.json"),
+            output_root,
+            control_dir: local.join("control"),
+        })
     })();
     if attempt.is_err() {
         let mut residues = Vec::new();
@@ -623,26 +652,7 @@ pub(crate) fn run_mode(
         }
         PluginsCommand::List => {
             let base = installation_root()?;
-            let mut ids = Vec::new();
-            if base.exists() {
-                for entry in fs::read_dir(&base)
-                    .map_err(|e| CliError::failure(format!("plugin_store_unreadable: {e}")))?
-                {
-                    let entry = entry
-                        .map_err(|e| CliError::failure(format!("plugin_store_unreadable: {e}")))?;
-                    if entry
-                        .file_type()
-                        .map_err(|e| CliError::failure(e.to_string()))?
-                        .is_dir()
-                    {
-                        let id = entry.file_name().to_string_lossy().to_string();
-                        if safe_id(&id) && entry.path().join("installation.json").is_file() {
-                            ids.push(id);
-                        }
-                    }
-                }
-            }
-            ids.sort();
+            let ids = installed_ids(&base)?;
             if mode.json {
                 write_json(out, &json!({"event":"plugins.list","plugin_ids":ids}))?;
             } else if mode.human_result() {
@@ -796,5 +806,23 @@ mod tests {
             }
             Err(error) => panic!("directory symlink fixture failed: {error}"),
         }
+    }
+
+    #[test]
+    fn installation_is_listed_only_after_metadata_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("plugins");
+        let root = base.join("fixture");
+        fs::create_dir_all(&root).unwrap();
+
+        let staged =
+            write_staged_installation_metadata(&root, "fixture", &temp.path().join("python.exe"))
+                .unwrap();
+        assert!(staged.is_file());
+        assert_eq!(installed_ids(&base).unwrap(), Vec::<String>::new());
+
+        publish_installation_metadata(&root, &staged).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(installed_ids(&base).unwrap(), vec!["fixture"]);
     }
 }

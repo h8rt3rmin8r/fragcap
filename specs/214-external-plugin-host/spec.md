@@ -2,7 +2,7 @@
 
 **Feature Branch**: `codex/s214-external-plugin-host`
 **Created**: 2026-12-04
-**Status**: Local implementation candidate; CI parity blocked by baseline supply-chain expiry ([#645](https://github.com/h8rt3rmin8r/fragcap/issues/645))
+**Status**: Local implementation and CI-parity verification complete after the merged [#645](https://github.com/h8rt3rmin8r/fragcap/issues/645) repair; publication is tracked separately.
 **Input**: Owner-directed sequence after shared S006: connect one separately installed, generic plugin package to Fragcap's CLI and lifecycle without importing any plugin implementation into Fragcap.
 
 ## User Scenarios & Testing
@@ -65,7 +65,7 @@ The operator can request a stop for the exact active plugin run from another Fra
 - **FR-002**: Fragcap MUST use the shared package-v1 inspection contract, copy only its declared package files into one canonical per-user plugin subtree, and refuse path escape, nonregular files, and package changes during installation. Plugin configuration, prepared host configuration, lock, and outputs MUST remain outside the copied package root.
 - **FR-003**: Installation MUST be atomic from the registry user's perspective; a failed inspection, copy, preparation, or metadata write MUST not publish a usable plugin entry. An exact residual that cannot be removed MUST be reported.
 - **FR-004**: `plugins list` MUST discover locally installed package IDs from Fragcap's canonical store without executing plugins. `plugins doctor` MUST verify the exact installed host interpreter and package/lock contract and run a declared preflight within the shared contract's bounds when present. It MUST use shared host preflight expansion and validation rather than a second Rust parser for the package command.
-- **FR-005**: `plugins run <id>` MUST start only the checked installed host in a hidden, noninteractive child process with the prepared config and package lock. The host-generated session ID MUST be authoritative, and Fragcap MUST preserve the READY identity and the final `host_result` identity.
+- **FR-005**: `plugins run <id>` MUST start only the checked installed host in a hidden, noninteractive child process with the prepared config and package lock. On Windows, process ownership MUST be established before host code can execute, so early descendants remain subject to bounded cleanup. The host-generated session ID MUST be authoritative, and Fragcap MUST preserve the READY identity and the final `host_result` identity.
 - **FR-006**: `plugins stop <id> --host-session-id <id> --run-id <id>` MUST target only that active identity through a same-user, atomic request file in that plugin's canonical run-control directory. The owning `plugins run` process MUST hold an exclusive operating-system lock for its lifetime, poll and verify both IDs, send the versioned stop record to its child host's redirected stdin, and not treat a stale request as authority for a later run. A stop without a live lock owner MUST be refused; a later run MAY clear only proven-stale exact control records while holding the lock. No network listener is added for stop control.
 - **FR-007**: Fragcap MUST distinguish host session status from cleanup status; both must be complete for a complete CLI outcome. Absent, invalid, mismatched, or interrupted terminal evidence MUST be reported as incomplete.
 - **FR-008**: Fragcap MUST retain the host's authenticated loopback WebSocket and bounded volatile event window without default bulk frame or packet archives, and MUST NOT print the consumer token in normal or JSON output.
@@ -85,7 +85,7 @@ The operator can request a stop for the exact active plugin run from another Fra
 - **SC-001**: A clean, relocated synthetic package installs, lists, passes doctor, runs through Fragcap, delivers at least one verified event to an authenticated consumer, and ends with matching complete terminal and cleanup identities.
 - **SC-002**: Every controlled malformed package, source drift, missing host, unready preflight, bad READY, wrong final identity, early host exit, and stale stop case produces a named non-complete outcome without starting or stopping an unintended plugin.
 - **SC-003**: The controlled run creates zero default bulk packet, frame-body, and event archives, and Fragcap does not print the consumer token.
-- **SC-004**: The real public CLI fixture exercises hidden child launch and cleanup on Windows; cross-platform unit tests cover parsing, identity, path, and terminal reconciliation without a game or elevation.
+- **SC-004**: The real public CLI fixture exercises hidden child launch and cleanup on Windows, including proof that a waiting relay cannot start the host before process ownership is established; cross-platform unit tests cover parsing, identity, path, and terminal reconciliation without a game or elevation.
 
 ## Assumptions
 
