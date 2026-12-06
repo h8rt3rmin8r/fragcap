@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-06
 
-**Status**: Implementation and local checks in progress; exact-head hosted qualification and review pending
+**Status**: Exact-head hosted qualification and two review rounds complete; installed-candidate field gate pending
 
 **Input**: Owner-approved S216 combines [#640](https://github.com/h8rt3rmin8r/fragcap/issues/640), [#643](https://github.com/h8rt3rmin8r/fragcap/issues/643), [#632](https://github.com/h8rt3rmin8r/fragcap/issues/632), [#644](https://github.com/h8rt3rmin8r/fragcap/issues/644), [#648](https://github.com/h8rt3rmin8r/fragcap/issues/648), [#633](https://github.com/h8rt3rmin8r/fragcap/issues/633), and [#637](https://github.com/h8rt3rmin8r/fragcap/issues/637) into one release-candidate stability and installed-test slice.
 

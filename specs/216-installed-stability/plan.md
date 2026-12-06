@@ -8,7 +8,7 @@ Remove the expiring direct-route dependency exceptions and repair misleading ins
 
 ## Technical Context
 
-**Language/Version**: Existing Rust workspace, current minimum Rust 1.89; raise the declared minimum and every pinned consumer if the selected patched dependency requires it.
+**Language/Version**: Rust workspace minimum 1.91 after the S216 dependency repair; the slice began at 1.89 and raised every pinned consumer with the selected patched dependency.
 
 **Primary Dependencies**: Existing `smoltcp`, transitive `heapless`, `pcap`, `windows-sys`, Cargo deny, Windows package and integration tools. No new game-specific dependency.
 

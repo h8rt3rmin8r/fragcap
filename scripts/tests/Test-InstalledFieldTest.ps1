@@ -35,6 +35,206 @@ Param(
         if (-not $Condition) { throw $Message }
     }
 
+    function Test-FieldRunnerLogBinding {
+        [CmdletBinding()]
+        Param()
+        $runner = Join-Path $PSScriptRoot '..\Invoke-InstalledFieldTest.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            $runner,[ref]$tokens,[ref]$parseErrors)
+        Assert-FieldFixture (@($parseErrors).Count -eq 0) `
+            'field runner has syntax errors'
+        $definitions = @($ast.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -ceq 'Write-ShruggieLog'
+        },$true))
+        Assert-FieldFixture ($definitions.Count -eq 1) `
+            'field runner logging function is ambiguous'
+        . ([scriptblock]::Create($definitions[0].Extent.Text))
+        $script:LogQuiet = $false
+        $script:LogSilent = $false
+        $ready = Write-ShruggieLog 'READY: fixture' -Level Success 6>&1 |
+            Out-String
+        $errorLine = Write-ShruggieLog 'synthetic field failure' `
+            -Level Error 6>&1 | Out-String
+        Assert-FieldFixture ($ready -match 'SUCCESS.*READY: fixture' -and
+            $errorLine -match 'ERROR.*synthetic field failure') `
+            'field runner READY or error log binding failed'
+    }
+
+    function Test-FieldRunnerEarlyFailureSummary {
+        [CmdletBinding()]
+        Param()
+        $runner = Join-Path $PSScriptRoot '..\Invoke-InstalledFieldTest.ps1'
+        $source = [IO.File]::ReadAllText($runner)
+        $pipeCreation = '        $pipe = New-FieldPipe $name'
+        $pipeDisposal = '            try { $pipe.Dispose() }'
+        $workerStart = '        $child = Start-FieldWorker $name'
+        $directWorker = '        if (Test-FieldElevated) {'
+        Assert-FieldFixture ($source.Split($pipeCreation).Count -eq 2 -and
+            $source.Split($pipeDisposal).Count -eq 2 -and
+            $source.Split($workerStart).Count -eq 2 -and
+            $source.Split($directWorker).Count -eq 2) `
+            'field-runner failure injection points changed'
+        $scripts = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+        $source = $source.Replace('Join-Path $PSScriptRoot',
+            "Join-Path '$($scripts.Replace("'","''"))'")
+        foreach ($fault in @('pipe','worker-and-pipe-disposal')) {
+            $copy = Join-Path ([IO.Path]::GetTempPath()) (
+                'fragcap-field-fixture-' + [guid]::NewGuid().ToString('N') +
+                '.ps1')
+            $pidPath = [IO.Path]::ChangeExtension($copy,'.pid')
+            if ($fault -eq 'pipe') {
+                $mutated = $source.Replace($pipeCreation,
+                    "        throw 'synthetic pipe creation failed'")
+            } else {
+                $pidLiteral = $pidPath.Replace("'","''")
+                $afterWorker = "$workerStart`n" +
+                    "        [IO.File]::WriteAllText('$pidLiteral',[string]`$child.Id)`n" +
+                    "        throw 'synthetic post-start failure'"
+                $mutated = $source.Replace($directWorker,
+                    '        if ($true) {').Replace($workerStart,
+                    $afterWorker).Replace($pipeDisposal,
+                    "            try { throw 'synthetic pipe disposal failed' }")
+            }
+            [IO.File]::WriteAllText($copy,$mutated,
+                [Text.UTF8Encoding]::new($false))
+            $info = [Diagnostics.ProcessStartInfo]::new(
+                (Get-Command pwsh -ErrorAction Stop).Source)
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive',
+                    '-File',$copy,'-InstalledExe',
+                    (Get-Command pwsh -ErrorAction Stop).Source,
+                    '-TargetId','1','-WaitSeconds','1',
+                    '-DurationSeconds','1')) {
+                [void]$info.ArgumentList.Add($arg)
+            }
+            $child = [Diagnostics.Process]::new()
+            $child.StartInfo = $info
+            try {
+                Assert-FieldFixture $child.Start() `
+                    'field-runner failure fixture did not start'
+                $stdout = $child.StandardOutput.ReadToEndAsync()
+                $stderr = $child.StandardError.ReadToEndAsync()
+                if (-not $child.WaitForExit(10000)) {
+                    $child.Kill($true)
+                    [void]$child.WaitForExit(5000)
+                    throw 'field-runner failure fixture exceeded ten seconds'
+                }
+                $childOutput = $stdout.GetAwaiter().GetResult()
+                $lines = @($childOutput -split "`r?`n" |
+                    Where-Object { $_.StartsWith('{') })
+                $expectedFailure = if ($fault -eq 'pipe') {
+                    'synthetic pipe creation failed'
+                } else { 'synthetic pipe disposal failed' }
+                Assert-FieldFixture ($child.ExitCode -eq 1 -and
+                    $lines.Count -eq 1 -and
+                    $childOutput -match [regex]::Escape($expectedFailure)) `
+                    "field-runner $fault failure lost its bounded summary: $($stderr.GetAwaiter().GetResult())"
+                $summary = ConvertFrom-Json $lines[0] -AsHashtable
+                Assert-FieldFixture ($summary.event -eq 'field.summary' -and
+                    $summary.verdict -eq 'incomplete' -and
+                    -not $summary.armed -and
+                    $summary.owned_residue -eq 'uncertain') `
+                    "field-runner $fault failure reported a false outcome"
+                if ($fault -ne 'pipe') {
+                    Assert-FieldFixture ([IO.File]::Exists($pidPath)) `
+                        'synthetic worker did not report its PID'
+                    $workerPid = [int][IO.File]::ReadAllText($pidPath)
+                    Assert-FieldFixture ($null -eq (Get-Process `
+                        -Id $workerPid -ErrorAction SilentlyContinue)) `
+                        'pipe disposal failure skipped exact-worker cleanup'
+                }
+            } finally {
+                if (-not $child.HasExited) {
+                    $child.Kill($true)
+                    [void]$child.WaitForExit(5000)
+                }
+                $child.Dispose()
+                [IO.File]::Delete($copy)
+                if ([IO.File]::Exists($pidPath)) {
+                    [IO.File]::Delete($pidPath)
+                }
+            }
+        }
+    }
+
+    function Test-FieldHiddenReadBound {
+        [CmdletBinding()]
+        Param()
+        $runner = Join-Path $PSScriptRoot '..\Invoke-InstalledFieldTest.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            $runner,[ref]$tokens,[ref]$parseErrors)
+        Assert-FieldFixture (@($parseErrors).Count -eq 0) `
+            'field runner has syntax errors'
+        $definitions = @($ast.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -ceq 'Invoke-FieldHiddenRead'
+        },$true))
+        Assert-FieldFixture ($definitions.Count -eq 1) `
+            'hidden-read function is ambiguous'
+        . ([scriptblock]::Create($definitions[0].Extent.Text))
+        $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
+        $ordinary = Invoke-FieldHiddenRead $pwsh @('-NoLogo','-NoProfile',
+            '-NonInteractive','-Command','Write-Output fixture-read') 5000
+        Assert-FieldFixture ($ordinary.exit_code -eq 0 -and
+            $ordinary.stdout.Trim() -eq 'fixture-read') `
+            'ordinary hidden read failed'
+        $scriptPath = Join-Path ([IO.Path]::GetTempPath()) (
+            'fragcap-held-output-' + [guid]::NewGuid().ToString('N') +
+            '.ps1')
+        $pidPath = [IO.Path]::ChangeExtension($scriptPath,'.pid')
+        [IO.File]::WriteAllText($scriptPath,@'
+param([string]$PidPath)
+$info = [Diagnostics.ProcessStartInfo]::new((Get-Command pwsh).Source)
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive',
+        '-Command','Start-Sleep -Seconds 15')) {
+    [void]$info.ArgumentList.Add($arg)
+}
+$child = [Diagnostics.Process]::Start($info)
+[IO.File]::WriteAllText($PidPath,[string]$child.Id)
+$child.Dispose()
+'@,[Text.UTF8Encoding]::new($false))
+        try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $bounded = $false
+            try {
+                [void](Invoke-FieldHiddenRead $pwsh @('-NoLogo',
+                    '-NoProfile','-NonInteractive','-File',$scriptPath,
+                    '-PidPath',$pidPath) 5000)
+            } catch {
+                $bounded = $_.Exception.Message -match
+                    'output remained open after process exit'
+            }
+            Assert-FieldFixture ($bounded -and
+                $watch.Elapsed.TotalSeconds -lt 12 -and
+                [IO.File]::Exists($pidPath)) `
+                'inherited output handles escaped the hidden-read drain bound'
+        } finally {
+            if ([IO.File]::Exists($pidPath)) {
+                $heldPid = [int][IO.File]::ReadAllText($pidPath)
+                $held = Get-Process -Id $heldPid -ErrorAction SilentlyContinue
+                if ($null -ne $held) {
+                    $held.Kill($true)
+                    [void]$held.WaitForExit(5000)
+                    $held.Dispose()
+                }
+                [IO.File]::Delete($pidPath)
+            }
+            [IO.File]::Delete($scriptPath)
+        }
+    }
+
     function Read-FieldFixturePipe {
         [CmdletBinding()]
         Param($Reader, [int]$TimeoutMs)
@@ -51,6 +251,38 @@ Param(
     function Test-FieldWorkerPipe {
         [CmdletBinding()]
         Param()
+        $runner = Join-Path $PSScriptRoot '..\Invoke-InstalledFieldTest.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile(
+            $runner,[ref]$tokens,[ref]$parseErrors)
+        Assert-FieldFixture (@($parseErrors).Count -eq 0) `
+            'field runner has syntax errors'
+        foreach ($name in @('Read-FieldMessage',
+                'Get-FieldWorkerIdentityMismatch')) {
+            $definitions = @($ast.FindAll({ param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -ceq $name
+            },$true))
+            Assert-FieldFixture ($definitions.Count -eq 1) `
+                "field runner $name function is ambiguous"
+            . ([scriptblock]::Create($definitions[0].Extent.Text))
+        }
+        $instant = '2026-12-06T20:00:00.1234567Z'
+        $syntheticLine = '{"created_at":"' + $instant +
+            '","received_at":"' + $instant +
+            '","observed_at":"' + $instant + '"}'
+        $syntheticReader = [IO.StringReader]::new($syntheticLine)
+        try {
+            $synthetic = Read-FieldMessage $syntheticReader `
+                @{ task = $null } ([pscustomobject]@{ HasExited = $false }) `
+                5000
+            foreach ($key in @('created_at','received_at','observed_at')) {
+                Assert-FieldFixture ($synthetic[$key] -is [string] -and
+                    $synthetic[$key] -ceq $instant) `
+                    "worker $key lost canonical UTC string form"
+            }
+        } finally { $syntheticReader.Dispose() }
         $name = 'fragcap-fixture-' + [guid]::NewGuid().ToString('N')
         $pipe = New-FieldPipe $name
         $info = [System.Diagnostics.ProcessStartInfo]::new(
@@ -84,10 +316,60 @@ Param(
                 $true)
             $writer.AutoFlush = $true
             try {
-                $hello = Read-FieldFixturePipe $reader 5000
-                Assert-FieldFixture ($hello.kind -eq 'hello' -and
-                    $hello.pid -eq $child.Id -and
-                    $hello.nonce -eq $name) 'worker identity mismatch'
+                $hello = Read-FieldMessage $reader `
+                    @{ task = $null } $child 5000
+                Assert-FieldFixture ($hello.kind -eq 'hello') `
+                    'worker hello kind mismatch'
+                Assert-FieldFixture ($hello.pid -eq $child.Id) `
+                    'worker hello PID mismatch'
+                Assert-FieldFixture ($hello.nonce -eq $name) `
+                    'worker hello nonce mismatch'
+                $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                Assert-FieldFixture ($hello.sid -eq $sid) `
+                    'worker hello account mismatch'
+                $created = $child.StartTime.ToUniversalTime().ToString('o')
+                Assert-FieldFixture ($hello.created_at -is [string] -and
+                    $hello.created_at -ceq $created) `
+                    'worker hello creation time mismatch'
+                $workerPath = [IO.Path]::GetFullPath(
+                    (Get-FieldProcessImagePath $child.Id))
+                Assert-FieldFixture ([string]::Equals($workerPath,
+                    [IO.Path]::GetFullPath([string]$hello.path),
+                    [StringComparison]::OrdinalIgnoreCase)) `
+                    'worker hello image path mismatch'
+                $principal = [Security.Principal.WindowsPrincipal]::new(
+                    [Security.Principal.WindowsIdentity]::GetCurrent())
+                $elevated = $principal.IsInRole(
+                    [Security.Principal.WindowsBuiltInRole]::Administrator)
+                Assert-FieldFixture ([bool]$hello.elevated -eq $elevated) `
+                    'worker hello elevation mismatch'
+                $identity = @{
+                    ProcessId = $child.Id
+                    ExpectedElevated = $elevated
+                    Nonce = $name
+                    Sid = $sid
+                    CreatedAt = $created
+                    Path = $workerPath
+                }
+                Assert-FieldFixture ($null -eq
+                    (Get-FieldWorkerIdentityMismatch -Hello $hello @identity)) `
+                    'production worker identity validator rejected a real hello'
+                foreach ($case in @('created_at','path','elevation','sid')) {
+                    $wrong = $hello.Clone()
+                    switch ($case) {
+                        'created_at' {
+                            $wrong['created_at'] =
+                                ([datetime]::Parse($created)).AddTicks(1).
+                                ToString('o')
+                        }
+                        'path' { $wrong['path'] = 'C:\synthetic\wrong.exe' }
+                        'elevation' { $wrong['elevated'] = -not $elevated }
+                        'sid' { $wrong['sid'] = 'S-1-0-0' }
+                    }
+                    Assert-FieldFixture ((Get-FieldWorkerIdentityMismatch `
+                        -Hello $wrong @identity) -eq $case) `
+                        "production worker identity validator accepted $case drift"
+                }
                 $bad = @{
                     op = 'preflight'; sid = 'S-1-0-0'
                     executable = 'C:\synthetic\fragcap.exe'
@@ -528,9 +810,22 @@ Param(
         Add-FieldEvent $result (ConvertFrom-FieldEvent `
             '{"event":"stage.matched","role":"client","pid":77}')
         Add-FieldEvent $result (ConvertFrom-FieldEvent `
-            '{"event":"session.complete","packets":3,"attributed":1,"dropped":0,"watching_discarded":0,"discarded_out_of_window":0,"scope_discarded":2,"scope_unresolved_discarded":0,"direction_discarded":0,"direction_unknown_discarded":0}')
+            '{"event":"session.complete","stop_reason":"duration-reached","packets":3,"attributed":1,"dropped":0,"watching_discarded":0,"discarded_out_of_window":0,"scope_discarded":2,"scope_unresolved_discarded":0,"direction_discarded":0,"direction_unknown_discarded":0}')
         $result.cleanup = 'passed'
         $result.exit_code = 0
+        $result.worker_exited = $true
+        $result.capture_child_exited = $true
+        $fieldSummary = Get-FieldSummary $result
+        Assert-FieldFixture ($fieldSummary.event -eq 'field.summary' -and
+            $fieldSummary.armed -and $fieldSummary.acquired -and
+            $fieldSummary.stop_reason -eq 'duration-reached' -and
+            $fieldSummary.zero_sink -and
+            $fieldSummary.owned_residue -eq 'none' -and
+            $fieldSummary.artifact -eq 'unavailable' -and
+            $fieldSummary.verdict -eq 'partial' -and
+            -not $fieldSummary.Contains('target_id') -and
+            -not $fieldSummary.Contains('executable')) `
+            'bounded field summary did not preserve its public contract'
         Assert-FieldFixture ((Get-FieldVerdict $result) -eq 'partial') `
             'zero sink was mistaken for packet readback'
 
@@ -628,13 +923,24 @@ Param(
         $result.event_overflow = $true
         Assert-FieldFixture ((Get-FieldVerdict $result) -eq 'partial') `
             'event cap was promoted to success'
+        $result.event_overflow = $false
+        $result.runner_error = $true
+        Assert-FieldFixture ((Get-FieldVerdict $result) -eq 'incomplete' -and
+            (Get-FieldSummary $result).verdict -eq 'incomplete' -and
+            $result.cleanup -eq 'passed') `
+            'a caught runner failure was overwritten by healthy evidence'
+        $result.runner_error = $false
         Reset-FieldAttempt $result
         Assert-FieldFixture (-not $result.armed -and
             -not $result.acquired -and -not $result.complete_event -and
+            $null -eq $result.stop_reason -and
             $null -eq $result.packets -and
             $result.phases.Count -eq 0) `
             'pre-arm retry retained stale attempt evidence'
 
+        Test-FieldRunnerLogBinding
+        Test-FieldRunnerEarlyFailureSummary
+        Test-FieldHiddenReadBound
         Test-FieldWorkerPipe
         if ($NativeEtw) { Test-FieldNativeNetworkTrace }
         Write-Host 'OK: installed field-test no-game fixtures passed'

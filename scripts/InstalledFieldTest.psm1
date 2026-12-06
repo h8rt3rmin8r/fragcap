@@ -138,6 +138,7 @@ function New-FieldResult {
         attributed = $null
         artifact_packets = $null
         complete_event = $false
+        stop_reason = $null
         loss = $null
         discards = [ordered]@{
             watching_discarded = $null
@@ -151,6 +152,7 @@ function New-FieldResult {
         installed_lifecycle = 'not_run'
         packet_readback = 'unavailable'
         cleanup = 'not_run'
+        runner_error = $false
         exit_code = $null
         trace_requested = $false
         trace_status = 'not_run'
@@ -201,6 +203,10 @@ function Add-FieldEvent {
         }
         'session.complete' {
             $Result.complete_event = $true
+            if ($Event.data.ContainsKey('stop_reason') -and
+                $Event.data.stop_reason -is [string]) {
+                $Result.stop_reason = $Event.data.stop_reason
+            }
             if ($Event.data.ContainsKey('packets') -and
                 $Event.data.packets -is [ValueType]) {
                 $Result.packets = [long]$Event.data.packets
@@ -261,6 +267,7 @@ function Reset-FieldAttempt {
     $Result.packets = $null
     $Result.attributed = $null
     $Result.complete_event = $false
+    $Result.stop_reason = $null
     $Result.loss = $null
     $Result.artifact = 'unavailable'
     $Result.artifact_packets = $null
@@ -1059,7 +1066,8 @@ function Invoke-FieldSocketFixture {
 function Get-FieldLifecycleGrade {
     [CmdletBinding()]
     Param([Parameter(Mandatory=$true)]$Result)
-    if ($Result.fixture -ne 'passed' -or $Result.startup -ne 'passed' -or
+    if ($Result.runner_error -or
+        $Result.fixture -ne 'passed' -or $Result.startup -ne 'passed' -or
         -not $Result.armed -or $Result.cleanup -ne 'passed' -or
         $null -eq $Result.exit_code -or $Result.exit_code -ne 0) {
         return 'incomplete'
@@ -1116,6 +1124,33 @@ function Get-FieldVerdict {
     return 'complete'
 }
 
+function Get-FieldSummary {
+    [CmdletBinding()]
+    Param([Parameter(Mandatory=$true)]$Result)
+    $captureExited = -not $Result.Contains('capture_child') -or
+        ($Result.Contains('capture_child_exited') -and
+            $Result.capture_child_exited -eq $true)
+    $workerExited = -not $Result.Contains('worker_exited') -or
+        $Result.worker_exited -eq $true
+    $residue = if ($Result.cleanup -eq 'passed' -and
+        $captureExited -and $workerExited) { 'none' } else { 'uncertain' }
+    return [ordered]@{
+        event = 'field.summary'
+        fixture = $Result.fixture
+        startup = $Result.startup
+        armed = [bool]$Result.armed
+        acquired = [bool]$Result.acquired
+        stop_reason = $Result.stop_reason
+        cleanup = $Result.cleanup
+        zero_sink = [bool]$Result.zero_sink
+        artifact = $Result.artifact
+        packet_readback = Get-FieldPacketGrade $Result
+        installed_lifecycle = Get-FieldLifecycleGrade $Result
+        verdict = Get-FieldVerdict $Result
+        owned_residue = $residue
+    }
+}
+
 function New-FieldExecutableLease {
     [CmdletBinding()]
     Param([Parameter(Mandatory=$true)][string]$LiteralPath,
@@ -1170,7 +1205,7 @@ Export-ModuleMember -Function New-FieldPipe, ConvertFrom-FieldEvent, New-FieldRe
     ConvertFrom-FieldEtwNetworkEvent, Test-FieldEtwFixture, `
     Test-FieldTraceOwner, Test-FieldPcapngBytes, Test-FieldPcapngFile, `
     Invoke-FieldSocketFixture, Get-FieldVerdict, `
-    Get-FieldLifecycleGrade, Get-FieldPacketGrade, `
+    Get-FieldLifecycleGrade, Get-FieldPacketGrade, Get-FieldSummary, `
     Start-FieldNetworkTrace, Stop-FieldNetworkTrace, `
     Read-FieldNetworkTrace, New-FieldExecutableLease, `
     Assert-FieldExecutableLease, ConvertFrom-FieldApplicationLogLine, `

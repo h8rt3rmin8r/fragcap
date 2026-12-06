@@ -160,10 +160,69 @@ Param(
         Write-Host ("{0} {1}{2} {3}" -f $stamp, $tag, $label, $Message) -ForegroundColor $color
     }
 
+    function Register-FieldCloseoutFailure {
+        [CmdletBinding()]
+        Param([Parameter(Mandatory=$true)]$Result,
+            [Parameter(Mandatory=$true)][string]$Step,
+            [Parameter(Mandatory=$true)][System.Exception]$Failure)
+        $Result.runner_error = $true
+        $Result.cleanup = 'uncertain'
+        $Result['verdict'] = 'incomplete'
+        $message = "field closeout $Step failed: $($Failure.Message)"
+        $Result.limitations.Add($message)
+        try { Write-ShruggieLog $message -Level Error } catch {}
+    }
+
     function Send-FieldMessage {
         [CmdletBinding()]
         Param($Writer, [hashtable]$Message)
         $Writer.WriteLine(($Message | ConvertTo-Json -Depth 12 -Compress))
+    }
+
+    function Get-FieldWorkerIdentityMismatch {
+        [CmdletBinding()]
+        Param($Hello, [int]$ProcessId, [bool]$ExpectedElevated,
+            [string]$Nonce, [string]$Sid, [string]$CreatedAt,
+            [string]$Path)
+        if ($null -eq $Hello -or
+            $Hello -isnot [System.Collections.IDictionary] -or
+            $Hello['kind'] -cne 'hello') { return 'kind' }
+        if ($Hello['pid'] -isnot [ValueType] -or
+            $Hello['pid'] -ne $ProcessId) { return 'pid' }
+        if ($Hello['elevated'] -isnot [bool] -or
+            $Hello['elevated'] -ne $ExpectedElevated) {
+            return 'elevation'
+        }
+        if ($Hello['nonce'] -cne $Nonce) { return 'nonce' }
+        if ($Hello['sid'] -cne $Sid) { return 'sid' }
+        try {
+            $expected = [datetimeoffset]::Parse($CreatedAt,
+                [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::RoundtripKind).
+                UtcDateTime.Ticks
+            $actualValue = $Hello['created_at']
+            $actual = if ($actualValue -is [datetime]) {
+                $actualValue.ToUniversalTime().Ticks
+            } elseif ($actualValue -is [datetimeoffset]) {
+                $actualValue.UtcDateTime.Ticks
+            } elseif ($actualValue -is [string]) {
+                [datetimeoffset]::Parse($actualValue,
+                    [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::RoundtripKind).
+                    UtcDateTime.Ticks
+            } else { return 'created_at' }
+            if ($actual -ne $expected) { return 'created_at' }
+        } catch { return 'created_at' }
+        if ($Hello['path'] -isnot [string]) { return 'path' }
+        try {
+            $expectedPath = [System.IO.Path]::GetFullPath($Path)
+            $actualPath = [System.IO.Path]::GetFullPath($Hello['path'])
+            if (-not $expectedPath.Equals($actualPath,
+                    [System.StringComparison]::OrdinalIgnoreCase)) {
+                return 'path'
+            }
+        } catch { return 'path' }
+        return $null
     }
 
     function Read-FieldMessage {
@@ -180,7 +239,26 @@ Param(
         $line = $Pending.task.Result
         $Pending.task = $null
         if ($null -eq $line) { throw 'hidden worker pipe closed' }
-        try { return ConvertFrom-Json -InputObject $line -AsHashtable }
+        try {
+            $message = ConvertFrom-Json -InputObject $line -AsHashtable
+            # PowerShell 7.0-7.6 may turn ISO JSON strings into DateTime.
+            # Keep the worker protocol's timestamps as canonical UTC strings
+            # before later identity, liveness, and lag comparisons.
+            if ($message -is [System.Collections.IDictionary]) {
+                foreach ($key in @('created_at','received_at','observed_at')) {
+                    if (-not ($message.Keys -contains $key)) { continue }
+                    $value = $message[$key]
+                    if ($value -is [datetime]) {
+                        $message[$key] =
+                            $value.ToUniversalTime().ToString('o')
+                    } elseif ($value -is [datetimeoffset]) {
+                        $message[$key] =
+                            $value.ToUniversalTime().ToString('o')
+                    }
+                }
+            }
+            return $message
+        }
         catch { throw 'hidden worker sent malformed JSON' }
     }
 
@@ -208,14 +286,21 @@ Param(
                 [void]$process.WaitForExit(5000)
                 throw 'hidden command exceeded its finite bound'
             }
-            if ($stdout.Result.Length -gt 262144 -or
-                $stderr.Result.Length -gt 262144) {
+            $drain = [System.Threading.Tasks.Task]::WhenAll(
+                [System.Threading.Tasks.Task[]]@($stdout,$stderr))
+            if (-not $drain.Wait(5000)) {
+                throw 'hidden command output remained open after process exit'
+            }
+            $outText = $stdout.GetAwaiter().GetResult()
+            $errText = $stderr.GetAwaiter().GetResult()
+            if ($outText.Length -gt 262144 -or
+                $errText.Length -gt 262144) {
                 throw 'hidden command output exceeded 256 KiB'
             }
             return [pscustomobject]@{
                 exit_code = $process.ExitCode
-                stdout = $stdout.Result
-                stderr = $stderr.Result
+                stdout = $outText
+                stderr = $errText
             }
         } finally { $process.Dispose() }
     }
@@ -737,7 +822,7 @@ Param(
     Import-Module (Join-Path $PSScriptRoot 'InstalledFieldTest.psm1')
     if (-not [System.IO.Path]::IsPathFullyQualified($InstalledExe) -or
         -not [System.IO.File]::Exists($InstalledExe)) {
-        Write-ShruggieLog 'InstalledExe must name an existing absolute file.' 'Error'
+        Write-ShruggieLog 'InstalledExe must name an existing absolute file.' -Level Error
         exit 2
     }
     $installed = [System.IO.Path]::GetFullPath($InstalledExe)
@@ -747,20 +832,20 @@ Param(
         if (-not [System.IO.Path]::IsPathFullyQualified($path) -or
             -not [System.IO.Directory]::Exists(
                 [System.IO.Path]::GetDirectoryName($path))) {
-            Write-ShruggieLog 'Output paths must have an existing absolute parent.' 'Error'
+            Write-ShruggieLog 'Output paths must have an existing absolute parent.' -Level Error
             exit 2
         }
     }
     if ($Out -and [System.IO.File]::Exists($Out)) {
-        Write-ShruggieLog 'Out already exists; use a new exact path.' 'Error'
+        Write-ShruggieLog 'Out already exists; use a new exact path.' -Level Error
         exit 2
     }
     if ($ReportPath -and [System.IO.File]::Exists($ReportPath)) {
-        Write-ShruggieLog 'ReportPath already exists; use a new exact path.' 'Error'
+        Write-ShruggieLog 'ReportPath already exists; use a new exact path.' -Level Error
         exit 2
     }
     if ($TracePath -and [System.IO.File]::Exists($TracePath)) {
-        Write-ShruggieLog 'TracePath already exists; use a new exact path.' 'Error'
+        Write-ShruggieLog 'TracePath already exists; use a new exact path.' -Level Error
         exit 2
     }
     $destinations = @($Out, $ReportPath, $TracePath) |
@@ -769,13 +854,13 @@ Param(
         }
     if (@($destinations | Select-Object -Unique).Count -ne
         $destinations.Count) {
-        Write-ShruggieLog 'Output, report, and trace paths must differ.' 'Error'
+        Write-ShruggieLog 'Output, report, and trace paths must differ.' -Level Error
         exit 2
     }
     if ($ApplicationLogPath -and $destinations -contains
         [System.IO.Path]::GetFullPath($ApplicationLogPath)) {
         Write-ShruggieLog `
-            'ApplicationLogPath must differ from output destinations.' 'Error'
+            'ApplicationLogPath must differ from output destinations.' -Level Error
         exit 2
     }
     if ($RecoveryJournalPath -and @($Out,$ReportPath,$TracePath,
@@ -784,14 +869,14 @@ Param(
                     [System.IO.Path]::GetFullPath($RecoveryJournalPath),
                     [System.StringComparison]::OrdinalIgnoreCase)
             }) {
-        Write-ShruggieLog 'Recovery journal path must be separate.' 'Error'
+        Write-ShruggieLog 'Recovery journal path must be separate.' -Level Error
         exit 2
     }
     if ($Out -and $ReportPath -and
         [System.IO.Path]::GetFullPath($Out).Equals(
             [System.IO.Path]::GetFullPath($ReportPath),
             [System.StringComparison]::OrdinalIgnoreCase)) {
-        Write-ShruggieLog 'Out and ReportPath must differ.' 'Error'
+        Write-ShruggieLog 'Out and ReportPath must differ.' -Level Error
         exit 2
     }
     $result = New-FieldResult $installed $TargetId `
@@ -804,9 +889,10 @@ Param(
     if (-not $PSCmdlet.ShouldProcess($installed,
         'Start one hidden installed field-test worker')) { exit 0 }
     $name = 'fragcap-field-' + [guid]::NewGuid().ToString('N')
-    $pipe = New-FieldPipe $name
+    $pipe = $null
     $child = $null
     try {
+        $pipe = New-FieldPipe $name
         $child = Start-FieldWorker $name
         $connected = $pipe.WaitForConnectionAsync()
         if (-not $connected.Wait(45000)) {
@@ -825,14 +911,12 @@ Param(
             $workerBorn = $child.StartTime.ToUniversalTime().ToString('o')
             $workerPath = [System.IO.Path]::GetFullPath(
                 (Get-FieldProcessImagePath $child.Id))
-            if ($null -eq $hello -or $hello.kind -ne 'hello' -or
-                $hello.pid -ne $child.Id -or -not $hello.elevated -or
-                $hello.nonce -ne $name -or $hello.sid -ne $sid -or
-                $hello.created_at -ne $workerBorn -or
-                -not $workerPath.Equals(
-                    [System.IO.Path]::GetFullPath($hello.path),
-                    [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw 'worker identity or elevation could not be verified'
+            $mismatch = Get-FieldWorkerIdentityMismatch `
+                -Hello $hello -ProcessId $child.Id `
+                -ExpectedElevated $true -Nonce $name -Sid $sid `
+                -CreatedAt $workerBorn -Path $workerPath
+            if ($mismatch) {
+                throw "worker identity or elevation could not be verified ($mismatch)"
             }
             $result['worker'] = @{
                 pid = $hello.pid
@@ -948,7 +1032,7 @@ Param(
                         }
                         Write-ShruggieLog `
                             'READY: start the target normally; no further prompts.' `
-                            'Success'
+                            -Level Success
                     }
                     'terminal' {
                         if ($message.retryable -and
@@ -1055,27 +1139,44 @@ Param(
                 $result.limitations.Add(
                     'The exact Capture child needed forced termination.')
             }
-            Write-ShruggieLog "Field verdict: $($result.verdict); packets: $($result.packets); artifact: $($result.artifact)." 'Info'
+            Write-ShruggieLog "Field verdict: $($result.verdict); packets: $($result.packets); artifact: $($result.artifact)." -Level Info
             Send-FieldMessage $writer @{ op = 'quit' }
         } finally { $reader.Dispose(); $writer.Dispose() }
     } catch {
         $result.limitations.Add($_.Exception.Message)
+        $result.runner_error = $true
         $result['verdict'] = 'incomplete'
-        Write-ShruggieLog $_.Exception.Message 'Error'
+        Write-ShruggieLog $_.Exception.Message -Level Error
     } finally {
-        $pipe.Dispose()
+        if ($null -ne $pipe) {
+            try { $pipe.Dispose() }
+            catch { Register-FieldCloseoutFailure $result 'pipe disposal' `
+                $_.Exception }
+        }
         if ($null -ne $child) {
-            if (-not $child.WaitForExit(5000)) {
-                if ($PSCmdlet.ShouldProcess(
-                    "worker PID $($child.Id)",
-                    'Stop exact owned hidden worker')) {
-                    $child.Kill($true)
-                    [void]$child.WaitForExit(5000)
+            try {
+                if (-not $child.WaitForExit(5000)) {
+                    if ($PSCmdlet.ShouldProcess(
+                        "worker PID $($child.Id)",
+                        'Stop exact owned hidden worker')) {
+                        $child.Kill($true)
+                        [void]$child.WaitForExit(5000)
+                    }
                 }
+            } catch {
+                Register-FieldCloseoutFailure $result 'worker stop' `
+                    $_.Exception
             }
-            if ($child.HasExited) { $result['worker_exited'] = $true }
-            else { $result.cleanup = 'uncertain' }
-            $child.Dispose()
+            try {
+                if ($child.HasExited) { $result['worker_exited'] = $true }
+                else { $result.cleanup = 'uncertain' }
+            } catch {
+                Register-FieldCloseoutFailure $result 'worker exit check' `
+                    $_.Exception
+            }
+            try { $child.Dispose() }
+            catch { Register-FieldCloseoutFailure $result 'worker disposal' `
+                $_.Exception }
         }
         if ($result.Contains('capture_child')) {
             try {
@@ -1097,15 +1198,43 @@ Param(
                     'Capture child exit could not be independently checked.')
             }
         }
-        $result.installed_lifecycle = Get-FieldLifecycleGrade $result
-        $result.packet_readback = Get-FieldPacketGrade $result
-        $result['verdict'] = Get-FieldVerdict $result
-        if ($ReportPath -and $PSCmdlet.ShouldProcess(
-            $ReportPath, 'Write exact optional field-test report')) {
-            $json = $result | ConvertTo-Json -Depth 12
-            [System.IO.File]::WriteAllText($ReportPath,
-                "$json`n", [System.Text.UTF8Encoding]::new($false))
+        try {
+            $result.installed_lifecycle = Get-FieldLifecycleGrade $result
+            $result.packet_readback = Get-FieldPacketGrade $result
+            $result['verdict'] = Get-FieldVerdict $result
+        } catch {
+            Register-FieldCloseoutFailure $result 'grading' $_.Exception
         }
+        try {
+            if ($ReportPath -and $PSCmdlet.ShouldProcess(
+                $ReportPath, 'Write exact optional field-test report')) {
+                $json = $result | ConvertTo-Json -Depth 12
+                [System.IO.File]::WriteAllText($ReportPath,
+                    "$json`n", [System.Text.UTF8Encoding]::new($false))
+            }
+        } catch {
+            Register-FieldCloseoutFailure $result 'report write' `
+                $_.Exception
+        }
+    }
+    # This bounded public projection permits readback without a report file.
+    # It contains no target name, identifier, executable path, or packet data.
+    try {
+        Write-Output ((Get-FieldSummary $result) | ConvertTo-Json -Compress)
+    } catch {
+        # Even a summary projection defect must leave a bounded, unmistakably
+        # incomplete record for the parent worker to classify.
+        Write-Output ([ordered]@{
+            event = 'field.summary'; fixture = $result.fixture
+            startup = $result.startup; armed = [bool]$result.armed
+            acquired = [bool]$result.acquired
+            stop_reason = $result.stop_reason; cleanup = 'uncertain'
+            zero_sink = [bool]$result.zero_sink; artifact = $result.artifact
+            packet_readback = 'incomplete'; installed_lifecycle = 'incomplete'
+            verdict = 'incomplete'; owned_residue = 'uncertain'
+        } | ConvertTo-Json -Compress)
+        $result.runner_error = $true
+        $result['verdict'] = 'incomplete'
     }
     if ($result.verdict -ne 'complete') { exit 1 }
     exit 0

@@ -165,6 +165,14 @@ jobs:
           python-version: '3.12'
           architecture: x64
 
+      - name: Verify Windows Installer property quoting
+        shell: pwsh
+        run: |
+          $msis = @(Get-ChildItem -LiteralPath dist -Filter 'fragcap-*-x86_64.msi' -File)
+          if ($msis.Count -ne 1) { throw "Expected one candidate MSI, found $($msis.Count)" }
+          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/Test-PackageCertificationMsiCommand.ps1 -ScratchRoot "$env:RUNNER_TEMP" -MsiPath $msis[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw "MSI command fixture exited $LASTEXITCODE" }
+
       - name: Certify final bytes and lifecycle
         shell: pwsh
         run: |
