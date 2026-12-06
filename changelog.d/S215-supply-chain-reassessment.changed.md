@@ -1,2 +1,4 @@
 <!-- spec-impact: 24.2, 24.3, 27.3 -->
 **2026-12-06** Reassess the exact critical release dependencies, evidence generators, duplicate compatibility lines, yanked tool dependency, and unsafe boundary under [#645](https://github.com/h8rt3rmin8r/fragcap/issues/645); correct stale Rust floor and dependency-use descriptions, upgrade the pinned notice generator after exact output validation, and retain finite exceptions with blocking offline and hosted audit checks.
+
+**2026-12-06** Address fresh hosted audit blockers on [PR #647](https://github.com/h8rt3rmin8r/fragcap/pull/647) by advancing the site DOMPurify override and frozen lock to 3.5.1 and replacing yanked `pin-project-lite@0.2.17` in the root and six isolated Rust audit locks with reviewed non-yanked 0.2.19; remeasure governed graph digests and rerun affected gates on the corrected head without an advisory ignore or new yanked exception.

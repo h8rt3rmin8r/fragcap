@@ -24,5 +24,8 @@
 - [x] Does the specification retain blocking graph, advisory, source, license, ban, yanked, unsafe, and review-cadence checks?
 - [x] Are stale, widened, and mismatched review or exception records negative cases?
 - [x] Does it separate repository-controlled gate results from installed-product or future field claims?
+- [x] Does the bounded hosted-gate extension name the exact new advisory and yanked-package findings, patched versions, and refusal to add ignores?
+- [x] Does it require the yanked package to be removed from the root and all six isolated Rust audit locks, with no unreviewed graph substitution?
+- [x] Does it require fresh graph, evidence, local CI, and hosted results after either lock changes instead of reusing the initial PR-head pass?
 
 No unresolved requirements question remains before planning.

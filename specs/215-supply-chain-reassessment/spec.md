@@ -50,12 +50,27 @@ A release maintainer needs current generator tools to produce a complete softwar
 1. **Given** the selected reviewed generator versions, **when** release evidence is generated, **then** both files pass the repository's independent content and graph reconciliation.
 2. **Given** a stale unsafe review or a changed unsafe graph without matching review evidence, **when** the gate runs, **then** it fails.
 
+### User Story 4 - Resolve new hosted findings on the published candidate (Priority: P1)
+
+A maintainer needs a newly published S215 candidate to remain blocked when fresh hosted advisory or yanked-package intelligence finds a real problem that the earlier local audit did not see, and to clear the findings through exact reviewed updates rather than ignores.
+
+**Why this priority**: The first hosted audit of PR #647 found two new site advisories on the pinned DOMPurify override and a newly yanked Rust package in the locked product graph. A prior local pass is evidence for its own source revision, not the corrected final head.
+
+**Independent Test**: Reconcile the site override and frozen lock with the official patched range, update the exact yanked Rust package in the root and six isolated audit locks after source and compatibility review, remeasure all governed graph digests, and rerun repository and hosted gates on the corrected head.
+
+**Acceptance Scenarios**:
+
+1. **Given** the site lock resolves the vulnerable DOMPurify 3.4.17 override, **when** the full site audit runs, **then** the two named advisories block without an ignore; after a reviewed 3.5.1 override and frozen lock update, the audit and site build pass.
+2. **Given** the root and six isolated Rust audit locks resolve yanked `pin-project-lite@0.2.17`, **when** their supply-chain audits run, **then** they block; after reviewed non-yanked 0.2.19 lock updates with remeasured governed graph digests and source checks, the gates pass without a new exception.
+3. **Given** either lock has changed after the initial PR head, **when** completion is reported, **then** all affected local and hosted checks are rerun on the corrected final head and the earlier results remain labeled with their original revision.
+
 ### Edge Cases
 
 - A generator upgrade can keep the same yanked transitive package; the exception may not be removed merely because the generator version changed.
 - A duplicate package may appear only in optional or platform-specific governed metadata; absence from one selected `cargo tree` is not proof that the exception is unused.
 - A newly published advisory or yanked package can make a current dated policy fail; the live advisory gate remains blocking.
 - A graph or tool version change requires new exact evidence and must not borrow a review from the prior graph.
+- A new hosted advisory or yanked finding discovered after initial publication is a blocking change request; an earlier green local run cannot be reused as final-head evidence after either lock changes.
 
 ## Requirements
 
@@ -69,6 +84,9 @@ A release maintainer needs current generator tools to produce a complete softwar
 - **FR-006**: The project MUST keep graph, advisory, yanked, license, ban, source, review-cadence, unsafe-review, and exception gates blocking for the governed product graph; generator-tool graph advisory findings MUST receive a separate exact-invocation assessment and MUST NOT be represented as a clean product or tool audit; tests MUST reject stale and mismatched records.
 - **FR-007**: The project MUST produce a traceable review record mapping each changed policy entry to current graph, source, advisory, and compatibility evidence and describe any residual exception honestly.
 - **FR-008**: The project MUST preserve the current product runtime behavior and must not absorb issue #640's separate `smoltcp` and `heapless` replacement into this review slice.
+- **FR-009**: The project MUST resolve the two DOMPurify site advisories reported on PR #647 by moving the exact site override and frozen lock to a reviewed patched version, with no audit ignore or reduced audit scope.
+- **FR-010**: The project MUST replace newly yanked `pin-project-lite@0.2.17` in the root and all six isolated Rust audit locks with a reviewed non-yanked exact version, remeasure all affected governed graph digests, and preserve every blocking yanked-package gate.
+- **FR-011**: The project MUST repeat graph, source, release-evidence, site, and full CI checks affected by either lock change on the corrected final head, and MUST distinguish prior-revision local results from final-head hosted results.
 
 ### Key Entities
 
@@ -86,6 +104,7 @@ A release maintainer needs current generator tools to produce a complete softwar
 - **SC-003**: The governed offline supply-chain gate and full repository CI gate pass on the final slice head; controlled stale, mismatched, and widened-record tests still fail as designed.
 - **SC-004**: The exact release graph produces software-bill-of-materials and notice outputs that pass independent repository validation after any generator change.
 - **SC-005**: The final review record names each retained finite exception and its removal condition, and issue #640's separate December 15 expiry remains visible without a claim that this slice repaired it.
+- **SC-006**: The corrected final head has no unresolved site findings for GHSA-hrxw-jjj6-2g2j or GHSA-qm7q-q8h9-jg8q and no yanked `pin-project-lite@0.2.17` in the root or six isolated audit locks; its frozen site install, full audit, site tests/build, governed Rust checks, release evidence, and hosted PR checks pass without a new ignore.
 
 ## Assumptions
 
@@ -102,3 +121,4 @@ A release maintainer needs current generator tools to produce a complete softwar
 - A current locked graph and current source/advisory review determine whether each record is removed, corrected, or renewed. A newer generator version is not inherently safer if its locked transitive graph retains the same yanked package.
 - The existing review cadence remains a hard gate. A changed review date must identify reviewed evidence, and a retained exception must name one exact condition, finite expiry, owner, and removal condition.
 - Repository-controlled tests and release-evidence validation establish this implementation slice; installed-product field testing and unrelated product runtime changes are outside scope.
+- The initial hosted audit of [PR #647](https://github.com/h8rt3rmin8r/fragcap/pull/647) found [GHSA-hrxw-jjj6-2g2j](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j) and [GHSA-qm7q-q8h9-jg8q](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q) against site DOMPurify 3.4.17, plus a newly yanked `pin-project-lite@0.2.17` in the root Rust lock. The same yanked version also appeared in six isolated Rust audit locks. These are bounded release blockers within S215 because the slice promises a blocking supply-chain result; no exception or broad graph refresh is authorized by this clarification.
