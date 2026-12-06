@@ -370,9 +370,9 @@ fn create_private_control_dir(path: &Path) -> Result<(), RuntimeError> {
         use std::os::unix::fs::DirBuilderExt;
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-        return builder
+        builder
             .create(path)
-            .map_err(|e| RuntimeError::new("plugin_control_acl", e.to_string()));
+            .map_err(|e| RuntimeError::new("plugin_control_acl", e.to_string()))
     }
     #[cfg(not(unix))]
     {

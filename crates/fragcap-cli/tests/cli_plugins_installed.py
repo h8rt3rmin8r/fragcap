@@ -10,16 +10,19 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
 import json
 import os
 from pathlib import Path
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import venv
+from unittest import mock
 
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -35,11 +38,72 @@ def checked_run(argv: list[str], env: dict[str, str], *, timeout: int = 15) -> s
 
 
 def concurrent_install(argv: list[str], env: dict[str, str]) -> tuple[list[int], list[tuple[str, str]]]:
-    children = [subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, creationflags=FLAGS) for _ in range(2)]
-    outputs = [child.communicate(timeout=20) for child in children]
-    return sorted(child.returncode for child in children), outputs
+    children: list[subprocess.Popen[str]] = []
+    try:
+        for _ in range(2):
+            children.append(subprocess.Popen(
+                argv, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, creationflags=FLAGS,
+            ))
+        outputs = [child.communicate(timeout=20) for child in children]
+        return sorted(child.returncode for child in children), outputs
+    finally:
+        # A second spawn failure or either communication timeout must not leave
+        # the other installer running inside the soon-to-be-removed fixture.
+        cleanup_errors: list[str] = []
+        for child in children:
+            try:
+                if child.poll() is None:
+                    child.kill()
+            except OSError as exc:
+                cleanup_errors.append(f"kill {child.pid}: {exc}")
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cleanup_errors.append(f"wait {child.pid}: {exc}")
+            finally:
+                for pipe in (child.stdout, child.stderr):
+                    if pipe is not None:
+                        pipe.close()
+        if cleanup_errors:
+            detail = "installer cleanup failed: " + "; ".join(cleanup_errors)
+            active = sys.exception()
+            if active is None:
+                raise RuntimeError(detail)
+            active.add_note(detail)
+
+
+def verify_concurrent_install_failure_cleanup() -> None:
+    def child(pid: int) -> mock.Mock:
+        process = mock.Mock(pid=pid, stdout=io.StringIO(), stderr=io.StringIO())
+        process.poll.return_value = None
+        return process
+
+    first = child(1)
+    with mock.patch.object(subprocess, "Popen", side_effect=[first, OSError("second spawn failed")]):
+        try:
+            concurrent_install(["fixture"], {})
+        except OSError:
+            pass
+        else:
+            raise AssertionError("second spawn failure was hidden")
+    assert first.kill.call_count == first.wait.call_count == 1
+    assert first.stdout.closed and first.stderr.closed
+
+    first, second = child(1), child(2)
+    first.communicate.side_effect = subprocess.TimeoutExpired("fixture", 20)
+    with mock.patch.object(subprocess, "Popen", side_effect=[first, second]):
+        try:
+            concurrent_install(["fixture"], {})
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            raise AssertionError("installer timeout was hidden")
+    for process in (first, second):
+        assert process.kill.call_count == process.wait.call_count == 1
+        assert process.stdout.closed and process.stderr.closed
 
 
 def ready_line(process: subprocess.Popen[str]) -> dict:
@@ -90,6 +154,7 @@ def main() -> None:
     exe = args.fragcap.resolve(strict=True)
     python = args.host_python.resolve(strict=True)
     scratch = args.scratch_root.resolve(strict=True)
+    verify_concurrent_install_failure_cleanup()
     with tempfile.TemporaryDirectory(prefix="s214-installed-", dir=scratch) as temp:
         root = Path(temp)
         package = root / "relocated generic fixture é"
@@ -490,6 +555,7 @@ elif command == 'serve':
             "invalid_package_sources": 2, "supervisor_faults": 5,
             "parent_death_cleanup": "descendants_exited_and_restart_succeeded",
             "held_pipe_command": "bounded",
+            "installer_failure_cleanup": "spawn_and_timeout_reaped",
             "pre_job_gate": "no_go_refused_and_child_exit_preserved",
             "default_bulk_archives": 0,
         }, sort_keys=True))
