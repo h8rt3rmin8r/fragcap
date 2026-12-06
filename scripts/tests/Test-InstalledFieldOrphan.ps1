@@ -52,7 +52,7 @@ function Invoke-NativeFieldOrphanFixture {
     }
     [IO.File]::Delete($journalPath) # The synthetic fixture owns this exact file.
     $helper = Join-Path $PSScriptRoot 'Start-FieldOrphanFixture.ps1'
-    $pwsh = (Get-Process -Id $PID).Path
+    $pwsh = (Get-Command pwsh).Source
     $info = [Diagnostics.ProcessStartInfo]::new($pwsh)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -203,8 +203,8 @@ try {
     $selfOwner = @{
         capture_pid = $PID
         capture_created_at = ([datetimeoffset]$self.StartTime).ToUniversalTime().ToString('o')
-        capture_path = $self.Path
-        capture_sha256 = (Get-FileHash -LiteralPath $self.Path -Algorithm SHA256).Hash
+        capture_path = (Get-Command pwsh).Source
+        capture_sha256 = (Get-FileHash -LiteralPath (Get-Command pwsh).Source -Algorithm SHA256).Hash
     }
     $selfState = & $module {
         param($journal) Test-FieldCaptureOwner $journal

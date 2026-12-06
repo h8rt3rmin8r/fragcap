@@ -4,6 +4,8 @@
 # trace. Fragcap itself deliberately never adopts another controller's trace.
 # This module is Windows-only and is called only by the hidden elevated worker.
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'InstalledFieldProcess.psm1') `
+    -ErrorAction Stop
 
 $script:FieldTraceName = 'fragcap-cli'
 $script:FieldProcessProvider = '151f55dc-467d-471f-83b5-5f889d46ff66'
@@ -341,9 +343,10 @@ function Test-FieldCaptureOwner {
             $created.ToUniversalTime().Ticks) {
             return 'absent' # PID was reused by a different generation.
         }
-        if (-not [string]::Equals($process.Path, $Journal.capture_path,
+        $imagePath = Get-FieldProcessImagePath ([int]$Journal.capture_pid)
+        if (-not [string]::Equals($imagePath, $Journal.capture_path,
                 [StringComparison]::OrdinalIgnoreCase)) { return 'uncertain' }
-        $currentHash = (Get-FileHash -LiteralPath $process.Path `
+        $currentHash = (Get-FileHash -LiteralPath $imagePath `
             -Algorithm SHA256 -ErrorAction Stop).Hash
         if ($currentHash -ine $Journal.capture_sha256) { return 'uncertain' }
         return 'live'

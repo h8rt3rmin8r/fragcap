@@ -155,7 +155,13 @@ Param(
             [void](Stop-FieldNetworkTrace $trace)
             $readback = Read-FieldNetworkTrace $trace $fixture
             Assert-FieldFixture ($readback.status -eq 'fixture_proven') `
-                "native ETW fixture: $($readback.status)"
+                ("native ETW fixture: {0}; raw={1}; provider={2}; " +
+                 "shape={3}; protocol={4}; missing={5}; parse_failures={6}" -f
+                 $readback.status, $readback.first_window_events,
+                 $readback.provider_events, $readback.shape_events,
+                 $readback.protocol_events,
+                 ($readback.fixture.missing -join ','),
+                 $readback.fixture.parse_failures)
         } finally {
             if ($null -ne $trace -and $trace.active) {
                 [void](Stop-FieldNetworkTrace $trace)
@@ -180,6 +186,8 @@ Param(
         Get-Help $ThisScriptPath -Detailed
         exit 0
     }
+    Import-Module (Join-Path $PSScriptRoot `
+        '..\InstalledFieldProcess.psm1') -Force
     Import-Module (Join-Path $PSScriptRoot `
         '..\InstalledFieldTest.psm1') -Force
     try {
@@ -235,7 +243,11 @@ Param(
         $selfProcess = [System.Diagnostics.Process]::GetCurrentProcess()
         try {
             $selfBorn = $selfProcess.StartTime.ToUniversalTime().ToString('o')
-            $selfPath = $selfProcess.MainModule.FileName
+            $selfPath = Get-FieldProcessImagePath $selfProcess.Id
+            Assert-FieldFixture ([System.IO.Path]::GetFullPath($selfPath).Equals(
+                [System.IO.Path]::GetFullPath((Get-Command pwsh).Source),
+                [System.StringComparison]::OrdinalIgnoreCase)) `
+                'query-limited process path differs from current executable'
             Assert-FieldFixture (Test-FieldLiveCapture `
                 -ProcessId $selfProcess.Id -CreatedAt $selfBorn `
                 -Path $selfPath) `
@@ -268,6 +280,11 @@ Param(
             $missing.missing -contains 'udp' -and
             $missing.parse_failures -eq 0) `
             'missing event was confused with parse failure'
+        $empty = Test-FieldEtwFixture @() 77
+        Assert-FieldFixture (-not $empty.passed -and
+            $empty.missing.Count -eq 2 -and
+            $empty.parse_failures -eq 0) `
+            'empty ETW fixture was rejected or misclassified'
         $malformed = Test-FieldEtwFixture @(
             @{protocol='tcp';pid=77;local_port_bytes=[byte[]]@(1);
               remote_port_bytes=[byte[]]@(1,2)}) 77
@@ -293,6 +310,12 @@ Param(
         Assert-FieldFixture (-not $observedMissing.passed -and
             $observedMissing.missing -contains 'udp') `
             'observed ETW missing UDP was accepted'
+        $observedEmpty = Test-FieldEtwObservedEvents @() 77 `
+            50001 443 54321 443
+        Assert-FieldFixture (-not $observedEmpty.passed -and
+            $observedEmpty.missing.Count -eq 2 -and
+            $observedEmpty.parse_failures -eq 0) `
+            'empty observed ETW window was rejected or misclassified'
         $observedBad = Test-FieldEtwObservedEvents @(
             @{protocol='tcp';pid=77;sport='bad';dport=443}) `
             77 50001 443 54321 443

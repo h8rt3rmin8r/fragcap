@@ -126,7 +126,7 @@ fn probe_packet_api_module(name: &std::ffi::OsStr, required: &[&[u8]]) -> Packet
     }
 }
 
-#[cfg(not(all(feature = "live", windows)))]
+#[cfg(all(windows, not(feature = "live")))]
 pub(crate) fn effective_packet_api() -> PacketApiReadiness {
     PacketApiReadiness::NotBuilt
 }

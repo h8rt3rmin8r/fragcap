@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'InstalledFieldProcess.psm1') `
+    -ErrorAction Stop
 
 function New-FieldPipe {
     [CmdletBinding()]
@@ -244,7 +246,7 @@ function Test-FieldLiveCapture {
                 $process.StartTime.ToUniversalTime().ToString('o') -eq
                     $CreatedAt -and
                 [System.IO.Path]::GetFullPath(
-                    $process.MainModule.FileName).Equals(
+                    (Get-FieldProcessImagePath $ProcessId)).Equals(
                     [System.IO.Path]::GetFullPath($Path),
                     [System.StringComparison]::OrdinalIgnoreCase))
         } finally { $process.Dispose() }
@@ -279,7 +281,7 @@ function Start-FieldExitWatch {
     )
     $process = [System.Diagnostics.Process]::GetProcessById($ProcessId)
     try {
-        $path = $process.MainModule.FileName
+        $path = Get-FieldProcessImagePath $ProcessId
         if (-not [System.IO.Path]::GetFileName($path).Equals(
             $ExpectedImage,
             [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -343,7 +345,7 @@ function ConvertFrom-FieldEtwObservedPort {
 function Test-FieldEtwObservedEvents {
     [CmdletBinding()]
     Param(
-        [Parameter(Mandatory=$true)][object[]]$Events,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Events,
         [Parameter(Mandatory=$true)][int]$ExpectedPid,
         [Parameter(Mandatory=$true)][int]$TcpSource,
         [Parameter(Mandatory=$true)][int]$TcpDestination,
@@ -410,7 +412,7 @@ function ConvertFrom-FieldEtwNetworkEvent {
 function Test-FieldEtwFixture {
     [CmdletBinding()]
     Param(
-        [Parameter(Mandatory=$true)][object[]]$Records,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Records,
         [Parameter(Mandatory=$true)][int]$ExpectedPid
     )
     $seen = @{}
@@ -553,14 +555,20 @@ function Read-FieldNetworkTrace {
             -MaxEvents 10000 -ErrorAction Stop))
     }
     $decoded = [System.Collections.Generic.List[object]]::new()
+    $providerEvents = 0
+    $shapeEvents = 0
+    $protocolEvents = 0
     foreach ($record in $windows[0]) {
-        if ($record.ProviderName -ne $Owner.provider -or
-            $record.Properties.Count -lt 6) { continue }
+        if ($record.ProviderName -ne $Owner.provider) { continue }
+        $providerEvents++
+        if ($record.Properties.Count -lt 6) { continue }
+        $shapeEvents++
         $name = "$($record.TaskDisplayName) $($record.OpcodeDisplayName)"
         $protocol = if ($name -match 'UDP') { 'udp' }
             elseif ($name -match 'TCP') { 'tcp' }
             else { $null }
         if ($null -eq $protocol) { continue }
+        $protocolEvents++
         $decoded.Add(@{
             protocol=$protocol; pid=$record.Properties[0].Value
             dport=$record.Properties[4].Value
@@ -616,6 +624,9 @@ function Read-FieldNetworkTrace {
             $windows[1].Count
         } else { $null })
         bytes = $size
+        provider_events = $providerEvents
+        shape_events = $shapeEvents
+        protocol_events = $protocolEvents
         fixture = $check
         end_fixture = $endCheck
         bounded_windows = $true

@@ -592,6 +592,7 @@ Param(
     function Invoke-FieldWorker {
         [CmdletBinding()]
         Param([string]$Name)
+        Import-Module (Join-Path $PSScriptRoot 'InstalledFieldProcess.psm1')
         Import-Module (Join-Path $PSScriptRoot 'InstalledFieldTest.psm1')
         Import-Module (Join-Path $PSScriptRoot 'InstalledFieldOrphan.psm1')
         $traceOwner = $null
@@ -617,7 +618,7 @@ Param(
                     elevated = Test-FieldElevated
                     nonce = $Name
                     created_at = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
-                    path = (Get-Process -Id $PID).Path
+                    path = Get-FieldProcessImagePath $PID
                 }
                 while ($true) {
                     $line = $reader.ReadLine()
@@ -714,6 +715,7 @@ Param(
     }
     if ($Quiet) { $script:LogQuiet = $true }
     if ($Silent) { $script:LogSilent = $true }
+    Import-Module (Join-Path $PSScriptRoot 'InstalledFieldProcess.psm1')
     Import-Module (Join-Path $PSScriptRoot 'InstalledFieldTest.psm1')
     if (-not [System.IO.Path]::IsPathFullyQualified($InstalledExe) -or
         -not [System.IO.File]::Exists($InstalledExe)) {
@@ -804,7 +806,7 @@ Param(
             $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             $workerBorn = $child.StartTime.ToUniversalTime().ToString('o')
             $workerPath = [System.IO.Path]::GetFullPath(
-                $child.MainModule.FileName)
+                (Get-FieldProcessImagePath $child.Id))
             if ($null -eq $hello -or $hello.kind -ne 'hello' -or
                 $hello.pid -ne $child.Id -or -not $hello.elevated -or
                 $hello.nonce -ne $name -or $hello.sid -ne $sid -or
