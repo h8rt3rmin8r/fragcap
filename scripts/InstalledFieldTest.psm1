@@ -387,6 +387,37 @@ function Test-FieldEtwObservedEvents {
     }
 }
 
+function ConvertFrom-FieldEtwObservedRecord {
+    [CmdletBinding()]
+    Param(
+        [Parameter(Mandatory=$true)]$Record,
+        [Parameter(Mandatory=$true)][string]$ProviderName
+    )
+    if ($Record.ProviderName -ne $ProviderName -or
+        $Record.Properties.Count -lt 6) { return $null }
+    # Numeric provider event IDs remain available when Windows cannot resolve
+    # localized task/opcode display names. For these send/receive IDs, the six
+    # leading fields are PID, size, destination/source address, and
+    # destination/source port. Do not apply this layout to other event IDs.
+    # https://learn.microsoft.com/windows/win32/etw/tcpip-typegroup1
+    # https://learn.microsoft.com/windows/win32/etw/tcpip-sendipv6
+    # https://learn.microsoft.com/windows/uwp/debug-test-perf/device-portal-api-core
+    # Historical extracted provider manifest (IDs and field order):
+    # https://github.com/repnz/etw-providers-docs/blob/master/Manifests-Win7-7600/Microsoft-Windows-Kernel-Network.xml
+    $protocol = switch ([int]$Record.Id) {
+        { $_ -in @(10, 11, 26, 27) } { 'tcp'; break }
+        { $_ -in @(42, 43, 58, 59) } { 'udp'; break }
+        default { $null }
+    }
+    if ($null -eq $protocol) { return $null }
+    return @{
+        protocol = $protocol
+        pid = $Record.Properties[0].Value
+        dport = $Record.Properties[4].Value
+        sport = $Record.Properties[5].Value
+    }
+}
+
 function ConvertFrom-FieldEtwNetworkEvent {
     [CmdletBinding()]
     Param(
@@ -558,22 +589,32 @@ function Read-FieldNetworkTrace {
     $providerEvents = 0
     $shapeEvents = 0
     $protocolEvents = 0
+    $schemaShapes = [ordered]@{}
+    $schemaOmitted = 0
     foreach ($record in $windows[0]) {
         if ($record.ProviderName -ne $Owner.provider) { continue }
         $providerEvents++
+        $shapeKey = '{0}/{1}/{2}/{3}/{4}' -f $record.Id,
+            $record.Version, $record.Task, $record.Opcode,
+            $record.Properties.Count
+        if ($schemaShapes.Contains($shapeKey)) {
+            $schemaShapes[$shapeKey].count++
+        } elseif ($schemaShapes.Count -lt 12) {
+            $schemaShapes[$shapeKey] = [pscustomobject]@{
+                event_id = $record.Id
+                version = $record.Version
+                task = $record.Task
+                opcode = $record.Opcode
+                properties = $record.Properties.Count
+                count = 1
+            }
+        } else { $schemaOmitted++ }
         if ($record.Properties.Count -lt 6) { continue }
         $shapeEvents++
-        $name = "$($record.TaskDisplayName) $($record.OpcodeDisplayName)"
-        $protocol = if ($name -match 'UDP') { 'udp' }
-            elseif ($name -match 'TCP') { 'tcp' }
-            else { $null }
-        if ($null -eq $protocol) { continue }
+        $event = ConvertFrom-FieldEtwObservedRecord $record $Owner.provider
+        if ($null -eq $event) { continue }
         $protocolEvents++
-        $decoded.Add(@{
-            protocol=$protocol; pid=$record.Properties[0].Value
-            dport=$record.Properties[4].Value
-            sport=$record.Properties[5].Value
-        })
+        $decoded.Add($event)
     }
     $check = Test-FieldEtwObservedEvents -Events $decoded.ToArray() `
         -ExpectedPid $Fixture.pid `
@@ -585,18 +626,8 @@ function Read-FieldNetworkTrace {
     if ($null -ne $EndFixture) {
         $decoded.Clear()
         foreach ($record in $windows[1]) {
-            if ($record.ProviderName -ne $Owner.provider -or
-                $record.Properties.Count -lt 6) { continue }
-            $name = "$($record.TaskDisplayName) $($record.OpcodeDisplayName)"
-            $protocol = if ($name -match 'UDP') { 'udp' }
-                elseif ($name -match 'TCP') { 'tcp' }
-                else { $null }
-            if ($null -eq $protocol) { continue }
-            $decoded.Add(@{
-                protocol=$protocol; pid=$record.Properties[0].Value
-                dport=$record.Properties[4].Value
-                sport=$record.Properties[5].Value
-            })
+            $event = ConvertFrom-FieldEtwObservedRecord $record $Owner.provider
+            if ($null -ne $event) { $decoded.Add($event) }
         }
         $endCheck = Test-FieldEtwObservedEvents `
             -Events $decoded.ToArray() `
@@ -627,6 +658,8 @@ function Read-FieldNetworkTrace {
         provider_events = $providerEvents
         shape_events = $shapeEvents
         protocol_events = $protocolEvents
+        event_schemas = @($schemaShapes.Values)
+        omitted_schema_events = $schemaOmitted
         fixture = $check
         end_fixture = $endCheck
         bounded_windows = $true
@@ -1074,6 +1107,7 @@ Export-ModuleMember -Function New-FieldPipe, ConvertFrom-FieldEvent, New-FieldRe
     Start-FieldExitWatch, Read-FieldExitWatch, `
     ConvertFrom-FieldEtwPort, `
     ConvertFrom-FieldEtwObservedPort, Test-FieldEtwObservedEvents, `
+    ConvertFrom-FieldEtwObservedRecord, `
     ConvertFrom-FieldEtwNetworkEvent, Test-FieldEtwFixture, `
     Test-FieldTraceOwner, Test-FieldPcapngBytes, Test-FieldPcapngFile, `
     Invoke-FieldSocketFixture, Get-FieldVerdict, `

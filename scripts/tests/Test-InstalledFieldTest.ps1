@@ -154,14 +154,21 @@ Param(
             [System.Threading.Thread]::Sleep(2000)
             [void](Stop-FieldNetworkTrace $trace)
             $readback = Read-FieldNetworkTrace $trace $fixture
+            $schemas = @($readback.event_schemas | ForEach-Object {
+                '{0}/v{1}/t{2}/o{3}/p{4}x{5}' -f $_.event_id,
+                    $_.version, $_.task, $_.opcode, $_.properties,
+                    $_.count
+            }) -join ','
             Assert-FieldFixture ($readback.status -eq 'fixture_proven') `
-                ("native ETW fixture: {0}; raw={1}; provider={2}; " +
-                 "shape={3}; protocol={4}; missing={5}; parse_failures={6}" -f
+                (("native ETW fixture: {0}; raw={1}; provider={2}; " +
+                 "shape={3}; protocol={4}; missing={5}; parse_failures={6}; " +
+                 "schemas={7}; omitted_schema_events={8}") -f
                  $readback.status, $readback.first_window_events,
                  $readback.provider_events, $readback.shape_events,
                  $readback.protocol_events,
                  ($readback.fixture.missing -join ','),
-                 $readback.fixture.parse_failures)
+                 $readback.fixture.parse_failures, $schemas,
+                 $readback.omitted_schema_events)
         } finally {
             if ($null -ne $trace -and $trace.active) {
                 [void](Stop-FieldNetworkTrace $trace)
@@ -321,6 +328,64 @@ Param(
             77 50001 443 54321 443
         Assert-FieldFixture ($observedBad.parse_failures -eq 1) `
             'observed ETW parse failure was hidden'
+
+        $provider = 'Microsoft-Windows-Kernel-Network'
+        $tcpProperties = @(foreach ($value in @(77,1,0,0,443,50001)) {
+            [pscustomobject]@{ Value = $value }
+        })
+        $udpProperties = @(foreach ($value in @(77,1,0,0,443,54321)) {
+            [pscustomobject]@{ Value = $value }
+        })
+        $tcpRecord = [pscustomobject]@{
+            ProviderName = $provider; Id = 10
+            TaskDisplayName = $null; OpcodeDisplayName = $null
+            Properties = $tcpProperties
+        }
+        $udpRecord = [pscustomobject]@{
+            ProviderName = $provider; Id = 42
+            TaskDisplayName = $null; OpcodeDisplayName = $null
+            Properties = $udpProperties
+        }
+        $decodedRecords = @(
+            (ConvertFrom-FieldEtwObservedRecord $tcpRecord $provider),
+            (ConvertFrom-FieldEtwObservedRecord $udpRecord $provider)
+        )
+        $idBased = Test-FieldEtwObservedEvents $decodedRecords 77 `
+            50001 443 54321 443
+        Assert-FieldFixture ($idBased.passed -and
+            $decodedRecords[0].protocol -eq 'tcp' -and
+            $decodedRecords[1].protocol -eq 'udp') `
+            'provider event IDs with empty display metadata lost TCP/UDP'
+        foreach ($id in @(10,11,26,27)) {
+            $tcpRecord.Id = $id
+            Assert-FieldFixture ((ConvertFrom-FieldEtwObservedRecord `
+                $tcpRecord $provider).protocol -eq 'tcp') `
+                "TCP send/receive event ID $id was not recognized"
+        }
+        foreach ($id in @(42,43,58,59)) {
+            $udpRecord.Id = $id
+            Assert-FieldFixture ((ConvertFrom-FieldEtwObservedRecord `
+                $udpRecord $provider).protocol -eq 'udp') `
+                "UDP send/receive event ID $id was not recognized"
+        }
+        $tcpRecord.TaskDisplayName = 'TCP'
+        $tcpRecord.OpcodeDisplayName = 'UDP'
+        foreach ($id in @(12,49,999)) {
+            $tcpRecord.Id = $id
+            Assert-FieldFixture ($null -eq
+                (ConvertFrom-FieldEtwObservedRecord $tcpRecord $provider)) `
+                "non-payload ID $id was classified from misleading metadata"
+        }
+        $tcpRecord.Id = 10
+        $tcpRecord.ProviderName = 'unrelated-provider'
+        Assert-FieldFixture ($null -eq
+            (ConvertFrom-FieldEtwObservedRecord $tcpRecord $provider)) `
+            'unrelated provider was classified from a matching event ID'
+        $tcpRecord.ProviderName = $provider
+        $tcpRecord.Properties = @($tcpProperties[0..4])
+        Assert-FieldFixture ($null -eq
+            (ConvertFrom-FieldEtwObservedRecord $tcpRecord $provider)) `
+            'short event shape was classified without both ports'
 
         $delayed = ConvertFrom-FieldApplicationLogLine `
             '2026-12-06T10:00:00Z event completed' `
