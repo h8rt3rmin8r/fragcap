@@ -252,9 +252,12 @@ function Test-FieldTraceShape {
         return 'session_mode_mismatch'
     }
     if ($Providers.Count -ne 1) { return 'provider_count_mismatch' }
+    # This system provider reports level 0 on the hosted
+    # Windows runner even when EnableTraceEx2 requested informational level 4.
+    # Keep both observed values narrow to this exact provider and keyword.
     if ([string]$Providers[0].guid -ine $script:FieldProcessProvider -or
         [ulong]$Providers[0].keyword -ne 1 -or
-        [int]$Providers[0].level -ne 4) {
+        [int]$Providers[0].level -notin @(0, 4)) {
         return 'provider_identity_mismatch'
     }
     return 'verified'

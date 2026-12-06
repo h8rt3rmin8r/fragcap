@@ -221,6 +221,30 @@ $providers = @([pscustomobject]@{
     keyword = [ulong]1
     level = 4
 })
+$defaultLevelProvider = @([pscustomobject]@{
+    guid = $providerGuid
+    keyword = [ulong]1
+    level = 0
+})
+$defaultLevelProof = & $module {
+    param($trace,$set,$handle,$guid)
+    Test-FieldFixtureArmedTrace $trace $set $handle $guid
+} $session $defaultLevelProvider '31415' $sessionGuid
+Assert-Field ($defaultLevelProof -eq 'verified') `
+    'exact system provider level-zero readback was refused'
+foreach ($invalidLevel in @(3, 5)) {
+    $differentLevel = @([pscustomobject]@{
+        guid = $providerGuid
+        keyword = [ulong]1
+        level = $invalidLevel
+    })
+    $differentLevelProof = & $module {
+        param($trace,$set,$handle,$guid)
+        Test-FieldFixtureArmedTrace $trace $set $handle $guid
+    } $session $differentLevel '31415' $sessionGuid
+    Assert-Field ($differentLevelProof -eq 'provider_identity_mismatch') `
+        "unexpected system provider level $invalidLevel was accepted"
+}
 $armedProof = & $module {
     param($trace,$set,$handle,$guid)
     Test-FieldFixtureArmedTrace $trace $set $handle $guid
