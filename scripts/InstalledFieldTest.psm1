@@ -582,8 +582,22 @@ function Read-FieldNetworkTrace {
     $windows.Add(@(Get-WinEvent -Path $Owner.path -Oldest `
         -MaxEvents 10000 -ErrorAction Stop))
     if ($null -ne $EndFixture) {
-        $windows.Add(@(Get-WinEvent -Path $Owner.path `
-            -MaxEvents 10000 -ErrorAction Stop))
+        $started = [datetimeoffset]::Parse($EndFixture.started_at,
+            [Globalization.CultureInfo]::InvariantCulture)
+        $filter = @{
+            Path = $Owner.path
+            ProviderName = $Owner.provider
+            StartTime = $started.UtcDateTime.AddSeconds(-2)
+        }
+        try {
+            $windows.Add(@(Get-WinEvent -FilterHashtable $filter `
+                -Oldest -MaxEvents 10000 -ErrorAction Stop))
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+                throw
+            }
+            $windows.Add(@())
+        }
     }
     $decoded = [System.Collections.Generic.List[object]]::new()
     $providerEvents = 0
@@ -960,6 +974,7 @@ function Test-FieldPcapngFile {
 function Invoke-FieldSocketFixture {
     [CmdletBinding()]
     Param()
+    $started = [datetimeoffset]::UtcNow
     $tcp = [System.Net.Sockets.TcpListener]::new(
         [System.Net.IPAddress]::Loopback, 0)
     $udp = $null
@@ -1025,6 +1040,7 @@ function Invoke-FieldSocketFixture {
         }
         return [pscustomobject]@{
             passed = $true
+            started_at = $started.ToString('o')
             tcp_source_port = $tcpSourcePort
             tcp_destination_port = $tcpPort
             udp_source_port = $udpSourcePort

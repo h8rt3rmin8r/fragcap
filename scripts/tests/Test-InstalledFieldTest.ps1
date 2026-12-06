@@ -315,6 +315,11 @@ Param(
                 -Path 'C:\unrelated.exe')) `
                 'different executable passed controller READY recheck'
         } finally { $selfProcess.Dispose() }
+        $socketStart = [datetimeoffset]::Parse($socket.started_at,
+            [Globalization.CultureInfo]::InvariantCulture)
+        Assert-FieldFixture ($socketStart -le [datetimeoffset]::UtcNow -and
+            $socketStart -ge [datetimeoffset]::UtcNow.AddMinutes(-5)) `
+            'socket fixture did not retain its start time for ETL readback'
         $records = @(
             @{
                 protocol = 'tcp'; pid = 77
