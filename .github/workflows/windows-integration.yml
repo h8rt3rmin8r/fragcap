@@ -132,13 +132,17 @@ jobs:
             Copy-Item -LiteralPath (Join-Path $env:WINDIVERT_VERIFIED_ROOT $name) -Destination (Join-Path 'target\windows-integration\stage' $name)
           }
 
-      - name: Qualify native ordinary-Capture acquisition timeout when Npcap is installed
+      - name: Qualify native ordinary-Capture acquisition timeout when the packet API loads
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $wpcap = Join-Path $env:WINDIR 'System32\wpcap.dll'
-          if (-not (Test-Path -LiteralPath $wpcap -PathType Leaf)) {
-            Write-Host 'Native acquisition timeout not qualified: hosted runner has no system-loadable Npcap runtime'
+          $api = @(cargo xtask windows-integration --packet-api --binary target\windows-integration\stage\fragcap.exe)
+          if ($LASTEXITCODE -ne 0 -or $api.Count -ne 1 -or
+              $api[0] -cnotin @('packet-api=loadable', 'packet-api=unavailable')) {
+            throw 'Staged product packet API readiness could not be verified'
+          }
+          if ($api[0] -cne 'packet-api=loadable') {
+            Write-Host 'Native acquisition timeout not qualified: staged packet API cannot load with required exports'
           } else {
             $env:FRAGCAP_WINDOWS_BINARY = (Resolve-Path 'target\windows-integration\stage\fragcap.exe').Path
             $result = & cargo run --package xtask -- test-clean --locked -p fragcap-cli --features live,socket-table,etw,direct-route --test cli_capture native_acquisition_timeout_discards_observed_loopback_packets -- --ignored --exact --nocapture --test-threads=1 2>&1

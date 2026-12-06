@@ -66,6 +66,10 @@ function Invoke-NativeFieldOrphanFixture {
     $child = [Diagnostics.Process]::new()
     $child.StartInfo = $info
     $owned = $null
+    $armedHandle = $null
+    $armedGuid = $null
+    $primaryFailure = $null
+    $cleanupFailure = $null
     $startedChild = $false
     $fixtureCompleted = $false
     try {
@@ -76,20 +80,36 @@ function Invoke-NativeFieldOrphanFixture {
             throw 'native orphan helper did not arm in 15 seconds'
         }
         $line = $lineRead.Result
-        if ($line -notmatch '^ARMED:[0-9]+$' -or $child.HasExited) {
-            throw "native orphan helper failed before journal: $line"
+        if ($line -notmatch '^ARMED:([1-9][0-9]*):([0-9a-fA-F-]{36})$' -or
+            $child.HasExited) {
+            if (-not $child.HasExited) {
+                [void]$child.WaitForExit(3000)
+            }
+            $helperError = if ($child.HasExited) {
+                $child.StandardError.ReadToEnd()
+            } else { 'helper still running after invalid arm line' }
+            if ($helperError.Length -gt 800) {
+                $helperError = $helperError.Substring($helperError.Length - 800)
+            }
+            throw "native orphan helper failed before journal: line=$line; stderr=$helperError"
+        }
+        $armedHandle = $Matches[1]
+        $armedGuid = $Matches[2]
+        $parsedGuid = [guid]::Empty
+        $parsedHandle = [ulong]0
+        if (-not [guid]::TryParse($armedGuid, [ref]$parsedGuid) -or
+            $parsedGuid -eq [guid]::Empty -or
+            -not [ulong]::TryParse($armedHandle, [ref]$parsedHandle)) {
+            throw 'native orphan helper emitted an invalid trace identity'
         }
         $owned = & $module { Get-FieldTraceIdentity }
         $providers = @(& $module { Get-FieldTraceProviderSet })
         $shape = & $module {
-            param($trace,$set) Test-FieldTraceShape $trace $set
-        } $owned $providers
+            param($trace,$set,$handle,$guid)
+            Test-FieldFixtureArmedTrace $trace $set $handle $guid
+        } $owned $providers $armedHandle $armedGuid
         if ($shape -ne 'verified') {
             throw "native orphan helper trace identity is $shape"
-        }
-        $expectedHandle = $line.Substring(6)
-        if ($owned.handle -cne $expectedHandle) {
-            throw 'native orphan helper handle differs from observed trace'
         }
         $record = Write-FieldOwnerJournal -JournalPath $journalPath `
             -CapturePid $child.Id `
@@ -110,41 +130,80 @@ function Invoke-NativeFieldOrphanFixture {
             'native orphan trace remains after exact-handle recovery'
         $fixtureCompleted = $true
         Write-Output 'Installed field native orphan: exact provider, journal, owner exit, handle stop, and absence passed'
+    } catch {
+        $primaryFailure = $_
     } finally {
-        if ($startedChild -and -not $child.HasExited) {
-            $child.Kill()
-            [void]$child.WaitForExit(10000)
+        try {
+            if ($startedChild -and -not $child.HasExited) {
+                $child.Kill()
+                if (-not $child.WaitForExit(10000)) {
+                    $cleanupFailure = 'exact helper did not exit during cleanup'
+                }
+            }
+        } catch {
+            $cleanupFailure = "exact helper cleanup failed: $($_.Exception.Message)"
         }
+        $childExited = -not $startedChild -or $child.HasExited
         $child.Dispose()
         if (-not $fixtureCompleted) {
             $current = Test-FieldFixedTraceAbsent
-            if ($current.status -eq 'present' -and $null -ne $owned -and
-                $current.session_guid -ieq $owned.guid) {
+            $latest = $null
+            $enabled = @()
+            $shape = 'not_checked'
+            if ($current.status -eq 'present' -and $childExited -and
+                $null -ne $armedHandle -and $null -ne $armedGuid) {
                 try {
                     $latest = & $module { Get-FieldTraceIdentity }
                     $enabled = @(& $module { Get-FieldTraceProviderSet })
                     $shape = & $module {
-                        param($trace,$set) Test-FieldTraceShape $trace $set
-                    } $latest $enabled
-                    if ($shape -eq 'verified' -and
-                        $latest.guid -ieq $owned.guid -and
-                        $latest.handle -ceq $owned.handle) {
+                        param($trace,$set,$handle,$guid)
+                        Test-FieldFixtureArmedTrace $trace $set $handle $guid
+                    } $latest $enabled $armedHandle $armedGuid
+                    if ($shape -eq 'verified') {
                         & $module {
                             param($handle)
                             Initialize-FieldEtwQuery
                             [FieldEtwQuery]::Stop([ulong]$handle)
-                        } $owned.handle
+                        } $armedHandle
                     }
                 } catch {
-                    Write-Warning "exact owned fixture cleanup failed: $($_.Exception.Message)"
+                    $shape = "query_or_stop_error:$($_.Exception.GetType().Name)"
                 }
+            } elseif (-not $childExited) {
+                $shape = 'helper_still_live'
+            } elseif ($null -eq $armedHandle -or $null -eq $armedGuid) {
+                $shape = 'helper_identity_unavailable'
             }
             $terminal = Test-FieldFixedTraceAbsent
             if ($terminal.status -ne 'absent') {
                 $script:nativeOwnedResidual = $true
-                throw "native fixture left an unverified fixed-name trace: $($terminal.status)"
+                $observed = if ($null -eq $latest) { 'none' } else {
+                    'guid={0},handle={1},mode={2},clock={3}' -f
+                        $latest.guid,$latest.handle,$latest.mode,$latest.clock
+                }
+                $providerSummary = @($enabled | Select-Object -First 4 |
+                    ForEach-Object {
+                        '{0}/{1}/{2}' -f $_.guid,$_.keyword,$_.level
+                    }) -join ','
+                $residue = 'trace={0}; armed={1}/{2}; observed={3}; ' +
+                    'providers={4} [{5}]; proof={6}; helper_exited={7}'
+                $residue = $residue -f $terminal.status,$armedGuid,
+                    $armedHandle,$observed,$enabled.Count,$providerSummary,
+                    $shape,$childExited
+                $cleanupFailure = if ($cleanupFailure) {
+                    "$cleanupFailure; $residue"
+                } else { $residue }
             }
         }
+    }
+    if ($null -ne $primaryFailure -or $null -ne $cleanupFailure) {
+        $primary = if ($null -eq $primaryFailure) { 'none' } else {
+            $primaryFailure.Exception.Message
+        }
+        $cleanup = if ($null -eq $cleanupFailure) { 'trace_absent' } else {
+            $cleanupFailure
+        }
+        throw "native orphan fixture failed: primary=$primary; cleanup=$cleanup"
     }
 }
 
@@ -162,6 +221,30 @@ $providers = @([pscustomobject]@{
     keyword = [ulong]1
     level = 4
 })
+$armedProof = & $module {
+    param($trace,$set,$handle,$guid)
+    Test-FieldFixtureArmedTrace $trace $set $handle $guid
+} $session $providers '31415' $sessionGuid
+Assert-Field ($armedProof -eq 'verified') `
+    'exact helper-emitted trace identity was not admitted'
+$missingFirstQuery = & $module {
+    param($trace,$set,$handle,$guid)
+    Test-FieldFixtureArmedTrace $trace $set $handle $guid
+} $null $providers '31415' $sessionGuid
+Assert-Field ($missingFirstQuery -eq 'absent') `
+    'missing initial trace query was treated as verified'
+foreach ($case in @(
+    @{handle='31416';guid=$sessionGuid;providers=$providers;expected='session_handle_mismatch'},
+    @{handle='31415';guid='e7e75bcd-2cf7-4cc0-8950-a9097c24b6f5';providers=$providers;expected='session_guid_mismatch'},
+    @{handle='31415';guid=$sessionGuid;providers=@();expected='provider_count_mismatch'}
+)) {
+    $proof = & $module {
+        param($trace,$set,$handle,$guid)
+        Test-FieldFixtureArmedTrace $trace $set $handle $guid
+    } $session $case.providers $case.handle $case.guid
+    Assert-Field ($proof -eq $case.expected) `
+        "helper-emitted identity countercase was $proof, expected $($case.expected)"
+}
 $owner = @{
     schema = 1
     state = 'active'

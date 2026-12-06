@@ -17,6 +17,14 @@ function Initialize-FieldEtwQuery {
 using System;
 using System.Runtime.InteropServices;
 
+public sealed class FieldTraceIdentity {
+    public string name { get; set; }
+    public string guid { get; set; }
+    public string handle { get; set; }
+    public uint mode { get; set; }
+    public uint clock { get; set; }
+}
+
 public static class FieldEtwQuery {
     [StructLayout(LayoutKind.Sequential)]
     private struct WnodeHeader {
@@ -90,7 +98,7 @@ public static class FieldEtwQuery {
         };
     }
 
-    public static object Query(string name) {
+    public static FieldTraceIdentity Query(string name) {
         int fixedSize = Marshal.SizeOf<TraceProperties>();
         int totalSize = checked(fixedSize + 4096);
         IntPtr buffer = Marshal.AllocHGlobal(totalSize);
@@ -104,8 +112,8 @@ public static class FieldEtwQuery {
             if (status != 0) throw new InvalidOperationException(
                 "ETW trace query failed with Windows code " + status);
             properties = Marshal.PtrToStructure<TraceProperties>(buffer);
-            return new {
-                name,
+            return new FieldTraceIdentity {
+                name = name,
                 guid = properties.Wnode.Guid.ToString("D"),
                 handle = properties.Wnode.HistoricalContext.ToString(
                     System.Globalization.CultureInfo.InvariantCulture),
@@ -154,13 +162,42 @@ public static class FieldEtwQuery {
             uint status = StartTrace(out handle, name, buffer);
             if (status != 0) throw new InvalidOperationException(
                 "fixture StartTrace failed with Windows code " + status);
+            FieldTraceIdentity receipt;
+            try {
+                receipt = Query(name);
+            } catch (Exception ex) {
+                throw new InvalidOperationException(
+                    "fixture StartTrace identity query failed; trace left intact: " +
+                    ex.Message);
+            }
+            string exactHandle = handle.ToString(
+                System.Globalization.CultureInfo.InvariantCulture);
+            if (receipt == null || receipt.handle != exactHandle ||
+                receipt.guid == Guid.Empty.ToString("D")) {
+                throw new InvalidOperationException(
+                    "fixture StartTrace identity could not be verified; trace left intact");
+            }
             Guid provider = new Guid("151f55dc-467d-471f-83b5-5f889d46ff66");
             status = EnableTrace(handle, ref provider, 1, 4, 1, 0, 0,
                 IntPtr.Zero);
             if (status != 0) {
-                try { Stop(handle); } catch { /* report original enable failure */ }
+                string cleanup;
+                try {
+                    FieldTraceIdentity current = Query(name);
+                    if (current == null || current.handle != receipt.handle ||
+                        !String.Equals(current.guid, receipt.guid,
+                            StringComparison.OrdinalIgnoreCase)) {
+                        cleanup = "cleanup refused after trace identity changed";
+                    } else {
+                        Stop(handle);
+                        cleanup = "exact trace stopped";
+                    }
+                } catch (Exception ex) {
+                    cleanup = "cleanup query or stop failed: " + ex.Message;
+                }
                 throw new InvalidOperationException(
-                    "fixture EnableTrace failed with Windows code " + status);
+                    "fixture EnableTrace failed with Windows code " + status +
+                    "; " + cleanup);
             }
             return handle;
         } finally {
@@ -193,7 +230,7 @@ function Test-FieldTraceShape {
     [CmdletBinding()]
     Param(
         [Parameter(Mandatory=$true)]$Session,
-        [Parameter(Mandatory=$true)][object[]]$Providers
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Providers
     )
     if ($Session.name -cne $script:FieldTraceName) {
         return 'session_name_mismatch'
@@ -219,6 +256,26 @@ function Test-FieldTraceShape {
         [ulong]$Providers[0].keyword -ne 1 -or
         [int]$Providers[0].level -ne 4) {
         return 'provider_identity_mismatch'
+    }
+    return 'verified'
+}
+
+function Test-FieldFixtureArmedTrace {
+    [CmdletBinding()]
+    Param(
+        $Session,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Providers,
+        [Parameter(Mandatory=$true)][string]$ArmedHandle,
+        [Parameter(Mandatory=$true)][string]$ArmedGuid
+    )
+    if ($null -eq $Session) { return 'absent' }
+    $shape = Test-FieldTraceShape $Session $Providers
+    if ($shape -ne 'verified') { return $shape }
+    if ([string]$Session.handle -cne $ArmedHandle) {
+        return 'session_handle_mismatch'
+    }
+    if ([string]$Session.guid -ine $ArmedGuid) {
+        return 'session_guid_mismatch'
     }
     return 'verified'
 }

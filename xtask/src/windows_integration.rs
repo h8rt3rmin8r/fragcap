@@ -74,9 +74,27 @@ pub fn run(root: &Path, arguments: &[String]) -> io::Result<usize> {
         }
         return report(problems);
     }
+    if arguments.first().map(String::as_str) == Some("--packet-api") {
+        if !problems.is_empty() {
+            return report(problems);
+        }
+        let binary = value_after(arguments, "--binary")
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid_input("--packet-api needs --binary <path>"))?;
+        let binary = fs::canonicalize(binary)?;
+        if !binary.is_file() {
+            return Err(invalid_input("staged binary is not a file"));
+        }
+        let loadable = product_packet_api_loadable(&binary, root)?;
+        println!(
+            "packet-api={}",
+            if loadable { "loadable" } else { "unavailable" }
+        );
+        return Ok(0);
+    }
     if arguments.first().map(String::as_str) != Some("--run") {
         return Err(invalid_input(
-            "use --run hosted|physical, --validate-report <path>, or --release",
+            "use --run hosted|physical, --packet-api --binary <path>, --validate-report <path>, or --release",
         ));
     }
     if !problems.is_empty() {
@@ -209,6 +227,7 @@ fn validate_workflow(root: &Path, problems: &mut Vec<String>) {
     for marker in [
         "windows-latest",
         "--run hosted",
+        "--packet-api --binary",
         "--validate-report",
         "upload-artifact",
         "stage\\fragcap.exe",
@@ -220,6 +239,45 @@ fn validate_workflow(root: &Path, problems: &mut Vec<String>) {
     if text.contains("schedule:") || text.contains("integration/windows-native-reference-v1.json") {
         problems
             .push("Windows workflow may not be scheduled or overwrite physical evidence".into());
+    }
+    if text.contains("System32\\wpcap.dll") {
+        problems.push(
+            "Windows native fixture may not infer packet API loadability from a DLL filename"
+                .into(),
+        );
+    }
+}
+
+fn product_packet_api_loadable(binary: &Path, root: &Path) -> io::Result<bool> {
+    let result = child_output(binary, &["doctor", "--json"], root, Duration::from_secs(30))?;
+    if result.timed_out {
+        return Err(invalid_data("staged Doctor packet API probe timed out"));
+    }
+    // Doctor can return a nonzero exit status for unrelated machine findings.
+    // Its exact packet-API row, which uses the production loader and export
+    // checks, is the authority for this fixture gate.
+    parse_product_packet_api(&result.output)
+}
+
+fn parse_product_packet_api(output: &str) -> io::Result<bool> {
+    let mut rows = output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| {
+            row["section"] == "Capture driver"
+                && row["name"] == "winpcap api mode"
+                && row["scope"] == "capture"
+        });
+    let row = rows
+        .next()
+        .ok_or_else(|| invalid_data("staged Doctor omitted packet API readiness"))?;
+    if rows.next().is_some() {
+        return Err(invalid_data("staged Doctor repeated packet API readiness"));
+    }
+    match row["status"].as_str() {
+        Some("ok") => Ok(true),
+        Some("fail" | "skip") => Ok(false),
+        _ => Err(invalid_data("staged Doctor packet API status is unknown")),
     }
 }
 
@@ -1469,6 +1527,18 @@ mod tests {
             process_watcher_failure_category("secret command-line value", false, "reconciled"),
             "other-test-failure"
         );
+    }
+
+    #[test]
+    fn staged_packet_api_gate_requires_one_exact_doctor_readiness_row() {
+        let row = r#"{"section":"Capture driver","name":"winpcap api mode","scope":"capture","status":"ok"}"#;
+        assert!(parse_product_packet_api(row).unwrap());
+        assert!(!parse_product_packet_api(&row.replace("\"ok\"", "\"fail\"")).unwrap());
+        assert!(!parse_product_packet_api(&row.replace("\"ok\"", "\"skip\"")).unwrap());
+        assert!(parse_product_packet_api("{}").is_err());
+        assert!(parse_product_packet_api(&format!("{row}\n{row}")).is_err());
+        assert!(parse_product_packet_api(&row.replace("\"ok\"", "\"unknown\"")).is_err());
+        assert!(parse_product_packet_api(&row.replace("winpcap api mode", "npcap")).is_err());
     }
 
     #[test]
