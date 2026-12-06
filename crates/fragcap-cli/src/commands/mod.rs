@@ -17,6 +17,8 @@ pub mod deep_capture;
 pub mod doctor;
 pub mod extcap;
 pub mod fresh_start;
+pub(crate) mod plugin_runtime;
+pub mod plugins;
 pub(crate) mod result;
 pub mod schema;
 pub mod steam;

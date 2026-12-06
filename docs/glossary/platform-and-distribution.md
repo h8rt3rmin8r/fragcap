@@ -1,5 +1,14 @@
 # Platform and Distribution
 
+## External plugin host
+
+A separately installed local process that runs one declared plugin package and exposes its bounded event stream to authenticated loopback consumers. Fragcap's CLI installs the package, checks its lock and optional preflight through the host, supervises a run, and relays an identity-bound stop request.
+
+{: .matters }
+> The first local integration requires an explicit Python interpreter with the shared host wheel already installed. The public installer does not provision that runtime or match plugins to games. The host-generated session ID and final host/cleanup results are authoritative; Fragcap's provisional in-process Dissector trait is a separate extension seam.
+
+**See also:** [Dissector](process-and-attribution.md#dissector), [Terminal report](command-line-and-diagnostics.md#terminal-report)
+
 ## Supply-chain gate
 
 The combined offline and network-backed authority that decides whether fragcap's locked dependency graph remains eligible for release. The offline half compares complete all-feature Windows and Linux graphs plus the exact shipped Windows closure with one reviewed policy. The network half evaluates current advisories, yanks, maintenance notices, licenses, bans, and sources.

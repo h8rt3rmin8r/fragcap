@@ -28,6 +28,19 @@ mod ca;
 mod cli;
 mod color;
 mod commands;
+
+/// Reserved binary entrypoint for the Windows plugin host's Job-owned relay.
+#[cfg(windows)]
+#[doc(hidden)]
+pub const INTERNAL_HOST_GATE_ARG: &str = "--fragcap-internal-host-gate-v1";
+
+/// Called only by the binary before ordinary command parsing. The relay does
+/// not launch its interpreter until its parent assigns the relay to a Job.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_internal_host_gate(args: impl IntoIterator<Item = OsString>) -> i32 {
+    commands::plugin_runtime::run_internal_host_gate(args)
+}
 mod display;
 mod emit;
 mod events;
@@ -280,6 +293,7 @@ fn route_extcap(mut args: Vec<OsString>) -> Vec<OsString> {
                 | "__build-identity"
                 | "replay"
                 | "targets"
+                | "plugins"
                 | "technologies"
                 | "steam"
                 | "doctor"
@@ -330,6 +344,7 @@ fn dispatch(
         Command::Schema(args) => commands::schema::run_mode(&args, out, mode),
         Command::Technologies(args) => commands::technologies::run_mode(&args, out, mode),
         Command::Targets(args) => commands::targets::run_mode(&args, out, emitter, mode),
+        Command::Plugins(args) => commands::plugins::run_mode(&args, out, mode),
         Command::Catalog(args) => commands::catalog::run_mode(&args, out, mode),
         Command::Extcap(args) => commands::extcap::run_mode(&args, out, emitter, mode),
     }

@@ -343,6 +343,16 @@ pub fn default_local_data_root() -> Option<PathBuf> {
     }
 }
 
+/// Canonical per-user installation root for separately installed local plugins.
+pub fn plugin_install_root() -> Option<PathBuf> {
+    default_roaming_data_root().map(|root| root.join("plugins"))
+}
+
+/// Canonical per-user transient output and control root for local plugins.
+pub fn plugin_local_root() -> Option<PathBuf> {
+    default_local_data_root().map(|root| root.join("plugins"))
+}
+
 /// The default Deep Capture session-bundle root, or `None` when the platform
 /// application-data base cannot be determined.
 ///
