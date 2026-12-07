@@ -648,6 +648,41 @@ fn elevation_refusal(elevated: bool) -> Option<CliError> {
     }
 }
 
+/// Reject an ineffective packet API before opening ETW, a capture device, or
+/// an output. Doctor consumes the same effective probe result.
+#[cfg_attr(not(all(feature = "live", windows)), allow(dead_code))]
+fn packet_api_refusal(readiness: &crate::doctor::PacketApiReadiness) -> Option<CliError> {
+    match readiness {
+        crate::doctor::PacketApiReadiness::Loadable { .. } => None,
+        crate::doctor::PacketApiReadiness::Missing => Some(CliError::failure(
+            "the effective WinPcap-compatible packet API is missing; install Npcap with \
+             WinPcap API-compatible Mode, then run `fragcap doctor`",
+        )),
+        crate::doctor::PacketApiReadiness::Unloadable(reason) => Some(CliError::failure(format!(
+            "the effective WinPcap-compatible packet API is unloadable: {reason}; \
+                 repair Npcap and run `fragcap doctor`"
+        ))),
+        crate::doctor::PacketApiReadiness::NotBuilt => Some(CliError::failure(
+            "this binary has no live packet backend; install the full Fragcap package",
+        )),
+    }
+}
+
+/// The continuation owns all subsequent live startup work. A failed packet
+/// probe cannot enumerate interfaces, open ETW or driver handles, or create
+/// output because the continuation is never called.
+#[cfg_attr(not(all(feature = "live", windows)), allow(dead_code))]
+fn with_packet_api_preflight<T>(
+    readiness: &crate::doctor::PacketApiReadiness,
+    continue_ready: impl FnOnce() -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    if let Some(refusal) = packet_api_refusal(readiness) {
+        Err(refusal)
+    } else {
+        continue_ready()
+    }
+}
+
 /// The live path, or the no-backend failure on a build without it.
 fn live_or_absent(
     config: &EffectiveConfig,
@@ -655,11 +690,14 @@ fn live_or_absent(
 ) -> Result<CaptureComponents, CliError> {
     #[cfg(all(feature = "live", windows))]
     {
-        // Refuse before touching the driver when the session is not elevated.
-        if let Some(refusal) = elevation_refusal(crate::doctor::probe::is_elevated()) {
-            return Err(refusal);
-        }
-        live_components(config, proxy)
+        // This is before interface enumeration, ETW, session arming, or output.
+        with_packet_api_preflight(&crate::doctor::probe::effective_packet_api(), || {
+            // Refuse before touching the driver when the session is not elevated.
+            if let Some(refusal) = elevation_refusal(crate::doctor::probe::is_elevated()) {
+                return Err(refusal);
+            }
+            live_components(config, proxy)
+        })
     }
     #[cfg(not(all(feature = "live", windows)))]
     {
@@ -1494,6 +1532,54 @@ mod tests {
             elevation_refusal(true).is_none(),
             "an elevated session is not refused"
         );
+    }
+
+    #[test]
+    fn packet_api_preflight_refuses_missing_and_unloadable_before_live_components() {
+        use crate::doctor::PacketApiReadiness;
+
+        let started = std::cell::Cell::new(0);
+        for unavailable in [
+            PacketApiReadiness::Missing,
+            PacketApiReadiness::Unloadable("required dependency unavailable".into()),
+        ] {
+            let result = with_packet_api_preflight(&unavailable, || {
+                started.set(started.get() + 1);
+                Ok(())
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(started.get(), 0, "no downstream live startup after refusal");
+
+        let loadable = PacketApiReadiness::Loadable {
+            module: Some(std::path::PathBuf::from("C:\\Windows\\System32\\wpcap.dll")),
+        };
+        assert!(with_packet_api_preflight(&loadable, || {
+            started.set(started.get() + 1);
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(started.get(), 1, "loadable API continues exactly once");
+
+        let missing = packet_api_refusal(&PacketApiReadiness::Missing).unwrap();
+        assert_eq!(missing.exit(), crate::exit::Exit::FAILURE);
+        assert!(missing.message().contains("missing"));
+        assert!(missing.message().contains("fragcap doctor"));
+
+        let unloadable = packet_api_refusal(&PacketApiReadiness::Unloadable(
+            "required entry point unavailable".into(),
+        ))
+        .unwrap();
+        assert_eq!(unloadable.exit(), crate::exit::Exit::FAILURE);
+        assert!(unloadable.message().contains("unloadable"));
+        assert!(unloadable
+            .message()
+            .contains("required entry point unavailable"));
+
+        assert!(packet_api_refusal(&PacketApiReadiness::Loadable {
+            module: Some(std::path::PathBuf::from("C:\\Windows\\System32\\wpcap.dll")),
+        })
+        .is_none());
     }
 
     fn finish_all(built: BuiltSinks) {

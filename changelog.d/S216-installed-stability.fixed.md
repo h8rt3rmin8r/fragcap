@@ -1,0 +1,2 @@
+<!-- spec-impact: 10.3, 17.2, 20.3, 26.3, 27.3 -->
+Ordinary Capture refuses an unloadable packet API before starting capture, binds basename-only publisher stages only after exact process identity proof, and closes an opened ETW trace if its reader cannot start. Doctor keeps healthy history visible without treating its display cap as a current failure, and Deep Capture shows the actual direct-route candidate wait in its authorization plan.

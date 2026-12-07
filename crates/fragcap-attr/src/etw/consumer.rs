@@ -15,6 +15,7 @@
 //! the bound introduced.
 
 use std::ffi::c_void;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -144,10 +145,35 @@ impl Fanout {
 /// A live consumer. Dropping it closes the trace, which unblocks
 /// `ProcessTrace` on the consumer thread.
 pub(super) struct Consumer {
-    /// A trace handle. Plain `u64` on this binding line, which predates the
-    /// handle newtypes; `u64::MAX` is the invalid value.
-    handle: Option<u64>,
+    handle: Option<OwnedTrace>,
     thread: Option<std::thread::JoinHandle<u32>>,
+}
+
+/// Owns the trace immediately after OpenTraceW, including the interval before
+/// worker creation succeeds. A failed spawn must not strand an open trace.
+struct OwnedTrace {
+    raw: u64,
+    close: fn(u64) -> u32,
+}
+
+fn close_trace(raw: u64) -> u32 {
+    // SAFETY: only an owned, successful OpenTraceW handle reaches this call.
+    unsafe { CloseTrace(raw) }
+}
+
+impl OwnedTrace {
+    fn close(mut self) -> u32 {
+        let raw = std::mem::replace(&mut self.raw, u64::MAX);
+        (self.close)(raw)
+    }
+}
+
+impl Drop for OwnedTrace {
+    fn drop(&mut self) {
+        if self.raw != u64::MAX {
+            (self.close)(self.raw);
+        }
+    }
 }
 
 pub(super) struct ConsumerStopTiming {
@@ -177,21 +203,29 @@ impl Consumer {
         }
 
         let held = Arc::clone(&fanout);
-        let raw = handle;
-        let thread = std::thread::Builder::new()
-            .name("fragcap-etw".into())
-            .spawn(move || {
-                // Keeps the context pointer valid for the whole blocking call.
-                let _held = held;
-                let h = raw;
-                // SAFETY: the handle came from a successful `OpenTraceW` and is
-                // closed only by `Consumer::drop`, which joins this thread
-                // afterwards. `ProcessTrace` blocks until then.
-                unsafe { ProcessTrace(&h, 1, std::ptr::null(), std::ptr::null()) }
-            })
-            .ok()?;
+        Self::start_after_open(handle, close_trace, move |raw| {
+            std::thread::Builder::new()
+                .name("fragcap-etw".into())
+                .spawn(move || {
+                    // Keeps the context pointer valid for the whole blocking call.
+                    let _held = held;
+                    let h = raw;
+                    // SAFETY: the handle came from a successful OpenTraceW and is
+                    // closed by Consumer after the worker has started. ProcessTrace
+                    // blocks until that close, after which Consumer joins it.
+                    unsafe { ProcessTrace(&h, 1, std::ptr::null(), std::ptr::null()) }
+                })
+        })
+    }
 
-        Some(Consumer {
+    fn start_after_open(
+        raw: u64,
+        close: fn(u64) -> u32,
+        spawn: impl FnOnce(u64) -> io::Result<std::thread::JoinHandle<u32>>,
+    ) -> Option<Self> {
+        let handle = OwnedTrace { raw, close };
+        let thread = spawn(handle.raw).ok()?;
+        Some(Self {
             handle: Some(handle),
             thread: Some(thread),
         })
@@ -201,8 +235,7 @@ impl Consumer {
         let mut complete = true;
         let close_started = Instant::now();
         if let Some(handle) = self.handle.take() {
-            // SAFETY: this is exactly the handle returned by OpenTraceW.
-            let code = unsafe { CloseTrace(handle) };
+            let code = handle.close();
             complete &= code == ERROR_SUCCESS || code == ERROR_CTX_CLOSE_PENDING;
         }
         let close_us = u64::try_from(close_started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -313,6 +346,39 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static FAKE_CLOSES: AtomicUsize = AtomicUsize::new(0);
+    static CLOSE_TEST: Mutex<()> = Mutex::new(());
+
+    fn fake_close(_raw: u64) -> u32 {
+        FAKE_CLOSES.fetch_add(1, Ordering::SeqCst);
+        ERROR_SUCCESS
+    }
+
+    #[test]
+    fn trace_open_is_closed_once_when_worker_creation_fails() {
+        let _lock = CLOSE_TEST.lock().unwrap();
+        FAKE_CLOSES.store(0, Ordering::SeqCst);
+        let consumer = Consumer::start_after_open(42, fake_close, |_| {
+            Err(io::Error::other("synthetic thread failure"))
+        });
+        assert!(consumer.is_none());
+        assert_eq!(FAKE_CLOSES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn trace_open_is_closed_once_on_normal_stop_and_drop() {
+        let _lock = CLOSE_TEST.lock().unwrap();
+        FAKE_CLOSES.store(0, Ordering::SeqCst);
+        let mut consumer = Consumer::start_after_open(42, fake_close, |_| {
+            std::thread::Builder::new().spawn(|| ERROR_SUCCESS)
+        })
+        .expect("synthetic worker");
+        assert!(consumer.close_and_join().complete);
+        drop(consumer);
+        assert_eq!(FAKE_CLOSES.load(Ordering::SeqCst), 1);
+    }
 
     fn started(pid: u32) -> ProcessEvent {
         ProcessEvent::started(

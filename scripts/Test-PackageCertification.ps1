@@ -28,6 +28,9 @@
 .PARAMETER RequireInstallationCa
     Qualify S185 installation CA behavior for newly built candidates. Historical published-package replay omits this switch and retains its original contract.
 
+.PARAMETER PluginSmokePython
+    Exact Python 3.12+ executable for the generic installed-MSI plugin CLI smoke. Required with RequireInstallationCa. The disposable protocol peer is a test fixture, not the separately maintained shared host.
+
 .PARAMETER Quiet
     Suppress informational, success, and debug output while preserving warnings and errors. Alias: q
 
@@ -75,6 +78,9 @@ Param(
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Switch]$RequireInstallationCa,
+
+    [Parameter(Mandatory=$false,ParameterSetName='Default')]
+    [string]$PluginSmokePython = '',
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias("q")]
@@ -172,13 +178,16 @@ Param(
     }
 
     function Invoke-HiddenProcess {
-        [CmdletBinding()]
+        [CmdletBinding(DefaultParameterSetName='Tokens')]
         Param(
             [Parameter(Mandatory=$true)]
             [string]$FilePath,
 
-            [Parameter(Mandatory=$true)]
+            [Parameter(Mandatory=$true,ParameterSetName='Tokens')]
             [string[]]$ArgumentList,
+
+            [Parameter(Mandatory=$true,ParameterSetName='Raw')]
+            [string]$RawArgumentLine,
 
             [Parameter(Mandatory=$true)]
             [ValidateRange(1, 600)]
@@ -201,7 +210,13 @@ Param(
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
         $start.RedirectStandardInput = [bool]$AuthorizeDeepCapturePlan
-        foreach ($argument in $ArgumentList) { [void]$start.ArgumentList.Add($argument) }
+        if ($PSCmdlet.ParameterSetName -eq 'Raw') {
+            $start.Arguments = $RawArgumentLine
+        } else {
+            foreach ($argument in $ArgumentList) {
+                [void]$start.ArgumentList.Add($argument)
+            }
+        }
         foreach ($name in $Environment.Keys) {
             if ($null -eq $Environment[$name]) { [void]$start.Environment.Remove($name) } else { $start.Environment[$name] = [string]$Environment[$name] }
         }
@@ -273,6 +288,19 @@ Param(
         [void]$waitTask.GetAwaiter().GetResult()
         $process.WaitForExit()
         $watch.Stop()
+        # A descendant may hold inherited stdout/stderr open after this exact
+        # process exits. Keep the package-certification bound finite.
+        $drainWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        if (-not $stdoutTask.Wait(5000)) {
+            $process.Dispose()
+            throw 'child stdout did not close within its finite bound'
+        }
+        $drainMs = [Math]::Max(1, [int](
+            5000 - $drainWatch.ElapsedMilliseconds))
+        if (-not $stderrTask.Wait($drainMs)) {
+            $process.Dispose()
+            throw 'child stderr did not close within its finite bound'
+        }
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderrRemainder = $stderrTask.GetAwaiter().GetResult()
         $stderr = if ($stderrPrefix.Count -gt 0) { "$($stderrPrefix -join "`n")`n$stderrRemainder" } else { $stderrRemainder }
@@ -292,6 +320,42 @@ Param(
         return [pscustomobject]@{ ExitCode = $exitCode; Stdout = $stdout; Stderr = $stderr; ElapsedSeconds = [math]::Ceiling($watch.Elapsed.TotalSeconds); Observation = $observation }
     }
 
+    function ConvertTo-MsiRawArgumentLine {
+        [CmdletBinding()]
+        Param([Parameter(Mandatory=$true)][string[]]$Arguments)
+        $rendered = [System.Collections.Generic.List[string]]::new()
+        foreach ($argument in $Arguments) {
+            if ($argument.Contains('"') -or
+                $argument -match '[\x00-\x1F\x7F]') {
+                throw 'Windows Installer argument contains a quote or control character'
+            }
+            if ($argument -cmatch '^([A-Z_][A-Z0-9_]*)=(.*)$') {
+                $name = $Matches[1]
+                $value = $Matches[2]
+                if ($name -ceq 'INSTALLDIR') {
+                    if (-not [IO.Path]::IsPathFullyQualified($value)) {
+                        throw 'Windows Installer INSTALLDIR must be absolute'
+                    }
+                    $root = [IO.Path]::GetPathRoot($value)
+                    $value = $value.TrimEnd([char]'\')
+                    if ($value -ieq $root.TrimEnd([char]'\')) {
+                        throw 'Windows Installer INSTALLDIR cannot be a volume root'
+                    }
+                }
+                if ($value -match '\s') {
+                    $rendered.Add($name + '="' + $value + '"')
+                } else {
+                    $rendered.Add($name + '=' + $value)
+                }
+            } elseif ($argument -match '\s') {
+                $rendered.Add('"' + $argument + '"')
+            } else {
+                $rendered.Add($argument)
+            }
+        }
+        return $rendered -join ' '
+    }
+
     function Invoke-MsiOperation {
         [CmdletBinding()]
         Param(
@@ -305,11 +369,16 @@ Param(
             [string]$LogPath,
 
             [Parameter(Mandatory=$false)]
-            [int[]]$AllowedExitCodes = @(0, 3010)
+            [int[]]$AllowedExitCodes = @(0, 3010),
+
+            [Parameter(Mandatory=$false)]
+            [ValidateRange(1,600)]
+            [int]$TimeoutSeconds = 600
         )
         if (-not $script:TopLevelCmdlet.ShouldProcess(($Arguments -join ' '), "Run hidden Windows Installer case $Case")) { throw "$Case was not executed" }
         $allArguments = @($Arguments) + @('/qn', '/norestart', '/L*V', $LogPath)
-        $result = Invoke-HiddenProcess -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $allArguments -TimeoutSeconds 600
+        $rawArguments = ConvertTo-MsiRawArgumentLine -Arguments $allArguments
+        $result = Invoke-HiddenProcess -FilePath "$env:SystemRoot\System32\msiexec.exe" -RawArgumentLine $rawArguments -TimeoutSeconds $TimeoutSeconds
         if ($AllowedExitCodes -notcontains $result.ExitCode) {
             $logTail = if (Test-Path -LiteralPath $LogPath) {
                 $diagnosticLines = @(Get-Content -LiteralPath $LogPath | Select-String -Pattern 'FreshStart|WixQuietExec|Return value 3|error' | Select-Object -Last 80 | ForEach-Object { $_.Line })
@@ -331,14 +400,54 @@ Param(
             [Parameter(Mandatory=$true)]
             [string]$Name
         )
-        $installer = New-Object -ComObject WindowsInstaller.Installer
-        $database = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($MsiPath, 0))
-        $query = "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$Name'"
-        $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
-        [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
-        if ($null -eq $record) { throw "MSI property $Name is absent" }
-        return [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1)
+        $installer = $null
+        $database = $null
+        $view = $null
+        $record = $null
+        try {
+            $installer = New-Object -ComObject WindowsInstaller.Installer
+            $database = $installer.GetType().InvokeMember(
+                'OpenDatabase','InvokeMethod',$null,$installer,@($MsiPath,0))
+            $query = "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$Name'"
+            $view = $database.GetType().InvokeMember(
+                'OpenView','InvokeMethod',$null,$database,@($query))
+            [void]$view.GetType().InvokeMember(
+                'Execute','InvokeMethod',$null,$view,$null)
+            $record = $view.GetType().InvokeMember(
+                'Fetch','InvokeMethod',$null,$view,$null)
+            if ($null -eq $record) { throw "MSI property $Name is absent" }
+            return [string]$record.GetType().InvokeMember(
+                'StringData','GetProperty',$null,$record,1)
+        } finally {
+            try {
+                if ($null -ne $view) {
+                    [void]$view.GetType().InvokeMember(
+                        'Close','InvokeMethod',$null,$view,$null)
+                }
+            } finally {
+                foreach ($object in @($record,$view,$database,$installer)) {
+                    if ($null -ne $object -and
+                        [Runtime.InteropServices.Marshal]::IsComObject($object)) {
+                        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject(
+                            $object)
+                    }
+                }
+            }
+        }
+    }
+
+    function Assert-MsiSourceUnlocked {
+        [CmdletBinding()]
+        Param([Parameter(Mandatory=$true)][string]$MsiPath)
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open($MsiPath,[IO.FileMode]::Open,
+                [IO.FileAccess]::Read,[IO.FileShare]::None)
+        } catch {
+            throw "MSI metadata preflight retained a source handle: $MsiPath"
+        } finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+        }
     }
 
     function Get-ProductRegistrationCount {
@@ -798,6 +907,8 @@ Param(
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         $principal = [Security.Principal.WindowsPrincipal]::new($identity)
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-ShruggieLog 'Package certification requires an administrator runner.' -Level Error -Source Preflight; exit 2 }
+        if ($RequireInstallationCa -and [string]::IsNullOrWhiteSpace($PluginSmokePython)) { throw 'new candidate certification requires an exact Python path for installed plugin smoke' }
+        $pluginPython = if ([string]::IsNullOrWhiteSpace($PluginSmokePython)) { $null } else { Resolve-FullLiteralPath -Value $PluginSmokePython }
         $artifactRoot = Resolve-FullLiteralPath -Value $ArtifactDirectory
         $predecessor = Resolve-FullLiteralPath -Value $PredecessorPath
         $contractFile = Resolve-FullLiteralPath -Value $ContractPath
@@ -934,6 +1045,8 @@ Param(
         $currentProductCode = Get-MsiProperty -MsiPath $candidateMsi[0].FullName -Name 'ProductCode'
         $predecessorProductCode = Get-MsiProperty -MsiPath $predecessor -Name 'ProductCode'
         if ((Get-MsiProperty -MsiPath $candidateMsi[0].FullName -Name 'ProductName') -cne 'fragcap' -or (Get-MsiProperty -MsiPath $candidateMsi[0].FullName -Name 'ProductVersion') -cne $buildIdentity.version -or (Get-MsiProperty -MsiPath $candidateMsi[0].FullName -Name 'Manufacturer') -cne 'ShruggieTech' -or (Get-MsiProperty -MsiPath $candidateMsi[0].FullName -Name 'UpgradeCode') -cne '{7F3A2C4E-1D9B-4A6E-9C58-2B0E7D4F6A13}') { throw 'MSI metadata disagrees with the certified release identity' }
+        Assert-MsiSourceUnlocked -MsiPath $candidateMsi[0].FullName
+        Assert-MsiSourceUnlocked -MsiPath $predecessor
         $lifecycle = [System.Collections.Generic.List[object]]::new()
         $clean = Invoke-MsiOperation -Case 'clean-install' -Arguments @('/i', $candidateMsi[0].FullName, "INSTALLDIR=$installDirectory\") -LogPath (Join-Path $scratch 'clean-install.log')
         if ($RequireInstallationCa -and ((Test-Path -LiteralPath $preS185Roaming) -or (Test-Path -LiteralPath $preS185Local))) { throw 'first S185 installation left canonical pre-S185 user state' }
@@ -958,6 +1071,14 @@ Param(
         $lifecycle.Add([pscustomobject]@{ id = 'clean-install'; terminal = 'passed'; cleanup = 'reconciled'; elapsed_seconds = [int]$clean.ElapsedSeconds; complete = $true })
         $installedExecutable = Join-Path $installDirectory 'fragcap.exe'
         $installedSmoke = Invoke-ControlledSmoke -Surface 'installed' -Executable $installedExecutable -ScratchRoot $scratch -BaseEnvironment $cleanEnvironment -ValidationManifest $validationManifest -RequireExactGameInspectionScope $requireExactGameInspectionScope -LegacyCalibrationReplay $legacyCalibrationReplay
+        if ($RequireInstallationCa) {
+            $pluginFixture = Join-Path $PSScriptRoot 'tests/Test-InstalledPluginHost.py'
+            $pluginSmoke = Invoke-HiddenProcess -FilePath $pluginPython -ArgumentList @($pluginFixture, '--fragcap', $installedExecutable, '--python', $pluginPython, '--scratch-root', $scratch, '--expected-sha256', (Get-Sha256 -Path $zipExe)) -TimeoutSeconds 120 -Environment $cleanEnvironment
+            if ($pluginSmoke.ExitCode -ne 0) { throw "installed plugin CLI smoke failed: $($pluginSmoke.Stderr.Substring(0, [math]::Min(300, $pluginSmoke.Stderr.Length)))" }
+            $pluginSummary = $pluginSmoke.Stdout | ConvertFrom-Json -Depth 8
+            if ($pluginSummary.fixture -cne 'installed_plugin_cli' -or $pluginSummary.status -cne 'passed' -or $pluginSummary.events -ne 1 -or -not $pluginSummary.ready -or -not $pluginSummary.wrong_stop_refused -or -not $pluginSummary.exact_stop -or $pluginSummary.terminal -cne 'complete' -or $pluginSummary.bulk_archives -ne 0) { throw 'installed plugin CLI smoke summary did not reconcile' }
+            Write-ShruggieLog 'Installed MSI plugin CLI: READY, one streamed event, exact stop, and complete terminal verified.' -Level Success -Source PluginSmoke
+        }
         if ($PSCmdlet.ShouldProcess((Join-Path $installDirectory 'NOTICE'), 'Delete owned file before repair')) { Remove-Item -LiteralPath (Join-Path $installDirectory 'NOTICE') -Force }
         if ($PSCmdlet.ShouldProcess((Join-Path $installDirectory 'LICENSE'), 'Alter owned file before repair')) { [System.IO.File]::WriteAllText((Join-Path $installDirectory 'LICENSE'), 'altered', [System.Text.UTF8Encoding]::new($false)) }
         $repair = Invoke-MsiOperation -Case 'repair' -Arguments @('/fa', $candidateMsi[0].FullName) -LogPath (Join-Path $scratch 'repair.log')
@@ -1000,6 +1121,11 @@ Param(
         Test-UserFixture -Digests $userDigests
         $lifecycle.Add([pscustomobject]@{ id = 'downgrade-refusal'; terminal = 'refused_as_expected'; cleanup = 'reconciled'; elapsed_seconds = [int][math]::Ceiling($downgradeWatch.Elapsed.TotalSeconds); complete = $true })
         $installedExecutable = Join-Path $installDirectory 'fragcap.exe'
+        Import-Module (Join-Path $PSScriptRoot 'InstalledFieldTest.psm1') -Force
+        $fieldProvenance = Get-FieldMsiProvenance -Executable $installedExecutable
+        if ($fieldProvenance.state -ne 'msi_registered_path') {
+            throw "installed field-test provenance disagrees with certified MSI: $($fieldProvenance.reason)"
+        }
         $installedPe = Get-PeInspection -ExecutablePath $installedExecutable -Dumper $dumper -Policy $contract.pe_imports -Surface 'installed-msi'
         $installedIdentity = (Invoke-Fragcap -Executable $installedExecutable -Arguments @('__build-identity') -Environment $cleanEnvironment).Stdout | ConvertFrom-Json
         if (-not $legacyCalibrationReplay) {

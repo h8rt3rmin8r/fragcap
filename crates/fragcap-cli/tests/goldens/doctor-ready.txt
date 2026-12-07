@@ -14,7 +14,8 @@ Platform
 Capture driver
   npcap                          ok    version 1.79
   loopback adapter               ok    loopback capture supported
-  winpcap api mode               ok    WinPcap API compatible
+  winpcap api mode               ok    effective WinPcap-compatible packet API
+                                       loaded from C:\Windows\System32\wpcap.dll
   live backend                   ok    live capture backend is built in
   socket-table backend           ok    socket-table attribution is built in
 

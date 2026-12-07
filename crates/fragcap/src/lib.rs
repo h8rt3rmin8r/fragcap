@@ -224,6 +224,8 @@ pub mod attr {
     #[cfg(all(feature = "socket-table", windows))]
     pub use fragcap_attr::platform::{IpHelperTable, ToolhelpNamer};
 
+    #[cfg(all(feature = "etw", windows))]
+    pub use fragcap_attr::etw::path::{verify_live_start, StartPathError};
     /// The ETW process watcher, behind the `etw` feature. The scripted watcher
     /// above is the offline stand-in that drives every tier-1 test.
     #[cfg(all(feature = "etw", windows))]

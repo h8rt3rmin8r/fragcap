@@ -20,8 +20,9 @@
 //!   durable identifier. A target carrying a Steam anchor is resolved through the
 //!   install-layout cascade keyed on its app id, so its client executable and (for
 //!   `--launch`) its app id are recovered; a target carrying a stored launch
-//!   executable synthesizes directly from it. No process handle is opened and no
-//!   process memory is read (P-1).
+//!   executable synthesizes directly from it. A basename-only ETW start may be
+//!   verified with a short-lived, query-only process handle; process memory is
+//!   never read (P-1).
 //! - `--process <image>` names a raw process image directly, with optional
 //!   `--path`/`--path-regex` anchors to disambiguate two processes sharing the
 //!   name (the capability the retired `watch` carried).

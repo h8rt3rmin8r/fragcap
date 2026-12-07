@@ -18,7 +18,118 @@ use std::time::{Duration, Instant};
 use fragcap::core::{is_loopback_adapter, InterfaceInventory, SourceError};
 
 use super::progress::{PendingPhases, ProbeName};
-use super::{DeepCaptureCa, DeepCaptureInputs, Inputs, Privilege, ProxyBackendInfo, Subsystem};
+use super::{
+    DeepCaptureCa, DeepCaptureInputs, Inputs, PacketApiReadiness, Privilege, ProxyBackendInfo,
+    Subsystem,
+};
+
+/// Probe the DLL as this process would use it, before any delayed pcap import.
+/// A marker file in System32 is insufficient when the DLL or one of its own
+/// dependencies cannot load. The probe opens no capture device or trace.
+#[cfg(all(feature = "live", windows))]
+pub(crate) fn effective_packet_api() -> PacketApiReadiness {
+    // These are the delayed imports reached by interface enumeration and the
+    // ordinary live source. Checking them now keeps an incompatible DLL from
+    // crashing after session effects begin.
+    const REQUIRED: &[&[u8]] = &[
+        b"pcap_findalldevs\0",
+        b"pcap_freealldevs\0",
+        b"pcap_create\0",
+        b"pcap_set_snaplen\0",
+        b"pcap_set_promisc\0",
+        b"pcap_set_timeout\0",
+        b"pcap_activate\0",
+        b"pcap_datalink\0",
+        b"pcap_compile\0",
+        b"pcap_setfilter\0",
+        b"pcap_freecode\0",
+        b"pcap_next_ex\0",
+        b"pcap_stats\0",
+        b"pcap_geterr\0",
+        b"pcap_close\0",
+    ];
+    probe_packet_api_module(std::ffi::OsStr::new("wpcap.dll"), REQUIRED)
+}
+
+/// Run the exact production loader and export checks against a selected DLL.
+/// The parameter permits native tests to exercise load failure and missing
+/// exports without altering the installed packet driver or DLL search path.
+#[cfg(all(feature = "live", windows))]
+fn probe_packet_api_module(name: &std::ffi::OsStr, required: &[&[u8]]) -> PacketApiReadiness {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::System::LibraryLoader::{
+        FreeLibrary, GetModuleFileNameW, GetProcAddress, LoadLibraryExW, LoadLibraryW,
+        LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE,
+    };
+
+    let wide_name = name
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: `wide_name` is NUL-terminated and remains alive through the call.
+    let module = unsafe { LoadLibraryW(wide_name.as_ptr()) };
+    if module == 0 {
+        let error = std::io::Error::last_os_error();
+        // ERROR_MOD_NOT_FOUND (126) can name either the selected DLL or one
+        // of its imports. Map the same name as inert data, with the same DLL
+        // search path, so a present top-level DLL with a missing dependency
+        // remains "unloadable". This mapping runs no DLL code and is freed
+        // immediately. Other loader errors are never inferred to be absence.
+        if error.raw_os_error() == Some(126) {
+            // SAFETY: the filename is NUL-terminated and remains alive through
+            // the call; the returned data mapping is freed below if successful.
+            let data = unsafe {
+                LoadLibraryExW(wide_name.as_ptr(), 0, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE)
+            };
+            if data != 0 {
+                // SAFETY: this releases only the inert data-file mapping.
+                unsafe { FreeLibrary(data) };
+            } else if matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(2 | 3 | 126)
+            ) {
+                return PacketApiReadiness::Missing;
+            }
+        }
+        return PacketApiReadiness::Unloadable(format!(
+            "{} or a required dependency could not load: {error}",
+            name.to_string_lossy()
+        ));
+    }
+
+    let missing = required.iter().find(|symbol| {
+        // SAFETY: the module is live and each symbol is NUL-terminated.
+        unsafe { GetProcAddress(module, symbol.as_ptr()) }.is_none()
+    });
+    let mut path = vec![0u16; 32_768];
+    // SAFETY: the module is live and `path` is a writable UTF-16 buffer.
+    let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let module_path = if length == 0 || length as usize >= path.len() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+            &path[..length as usize],
+        )))
+    };
+    // SAFETY: this balances the successful LoadLibraryW above, exactly once.
+    unsafe { FreeLibrary(module) };
+    if let Some(symbol) = missing {
+        let symbol = std::str::from_utf8(&symbol[..symbol.len() - 1]).unwrap_or("unknown");
+        PacketApiReadiness::Unloadable(format!(
+            "{} lacks required {symbol} entry point",
+            name.to_string_lossy()
+        ))
+    } else {
+        PacketApiReadiness::Loadable {
+            module: module_path,
+        }
+    }
+}
+
+#[cfg(all(windows, not(feature = "live")))]
+pub(crate) fn effective_packet_api() -> PacketApiReadiness {
+    PacketApiReadiness::NotBuilt
+}
 
 /// Receives progress events around doctor probe groups.
 pub trait ProbeObserver {
@@ -1254,6 +1365,7 @@ pub fn gather_with(observer: &mut dyn ProbeObserver) -> Inputs {
             subsystem,
             privilege,
             npcap: None,
+            packet_api: PacketApiReadiness::NotBuilt,
             etw_available,
             live_available: live_availability(),
             socket_table_available: socket_table_availability(),
@@ -1303,26 +1415,15 @@ fn gather_windows(observer: &mut dyn ProbeObserver) -> Inputs {
         });
     let _ = system32;
 
-    // Whether the live backend can be touched at all. enumerate and detect_driver
-    // reach the delay-loaded `wpcap.dll` by name, which the loader resolves from
-    // the default DLL search path (System32), not from System32\Npcap: fragcap
-    // adds no npcap DLL directory and requires the WinPcap API compatibility
-    // option, which installs wpcap.dll into System32 (spec 20.3). When that copy
-    // is absent the delay-load raises a MOD_NOT_FOUND exception at the first pcap
-    // call and aborts the process before doctor can report it, so the gate is the
-    // presence of the System32 copy, not of npcap itself. npcap installed without
-    // the compatibility option (Npcap\wpcap.dll present, System32\wpcap.dll
-    // absent) is therefore not probed here, and the winpcap-api check names the
-    // fix.
-    let wpcap_loadable = system_wpcap.exists();
-
-    // The live backend answers what exists: the interface set, and whether a
-    // loopback adapter is among them. Probed only when wpcap.dll is loadable, and
-    // linked only under the `live` feature, so this returns empty and
-    // undetermined otherwise.
-    let (interfaces, loopback_supported, interface_error) =
+    // The live backend's delayed imports use the effective DLL search path.
+    // A System32 marker alone does not prove that the module and its required
+    // entry points can load. Probe that first, then enumerate only on success.
+    let (packet_api, interfaces, loopback_supported, interface_error) =
         observe(observer, ProbeName::CaptureDriverInterfaces, || {
-            live_probe(wpcap_loadable)
+            let packet_api = effective_packet_api();
+            let (interfaces, loopback_supported, interface_error) =
+                live_probe(packet_api.is_loadable());
+            (packet_api, interfaces, loopback_supported, interface_error)
         });
 
     let npcap = if npcap_present {
@@ -1363,6 +1464,7 @@ fn gather_windows(observer: &mut dyn ProbeObserver) -> Inputs {
         subsystem: Subsystem::Native,
         privilege,
         npcap,
+        packet_api,
         etw_available,
         live_available: live_availability(),
         socket_table_available: socket_table_availability(),
@@ -1422,6 +1524,58 @@ mod tests {
     use std::sync::Arc;
 
     use fragcap::core::{InterfaceRecord, LinkType};
+
+    #[cfg(all(feature = "live", windows))]
+    #[test]
+    fn native_packet_api_loader_distinguishes_success_missing_export_and_load_failure() {
+        let fixture = tempfile::tempdir().expect("private fixture directory");
+        let absent = fixture.path().join("absent-packet-api.dll");
+        let absent_result = probe_packet_api_module(absent.as_os_str(), &[b"GetProcAddress\0"]);
+        assert_eq!(absent_result, PacketApiReadiness::Missing);
+
+        let malformed = fixture.path().join("malformed-packet-api.dll");
+        std::fs::write(&malformed, b"not a Windows DLL").expect("write malformed fixture");
+        let malformed_result =
+            probe_packet_api_module(malformed.as_os_str(), &[b"GetProcAddress\0"]);
+        assert!(matches!(
+            malformed_result,
+            PacketApiReadiness::Unloadable(_)
+        ));
+        assert!(format!("{malformed_result:?}").contains("could not load"));
+
+        // The known system module tests the same LoadLibraryW/GetProcAddress
+        // path without requiring Npcap to be installed on CI runners.
+        let system = std::ffi::OsStr::new("kernel32.dll");
+        let loadable = probe_packet_api_module(system, &[b"GetProcAddress\0"]);
+        assert!(matches!(loadable, PacketApiReadiness::Loadable { .. }));
+        let missing_export = probe_packet_api_module(system, &[b"not_a_real_pcap_export\0"]);
+        assert!(matches!(missing_export, PacketApiReadiness::Unloadable(_)));
+        assert!(format!("{missing_export:?}").contains("lacks required"));
+    }
+
+    #[cfg(all(feature = "live", windows))]
+    #[test]
+    fn packet_api_in_a_private_npcap_directory_is_not_in_the_effective_search_path() {
+        let fixture = tempfile::tempdir().expect("private fixture directory");
+        let private_dir = fixture.path().join("Npcap");
+        std::fs::create_dir(&private_dir).expect("private Npcap directory");
+        let name = format!(
+            "packet-api-{}.dll",
+            fixture.path().file_name().unwrap().to_string_lossy()
+        );
+        let private_module = private_dir.join(&name);
+        let system_module = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("kernel32.dll");
+        std::fs::copy(system_module, &private_module).expect("copy loadable fixture DLL");
+
+        // This represents an API installed only beneath Npcap's private
+        // directory. The production process must not infer loadability from
+        // file presence outside its effective DLL search path.
+        let hidden = probe_packet_api_module(std::ffi::OsStr::new(&name), &[b"GetProcAddress\0"]);
+        assert_eq!(hidden, PacketApiReadiness::Missing);
+        assert!(private_module.is_file());
+    }
 
     #[test]
     fn delayed_readiness_and_tracing_report_waiting_before_release_without_changing_facts() {

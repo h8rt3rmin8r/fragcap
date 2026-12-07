@@ -8,6 +8,12 @@ Run `cargo xtask package-certification` after changing the release workflow, WiX
 
 Run `.agents/skills/shruggie-powershell/scripts/Test-ScriptCompliance.ps1 -Path scripts/Test-PackageCertification.ps1` after changing the Windows harness. The harness targets PowerShell 7, uses hidden non-interactive child processes, keeps raw MSI logs in disposable scratch, and writes only the closed public-safe report.
 
+## Installed field-test handoff
+
+Package certification uses controlled targets and scratch stores. The separate [installed Capture field-test runner](installed-field-test.md) checks an installed executable's version, hash, Doctor-reported native target store, live stderr `session.armed` event, readback, and owned cleanup while the operator starts the selected application normally. It rechecks the preflight executable bytes under a read-only file lease before launch and at READY, and verifies the armed child's image path. A changed installed executable refuses READY. Its no-game matrix runs with `pwsh -NoLogo -NoProfile -NonInteractive -File scripts/tests/Test-InstalledFieldTest.ps1`. Ordinary Capture has no default file sink; the runner requires an explicitly approved `-Out` path before it can claim packet-file readback. Package, native fixture, and installed field results are recorded as separate evidence grades.
+
+The current candidate package workflow also checks the MSI-installed CLI's generic plugin boundary. After the clean install, `scripts/tests/Test-InstalledPluginHost.py` uses the exact installed executable and a disposable Python 3.12 environment containing a small test-only protocol peer. It installs the generic package, checks Doctor readiness, receives one body-verified event over a real loopback WebSocket after READY, refuses a wrong-run stop, accepts the exact stop, and requires a complete terminal result with no default bulk archive. The fixture and its storage are removed afterward. This proves installed CLI interoperability with the declared protocol. The separately maintained shared Python host wheel is tested independently and is not supplied or certified by this fixture.
+
 ## Contract updates
 
 Treat `integration/windows-package-contract-v1.json` as reviewed release policy. A new package entry, import, artifact, lifecycle result, tool version, predecessor, or size ceiling requires a dated decision fragment and the matching specification change. Do not widen a ceiling or import list solely to make an unexplained candidate pass. Inspect the actual final bytes and explain the reason.

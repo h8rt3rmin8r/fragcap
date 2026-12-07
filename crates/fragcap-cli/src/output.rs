@@ -95,6 +95,8 @@ impl CompletionSummary {
     /// counter FR-021 requires be surfaced.
     pub fn complete_event(&self) -> Event {
         Event::SessionComplete {
+            acquired: self.acquired,
+            stop_reason: self.stop_word().to_string(),
             packets: self.packets_captured,
             attributed: self.packets_attributed,
             dropped: self.buffer_dropped.saturating_add(self.sink_dropped),
@@ -180,6 +182,8 @@ mod tests {
         assert_eq!(
             s.complete_event(),
             Event::SessionComplete {
+                acquired: false,
+                stop_reason: "source-exhausted".to_string(),
                 packets: 100,
                 attributed: 90,
                 dropped: 3,
@@ -204,5 +208,8 @@ mod tests {
         s.render(&mut out);
         assert!(out.contains("never acquired"));
         assert!(out.contains("acquisition-timeout"));
+        let event = s.complete_event().render(std::time::UNIX_EPOCH);
+        assert!(event.contains("\"acquired\":false"));
+        assert!(event.contains("\"stop_reason\":\"acquisition-timeout\""));
     }
 }

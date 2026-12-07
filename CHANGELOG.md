@@ -10,6 +10,10 @@ The one exception is the `Decisions` section, which records dated decisions to c
 
 ## [Unreleased]
 
+### Decisions
+
+- **2026-12-06:** S216 updates pinned Windows integration and package-certification workflows, the Rust toolchain, and maintained test scripts as one installed-capture stability slice. The workflow changes qualify the patched `smoltcp` and `heapless` graph, effective Npcap readiness, passive acquisition and cleanup, and a generic MSI-installed plugin-host smoke. Controlled source, native, package, and installed results remain separate; this decision does not claim a public release or private target result.
+
 ## [0.11.2] - 2026-11-17
 
 ### Changed

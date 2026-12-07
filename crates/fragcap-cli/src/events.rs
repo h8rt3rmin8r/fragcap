@@ -61,6 +61,10 @@ pub enum Event {
     },
     /// The session completed, carrying the headline counters.
     SessionComplete {
+        /// Whether a declared terminal target was actually acquired.
+        acquired: bool,
+        /// Stable terminal reason; a failed acquisition must be machine-visible.
+        stop_reason: String,
         packets: u64,
         attributed: u64,
         dropped: u64,
@@ -554,6 +558,8 @@ impl Event {
                 line.push_str(&endpoints.to_string());
             }
             Event::SessionComplete {
+                acquired,
+                stop_reason,
                 packets,
                 attributed,
                 dropped,
@@ -564,6 +570,10 @@ impl Event {
                 direction_discarded,
                 direction_unknown_discarded,
             } => {
+                line.push_str(",\"acquired\":");
+                line.push_str(if *acquired { "true" } else { "false" });
+                line.push_str(",\"stop_reason\":");
+                write_json_string(stop_reason, &mut line);
                 line.push_str(",\"packets\":");
                 line.push_str(&packets.to_string());
                 line.push_str(",\"attributed\":");
@@ -1577,6 +1587,8 @@ mod tests {
         assert!(matched.contains("\"proc\":\"game.exe\""));
 
         let complete = Event::SessionComplete {
+            acquired: false,
+            stop_reason: "acquisition-timeout".to_string(),
             packets: 10,
             attributed: 9,
             dropped: 0,
@@ -1589,6 +1601,8 @@ mod tests {
         }
         .render(now);
         assert!(complete.contains("\"packets\":10"));
+        assert!(complete.contains("\"acquired\":false"));
+        assert!(complete.contains("\"stop_reason\":\"acquisition-timeout\""));
         assert!(complete.contains("\"attributed\":9"));
         assert!(complete.contains("\"dropped\":0"));
         assert!(complete.contains("\"watching_discarded\":3"));

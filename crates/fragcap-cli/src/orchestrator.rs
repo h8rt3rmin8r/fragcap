@@ -1330,6 +1330,7 @@ fn capture_live(
                 // generation proof for a cold client's first SYN.
                 if let Some(context) = &inspection_context {
                     context.record_live_process_evidence(process_evidence);
+                    #[cfg(feature = "direct-route")]
                     if receipt.fallback_used()
                         || matches!(request, fragcap::managed_launch::ManagedLaunch::Direct(_))
                     {
@@ -1461,7 +1462,7 @@ fn capture_live(
             Ok(event) => {
                 let event_at = event.at();
                 record_bound_image(&event, &mut bound_images);
-                apply_event(event, &mut session, &mut bound, emitter, process_evidence);
+                apply_live_event(event, &mut session, &mut bound, emitter, process_evidence);
                 if let Some(watcher) = components.watcher.as_ref() {
                     process_evidence.watcher_report = Some(watcher.report());
                     process_evidence.unparseable_events = watcher.unparsed_events();
@@ -1900,7 +1901,7 @@ fn drive_live(
                 let event_at = event.at();
                 let was_active = is_active(session);
                 record_bound_image(&event, bound_images);
-                apply_event(event, session, bound, emitter, process_evidence);
+                apply_live_event(event, session, bound, emitter, process_evidence);
                 process_evidence_changed = true;
                 if managed_route {
                     publish_managed_bindings(session, process_evidence, publisher);
@@ -2275,6 +2276,68 @@ fn apply_event(
     emitter: &mut Emitter,
     process_evidence: &mut CaptureProcessEvidence,
 ) {
+    apply_event_with_path(event, session, bound, emitter, process_evidence, None);
+}
+
+/// A live ETW basename needs an independently verified path before an exact
+/// stored stage can bind. Offline replay never enters this adapter.
+#[cfg(all(feature = "etw", windows))]
+fn apply_live_event(
+    event: ProcessEvent,
+    session: &mut CaptureSession,
+    bound: &mut HashMap<u32, String>,
+    emitter: &mut Emitter,
+    process_evidence: &mut CaptureProcessEvidence,
+) {
+    let mut verified_path = None;
+    if process_evidence.shutdown_scope.is_empty() && session.needs_verified_start_path(&event) {
+        match fragcap::attr::verify_live_start(&event) {
+            Ok(path) => verified_path = Some(path),
+            Err(error) => {
+                use fragcap::deep_capture::StagePathLimitation;
+                let reason = match error {
+                    fragcap::attr::StartPathError::Unavailable => {
+                        StagePathLimitation::PathUnavailable
+                    }
+                    fragcap::attr::StartPathError::CreationMismatch => {
+                        StagePathLimitation::CreationMismatch
+                    }
+                    fragcap::attr::StartPathError::ImageMismatch => {
+                        StagePathLimitation::ImageMismatch
+                    }
+                    fragcap::attr::StartPathError::AccountSessionMismatch => {
+                        StagePathLimitation::AccountSessionMismatch
+                    }
+                };
+                process_evidence.note_stage_limitation(reason);
+                if process_evidence.stage_path_limitations.get(reason.as_str()) == Some(&1) {
+                    emitter.warn(&format!(
+                        "stage path could not be verified for pid {}: {}",
+                        event.pid(),
+                        error.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    apply_event_with_path(
+        event,
+        session,
+        bound,
+        emitter,
+        process_evidence,
+        verified_path,
+    );
+}
+
+fn apply_event_with_path(
+    event: ProcessEvent,
+    session: &mut CaptureSession,
+    bound: &mut HashMap<u32, String>,
+    emitter: &mut Emitter,
+    process_evidence: &mut CaptureProcessEvidence,
+    passive_verified_path: Option<Arc<str>>,
+) {
     let observation = process_evidence.observe_managed(&event);
     let source_retained = observation.source_retained;
     let event_at = event.at();
@@ -2286,9 +2349,10 @@ fn apply_event(
     };
     let image = assemble::image_name(&event);
 
-    session.on_process_event_with_verified_path(event, observation.verified_path.clone());
+    let verified_path = observation.verified_path.clone().or(passive_verified_path);
+    session.on_process_event_with_verified_path(event, verified_path.clone());
 
-    if event_started && observation.verified_path.is_some() {
+    if event_started && verified_path.is_some() {
         let bound_stage = session
             .tree()
             .resolve(fragcap::ProcessId(event_pid), event_at)
@@ -2299,7 +2363,7 @@ fn apply_event(
             process_evidence.note_stage_limitation(reason);
             if process_evidence.stage_path_limitations.get(reason.as_str()) == Some(&1) {
                 emitter.warn(&format!(
-                    "managed stage identity unverified: {} (pid {event_pid})",
+                    "stage identity unverified: {} (pid {event_pid})",
                     reason.as_str()
                 ));
             }
@@ -2308,7 +2372,7 @@ fn apply_event(
     if let Some(reason) = observation.limitation {
         if process_evidence.stage_path_limitations.get(reason.as_str()) == Some(&1) {
             emitter.warn(&format!(
-                "managed stage identity unverified: {} (pid {event_pid})",
+                "stage identity unverified: {} (pid {event_pid})",
                 reason.as_str()
             ));
         }
@@ -2888,6 +2952,144 @@ mod tests {
         assert_eq!(session.tree().nodes().last().unwrap().image(), image);
         assert!(evidence.stage_path_limitations.is_empty());
         assert!(String::from_utf8(output).unwrap().contains("stage.matched"));
+    }
+
+    #[cfg(all(feature = "etw", windows))]
+    #[test]
+    fn passive_live_basename_chain_queries_real_paths_before_retaining_packets() {
+        use crate::emit::{Emitter, Format, Verbosity};
+        use fragcap::deep_capture::CaptureProcessEvidence;
+        use fragcap::managed_shutdown::ProcessIdentity;
+        use fragcap::{CaptureSession, PacketDisposition, ProcessEvent, SessionConfig};
+        use std::collections::HashMap;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct HiddenChild(Child);
+        impl Drop for HiddenChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let publisher = ProcessIdentity::current().expect("current publisher identity");
+        let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let shell = std::path::PathBuf::from(system_root).join("System32\\cmd.exe");
+        let mut command = Command::new(shell);
+        command
+            .args(["/D", "/Q", "/C", "set /p X="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        let mut client = HiddenChild(command.spawn().expect("hidden finite client fixture"));
+        assert!(
+            client.0.try_wait().expect("client wait query").is_none(),
+            "the one-process fixture must remain live on its open stdin pipe"
+        );
+        let client_identity =
+            ProcessIdentity::observe(client.0.id()).expect("live client identity");
+
+        let ordinary = |path: &std::path::Path| {
+            let text = path.to_string_lossy();
+            text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+        };
+        let publisher_path = ordinary(&publisher.path);
+        let client_path = ordinary(&client_identity.path);
+        let image = |path: &str| path.rsplit(['\\', '/']).next().unwrap().to_owned();
+        let publisher_image = image(&publisher_path);
+        let client_image = image(&client_path);
+        let profile = |publisher_pattern: String| {
+            fragcap::Profile::parse(
+                &serde_json::json!({
+                    "schema": 1,
+                    "kind": "profile",
+                    "fidelity": "verified",
+                    "game": {"id": "synthetic", "name": "Synthetic"},
+                    "stage": [
+                        {"role": "client", "lifecycle": "session", "terminal": true,
+                         "match": {"exe": client_image, "path_regex":
+                            format!("(?i)^{}$", regex::escape(&client_path)),
+                            "descends_from": "publisher"}},
+                        {"role": "publisher", "lifecycle": "session",
+                         "match": {"exe": publisher_image,
+                            "path_regex": publisher_pattern}}
+                    ]
+                })
+                .to_string(),
+            )
+            .expect("synthetic exact chain")
+        };
+        let publisher_at = Timestamp::from_nanos(
+            i64::try_from(publisher.created_unix_nanos()).unwrap() + 1_000_000,
+        );
+        let client_at = Timestamp::from_nanos(
+            i64::try_from(client_identity.created_unix_nanos()).unwrap() + 1_000_000,
+        );
+        let publisher_event =
+            ProcessEvent::started(publisher.pid, 0, &publisher_image, "", publisher_at);
+        let client_event = ProcessEvent::started(
+            client_identity.pid,
+            publisher.pid,
+            &client_image,
+            "",
+            client_at,
+        );
+
+        let run = |publisher_pattern: String| {
+            let mut session = CaptureSession::new(
+                profile(publisher_pattern),
+                SessionConfig {
+                    exact_stage_ownership: true,
+                    ..Default::default()
+                },
+            );
+            session.attach(Timestamp::from_nanos(0));
+            let mut evidence = CaptureProcessEvidence::default();
+            let mut bound = HashMap::new();
+            let mut output = Vec::new();
+            let mut emitter = Emitter::new(&mut output, Format::Json, Verbosity::Normal);
+            super::apply_live_event(
+                publisher_event.clone(),
+                &mut session,
+                &mut bound,
+                &mut emitter,
+                &mut evidence,
+            );
+            assert!(!session.acquired(), "publisher alone is not the client");
+            assert_eq!(session.on_packet(64), PacketDisposition::Discarded);
+            super::apply_live_event(
+                client_event.clone(),
+                &mut session,
+                &mut bound,
+                &mut emitter,
+                &mut evidence,
+            );
+            (session, evidence)
+        };
+
+        let (mut exact, exact_evidence) = run(format!("(?i)^{}$", regex::escape(&publisher_path)));
+        assert!(exact.acquired(), "the real ordered basename chain acquires");
+        assert_eq!(exact.role_bindings().len(), 2);
+        assert_eq!(exact.on_packet(64), PacketDisposition::Retained);
+        assert_eq!(exact.stats().watching_discarded, 1);
+        assert_eq!(exact.stats().retained, 1);
+        assert!(exact_evidence.stage_path_limitations.is_empty());
+
+        let (wrong, wrong_evidence) = run(r"(?i)^C:\\Unrelated\\missing\.exe$".into());
+        assert!(
+            !wrong.acquired(),
+            "a wrong exact publisher path must refuse"
+        );
+        assert_eq!(wrong.stats().retained, 0);
+        assert!(!wrong_evidence.stage_path_limitations.is_empty());
+        client.0.kill().expect("stop exact hidden client fixture");
+        client.0.wait().expect("join exact hidden client fixture");
+        assert!(
+            client.0.try_wait().expect("client exit query").is_some(),
+            "the one owned fixture process must have exited"
+        );
     }
 
     #[cfg(windows)]

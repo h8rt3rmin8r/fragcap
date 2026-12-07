@@ -49,7 +49,7 @@ const CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
 // Leave 10 ms of the physical 50 ms sentinel budget for scheduling and
 // reinjection after the ownership wait. Queue stalls are measured separately;
 // this deadline alone cannot guarantee physical pass-through latency.
-const CANDIDATE_WAIT_NS: u64 = 40_000_000;
+const CANDIDATE_WAIT_NS: u64 = super::DIRECT_CANDIDATE_DECISION_WAIT_MS * 1_000_000;
 const SOCKET_EVENTS: usize = 4096;
 const EVENT_HISTORY_NS: i64 = 300_000_000;
 const REFUSED_FLOWS: usize = 4096;
@@ -68,7 +68,8 @@ const ACK_CLOSE_GRACE: Duration = Duration::from_secs(1);
 // observer reports CLOSE and a different owner reuses the tuple. Keep the old
 // bridge briefly so the queued packet is handled by its own route, never sent
 // raw into the new owner's connection.
-const SELECTED_RETIRE_GRACE: Duration = Duration::from_millis(100);
+const SELECTED_RETIRE_GRACE: Duration =
+    Duration::from_millis(super::DIRECT_SELECTED_RETIRE_GRACE_MS);
 const SELECTED_HISTORY_GRACE: Duration = Duration::from_secs(1);
 const MAX_ACK_WITNESSES: usize = 4096;
 
@@ -4729,6 +4730,19 @@ impl Drop for DirectPacketRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_deadline_and_selected_retirement_are_distinct_shared_values() {
+        assert_eq!(
+            CANDIDATE_WAIT_NS,
+            super::super::DIRECT_CANDIDATE_DECISION_WAIT_MS * 1_000_000
+        );
+        assert_eq!(
+            SELECTED_RETIRE_GRACE,
+            Duration::from_millis(super::super::DIRECT_SELECTED_RETIRE_GRACE_MS)
+        );
+        assert!(SELECTED_RETIRE_GRACE.as_nanos() > u128::from(CANDIDATE_WAIT_NS));
+    }
 
     #[test]
     fn udp_association_error_does_not_claim_proxy_refusal() {

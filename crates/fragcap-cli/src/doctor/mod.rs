@@ -57,6 +57,27 @@ pub struct NpcapInfo {
     pub winpcap_api_mode: bool,
 }
 
+/// Whether this process can load the packet API that its live backend uses.
+/// File presence alone cannot prove that the effective DLL and its imports work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PacketApiReadiness {
+    /// The current process loaded the DLL and its required entry points.
+    Loadable { module: Option<std::path::PathBuf> },
+    /// No effective DLL was found by the current process.
+    Missing,
+    /// A DLL was found but could not load or lacked a required entry point.
+    Unloadable(String),
+    /// This build or platform does not include live packet capture.
+    NotBuilt,
+}
+
+impl PacketApiReadiness {
+    /// Whether the effective packet API loaded in this process.
+    pub fn is_loadable(&self) -> bool {
+        matches!(self, Self::Loadable { .. })
+    }
+}
+
 /// One network interface as the machine describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IfaceInfo {
@@ -160,6 +181,8 @@ pub struct Inputs {
     pub privilege: Privilege,
     /// The npcap driver, when one is installed.
     pub npcap: Option<NpcapInfo>,
+    /// Effective packet API loadability in this exact process environment.
+    pub packet_api: PacketApiReadiness,
     /// Whether the process-event tracing session could open, or `None` when the
     /// tracing capability is not built into this binary.
     pub etw_available: Option<bool>,

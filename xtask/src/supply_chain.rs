@@ -10,7 +10,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const POLICY_REL: &str = "supply-chain/policy-v1.json";
-const HEAPLESS_ADVISORY_EXPIRY: &str = "2026-12-15";
 const HEAPLESS_ADVISORY_IDS: [&str; 9] = [
     "RUSTSEC-2026-0574",
     "RUSTSEC-2026-0575",
@@ -611,8 +610,8 @@ fn validate_policy(policy: &Value, graphs: &[Graph], today: String) -> Vec<Strin
         .get("workspace_msrv")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if msrv != "1.89" {
-        findings.push("declared-msrv: workspace policy must equal 1.89".to_string());
+    if msrv != "1.91" {
+        findings.push("declared-msrv: workspace policy must equal 1.91".to_string());
     }
     validate_graph_views(object, graphs, &mut findings);
     validate_packages(object, graphs, msrv, &mut findings);
@@ -705,6 +704,12 @@ fn validate_packages(
     .collect();
     for graph in graphs {
         for package in graph.packages.values() {
+            if package.name == "heapless" && version_gt("0.9.4", &package.version) {
+                findings.push(format!(
+                    "advisory-version: {} predates patched heapless 0.9.4",
+                    package.key
+                ));
+            }
             if let Some(source) = &package.source {
                 if !allowed.contains(source) {
                     findings.push(format!(
@@ -729,7 +734,7 @@ fn validate_packages(
                         && !license_expression_satisfied(license, &ordinary_licenses)
                 }) && !matches!(
                     (package.name.as_str(), package.version.as_str()),
-                    ("smoltcp", "0.12.0") | ("managed", "0.8.0")
+                    ("smoltcp", "0.14.0") | ("managed", "0.8.0")
                 ) {
                     findings.push(format!(
                         "license-exception: {} is outside the reviewed 0BSD pair",
@@ -1016,7 +1021,6 @@ fn validate_exceptions(object: &Map<String, Value>, today: &str, findings: &mut 
         }
         validate_governance(item, today, &format!("exception {id}"), findings);
         let rule = item.get("rule").and_then(Value::as_str).unwrap_or("");
-        let parent = item.get("parent").and_then(Value::as_str).unwrap_or("");
         let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
         let tool_version = item
             .get("tool_version")
@@ -1052,18 +1056,13 @@ fn validate_exceptions(object: &Map<String, Value>, today: &str, findings: &mut 
                 Some("0.5.9")
             )
         );
-        let used_heapless = rule == "rustsec-unsound"
-            && HEAPLESS_ADVISORY_IDS.contains(&id)
-            && package == "heapless@0.8.0"
-            && parent == "smoltcp@0.12.0"
-            && item.get("expires").and_then(Value::as_str) == Some(HEAPLESS_ADVISORY_EXPIRY);
-        if !used_tool && !used_heapless {
+        if !used_tool {
             findings.push(format!("exception-unused: {id}"));
         }
     }
 }
 
-fn validate_heapless_advisory_mirror(policy: &Value, deny: &str, findings: &mut Vec<String>) {
+fn validate_heapless_advisory_removal(policy: &Value, deny: &str, findings: &mut Vec<String>) {
     let Some(section) = deny.split_once("[advisories]").map(|(_, rest)| rest) else {
         findings.push("advisory-mirror: deny.toml lacks [advisories]".to_string());
         return;
@@ -1077,68 +1076,28 @@ fn validate_heapless_advisory_mirror(policy: &Value, deny: &str, findings: &mut 
     }) {
         findings.push("advisory-mirror: unsound must remain all".to_string());
     }
-    let Some(body) = section
-        .split_once("ignore = [")
-        .and_then(|(_, rest)| rest.split_once("\n]"))
-        .map(|(body, _)| body)
-    else {
-        findings.push("advisory-mirror: exact ignore list is missing".to_string());
-        return;
-    };
-    let lines: Vec<&str> = body
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let records: Vec<&Value> = policy
+    let records = policy
         .get("exceptions")
         .and_then(Value::as_array)
         .into_iter()
-        .flatten()
-        .collect();
-    for id in HEAPLESS_ADVISORY_IDS {
-        let matching: Vec<&Value> = records
-            .iter()
-            .copied()
-            .filter(|record| record.get("id").and_then(Value::as_str) == Some(id))
-            .collect();
-        let needle = format!("id = \"{id}\"");
-        let mirrored: Vec<&str> = lines
-            .iter()
-            .copied()
-            .filter(|line| line.contains(&needle))
-            .collect();
-        if matching.len() != 1 || mirrored.len() != 1 {
-            findings.push(format!(
-                "advisory-mirror: {id} needs one policy record and one ignore"
-            ));
-            continue;
-        }
-        let record = matching[0];
-        let line = mirrored[0];
-        let expiry = record.get("expires").and_then(Value::as_str).unwrap_or("");
-        let parent = record.get("parent").and_then(Value::as_str).unwrap_or("");
-        if !exact_advisory_ignore_line(line, id, expiry, parent) {
-            findings.push(format!("advisory-mirror: {id} differs from governed scope"));
-        }
+        .flatten();
+    if records.into_iter().any(|record| {
+        record
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| HEAPLESS_ADVISORY_IDS.contains(&id))
+    }) {
+        findings.push("advisory-mirror: retired heapless policy exception remains".to_string());
     }
-    if lines.len() != HEAPLESS_ADVISORY_IDS.len() {
-        findings.push("advisory-mirror: unexpected cargo-deny ignore".to_string());
+    if section
+        .lines()
+        .filter(|line| line.trim_start().starts_with("ignore"))
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        != ["ignore = []"]
+    {
+        findings.push("advisory-mirror: cargo-deny ignores must be empty".to_string());
     }
-}
-
-fn exact_advisory_ignore_line(line: &str, id: &str, expiry: &str, parent: &str) -> bool {
-    let prefix = format!("{{ id = \"{id}\", reason = \"");
-    let Some(rest) = line.strip_prefix(&prefix) else {
-        return false;
-    };
-    let Some((reason, tail)) = rest.split_once("\", expiry = \"") else {
-        return false;
-    };
-    !reason.is_empty()
-        && !reason.contains('"')
-        && !reason.contains('\\')
-        && tail == format!("{expiry}\", allow = [\"{parent}\"] }},")
 }
 
 fn workflow_step<'a>(workflow: &'a str, name: &str) -> Option<&'a str> {
@@ -1289,7 +1248,7 @@ fn validate_repository_wiring(root: &Path, policy: &Value) -> Result<Vec<String>
     let mut findings = Vec::new();
     findings.extend(validate_critical_declarations(root, policy)?);
     let deny = fs::read_to_string(root.join("deny.toml")).map_err(|e| e.to_string())?;
-    validate_heapless_advisory_mirror(policy, &deny, &mut findings);
+    validate_heapless_advisory_removal(policy, &deny, &mut findings);
     let audit =
         fs::read_to_string(root.join(".github/workflows/audit.yml")).map_err(|e| e.to_string())?;
     let docs =
@@ -1315,7 +1274,7 @@ fn validate_repository_wiring(root: &Path, policy: &Value) -> Result<Vec<String>
     }
     for required in [
         "dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f",
-        "toolchain: 1.89.0",
+        "toolchain: 1.91.0",
         "cargo deny --locked --all-features check advisories licenses bans sources",
     ] {
         if !audit.contains(required) {
@@ -2854,6 +2813,47 @@ mod tests {
     }
 
     #[test]
+    fn dependency_policy_rejects_unpatched_heapless() {
+        let policy = json!({"allowed_sources": ["registry+example"]});
+        let package = |version: &str| Package {
+            id: format!("heapless {version}"),
+            key: format!("heapless@{version}|registry+example"),
+            name: "heapless".to_string(),
+            version: version.to_string(),
+            source: Some("registry+example".to_string()),
+            checksum: Some("fixture".to_string()),
+            license: Some("MIT".to_string()),
+            rust_version: Some("1.88".to_string()),
+            features: Vec::new(),
+        };
+        let graph = |package: Package| Graph {
+            name: "windows-all".to_string(),
+            packages: BTreeMap::from([(package.key.clone(), package)]),
+            edges: BTreeSet::new(),
+            digest: String::new(),
+        };
+        let mut findings = Vec::new();
+        validate_packages(
+            policy.as_object().unwrap(),
+            &[graph(package("0.8.0"))],
+            "1.91",
+            &mut findings,
+        );
+        assert!(findings
+            .iter()
+            .any(|finding| finding.contains("advisory-version")));
+
+        let mut findings = Vec::new();
+        validate_packages(
+            policy.as_object().unwrap(),
+            &[graph(package("0.9.4"))],
+            "1.91",
+            &mut findings,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
     fn null_source_is_workspace_only_for_exact_workspace_members() {
         let workspace = BTreeSet::from(["path+file:///repo/member#1.0.0".to_string()]);
         assert_eq!(
@@ -3255,58 +3255,36 @@ mod tests {
     }
 
     #[test]
-    fn heapless_advisory_exceptions_match_exact_parent_and_expiry() {
+    fn retired_heapless_advisories_cannot_be_restored() {
         let policy: Value =
             serde_json::from_str(include_str!("../../supply-chain/policy-v1.json")).unwrap();
         let deny = include_str!("../../deny.toml");
         let mut findings = Vec::new();
-        validate_exceptions(policy.as_object().unwrap(), "2026-11-24", &mut findings);
-        validate_heapless_advisory_mirror(&policy, deny, &mut findings);
+        validate_exceptions(policy.as_object().unwrap(), "2026-12-06", &mut findings);
+        validate_heapless_advisory_removal(&policy, deny, &mut findings);
         assert!(findings.is_empty(), "{findings:?}");
 
-        let broad_parent = deny.replacen("smoltcp@0.12.0", "smoltcp", 1);
-        let mut findings = Vec::new();
-        validate_heapless_advisory_mirror(&policy, &broad_parent, &mut findings);
-        assert!(findings
-            .iter()
-            .any(|finding| finding.contains("differs from governed scope")));
-
-        let stale_expiry = deny.replacen("expiry = \"2026-12-15\"", "expiry = \"2026-11-23\"", 1);
-        let mut findings = Vec::new();
-        validate_heapless_advisory_mirror(&policy, &stale_expiry, &mut findings);
-        assert!(findings
-            .iter()
-            .any(|finding| finding.contains("differs from governed scope")));
-
-        let original_line = deny
-            .lines()
-            .find(|line| line.contains("RUSTSEC-2026-0574"))
-            .unwrap();
-        let spoofed_line = r#"    { id = "RUSTSEC-2026-0574", reason = 'expiry = "2026-12-15", allow = ["smoltcp@0.12.0"]', expiry = "2026-12-15", allow = ["smoltcp"] },"#;
-        let spoofed_reason = deny.replacen(original_line, spoofed_line, 1);
-        let mut findings = Vec::new();
-        validate_heapless_advisory_mirror(&policy, &spoofed_reason, &mut findings);
-        assert!(findings
-            .iter()
-            .any(|finding| finding.contains("differs from governed scope")));
-
-        let mut wrong_policy_parent = policy.clone();
-        wrong_policy_parent["exceptions"][1]["parent"] = json!("other-parent@0.1.0");
-        let mut findings = Vec::new();
-        validate_exceptions(
-            wrong_policy_parent.as_object().unwrap(),
-            "2026-11-24",
-            &mut findings,
+        let restored_ignore = deny.replacen(
+            "ignore = []",
+            "ignore = [{ id = \"RUSTSEC-2026-0574\", allow = [\"smoltcp\"] }]",
+            1,
         );
+        let mut findings = Vec::new();
+        validate_heapless_advisory_removal(&policy, &restored_ignore, &mut findings);
         assert!(findings
             .iter()
-            .any(|finding| finding.contains("exception-unused")));
+            .any(|finding| finding.contains("cargo-deny ignores must be empty")));
 
+        let mut restored_policy = policy.clone();
+        restored_policy["exceptions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "RUSTSEC-2026-0574"}));
         let mut findings = Vec::new();
-        validate_exceptions(policy.as_object().unwrap(), "2026-12-16", &mut findings);
-        assert!(findings.iter().any(|finding| {
-            finding.contains("exception-expired") && finding.contains("RUSTSEC-2026-0574")
-        }));
+        validate_heapless_advisory_removal(&restored_policy, deny, &mut findings);
+        assert!(findings
+            .iter()
+            .any(|finding| finding.contains("retired heapless policy exception remains")));
     }
 
     #[test]
@@ -3400,7 +3378,7 @@ mod tests {
             "release_root": "fragcap-cli",
             "release_target": WINDOWS_TARGET,
             "release_features": ["direct-route", "etw", "live", "socket-table"],
-            "workspace_msrv": "1.89",
+            "workspace_msrv": "1.91",
             "graph_views": [],
             "allowed_sources": [],
             "tools": [],
