@@ -43,7 +43,11 @@
 .PARAMETER WaitSeconds
     Bounded target acquisition wait, default 8 seconds. Alias: w.
 .PARAMETER DurationSeconds
-    Bounded Capture duration, default 4 seconds. Alias: u.
+    Bounded Capture duration from arm, default 20 seconds. It must exceed the
+    acquisition wait so a missing target ends by acquisition timeout. Alias: u.
+.PARAMETER Loopback
+    Include the loopback adapter for a controlled no-game fixture. This does
+    not qualify ordinary default adapter selection.
 .PARAMETER PreflightOnly
     Run all read-only checks and exit before elevation or MSI effects. Alias: f.
 .PARAMETER Help
@@ -91,7 +95,9 @@ Param(
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias('w')][ValidateRange(3,60)][int]$WaitSeconds = 8,
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
-    [Alias('u')][ValidateRange(1,60)][int]$DurationSeconds = 4,
+    [Alias('u')][ValidateRange(1,60)][int]$DurationSeconds = 20,
+    [Parameter(Mandatory=$false,ParameterSetName='Default')]
+    [Switch]$Loopback,
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias('f')][Switch]$PreflightOnly,
     [Parameter(Mandatory=$true,ParameterSetName='HelpText')]
@@ -104,6 +110,13 @@ Param(
         [CmdletBinding()]
         Param([bool]$Condition, [string]$Message)
         if (-not $Condition) { throw $Message }
+    }
+
+    function Assert-WindowTimeoutOrder {
+        [CmdletBinding()]
+        Param([int]$WaitSeconds, [int]$DurationSeconds)
+        Assert-WindowCondition ($WaitSeconds -lt $DurationSeconds) `
+            'no-game acquisition timeout requires wait shorter than duration'
     }
 
     function Assert-WindowHash {
@@ -126,7 +139,7 @@ Param(
         # projection in the window result, with local paths and target identity
         # removed before taking the tail (which could otherwise split a secret).
         $clean = [regex]::Replace($Text,
-            '(?im)(?:[a-z]:\\|\\\\)[^\r\n]*?(?=:\d+\s+char:\d+|\r?$)',
+            '(?im)(?:[a-z]:\\|\\\\)[^\r\n]*?(?=:\s|:\d+\s+char:\d+|\r?$)',
             '<local-path>')
         foreach ($value in @($SensitiveValues | Where-Object { $_ } |
                 Sort-Object { $_.Length } -Descending)) {
@@ -607,6 +620,7 @@ Param(
     Import-Module (Join-Path $PSScriptRoot `
         '..\InstalledFieldTest.psm1') -Force
     try {
+        Assert-WindowTimeoutOrder $WaitSeconds $DurationSeconds
         foreach ($name in @('FRAGCAP_STORAGE_ROOT','FRAGCAP_LOCAL_DB',
                 'FRAGCAP_CATALOG_DB','FRAGCAP_SESSION_DIR',
                 'FRAGCAP_PROFILE_DIR')) {
@@ -690,12 +704,14 @@ Param(
         Assert-WindowTargetAbsent $candidateExe $TargetId $TargetExecutable
         $shell = (Get-Command pwsh -ErrorAction Stop).Source
         $stage = 'installed-field-runner'
-        $field = Invoke-WindowChild $shell @('-NoLogo','-NoProfile',
+        $fieldArgs = @('-NoLogo','-NoProfile',
             '-NonInteractive','-File',
             (Join-Path $PSScriptRoot '..\Invoke-InstalledFieldTest.ps1'),
             '-InstalledExe',$candidateExe,'-TargetId',$TargetId,
             '-WaitSeconds',[string]$WaitSeconds,
-            '-DurationSeconds',[string]$DurationSeconds) `
+            '-DurationSeconds',[string]$DurationSeconds)
+        if ($Loopback) { $fieldArgs += '-Loopback' }
+        $field = Invoke-WindowChild $shell $fieldArgs `
             ($WaitSeconds + $DurationSeconds + 180)
         $summaries = @($field.stdout -split "`r?`n" | Where-Object {
             $_.TrimStart().StartsWith('{')
@@ -719,6 +735,8 @@ Param(
                 packet_readback = $source.packet_readback
                 verdict = $source.verdict
                 owned_residue = $source.owned_residue
+                capture_exit_code = $source.capture_exit_code
+                capture_attempts = $source.capture_attempts
             }
         } else { $null }
         $fieldDiagnostic = [ordered]@{

@@ -25,6 +25,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
     $worker,[ref]$tokens,[ref]$parseErrors)
 if (@($parseErrors).Count -ne 0) { throw 'installed-candidate worker has syntax errors' }
 foreach ($name in @('Assert-WindowCondition','Invoke-WindowChild',
+        'Assert-WindowTimeoutOrder',
         'Get-WindowDiagnosticTail',
         'Get-WindowMsiProperty','Assert-WindowMsiUnlocked',
         'Get-WindowPathProjection','Assert-WindowPathRestored',
@@ -38,6 +39,17 @@ foreach ($name in @('Assert-WindowCondition','Invoke-WindowChild',
     . ([scriptblock]::Create($definition[0].Extent.Text))
 }
 
+$invalidTimeoutRejected = $false
+try { Assert-WindowTimeoutOrder 8 4 }
+catch {
+    $invalidTimeoutRejected = $_.Exception.Message -match
+        'wait shorter than duration'
+}
+if (-not $invalidTimeoutRejected) {
+    throw 'duration shorter than acquisition wait passed no-game preflight'
+}
+Assert-WindowTimeoutOrder 8 20
+
 $diagnostic = Get-WindowDiagnosticTail (
     "field startup failed`nAt C:\Users\fixture\private.ps1:9 char:3`n" +
     "target 4242`nsecret injected-secret`nhttps://example.invalid/private") `
@@ -49,6 +61,13 @@ if ($diagnostic -notmatch 'field startup failed' -or
     $diagnostic -notmatch '<redacted>' -or
     $diagnostic -notmatch '<target-id>|<url>') {
     throw 'field diagnostic projection did not retain the failure while redacting private values'
+}
+$pathError = Get-WindowDiagnosticTail `
+    'could not resolve from C:\private\game: two candidate clients' `
+    @() ''
+if ($pathError -notmatch '<local-path>: two candidate clients' -or
+    $pathError -match 'C:\\private|game') {
+    throw 'field diagnostic path redaction hid the reason after the path'
 }
 $longDiagnostic = Get-WindowDiagnosticTail (('x' * 5000) + ' final failure')
 if ($longDiagnostic.Length -gt 4110 -or

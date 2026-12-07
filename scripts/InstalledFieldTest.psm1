@@ -154,6 +154,7 @@ function New-FieldResult {
         cleanup = 'not_run'
         runner_error = $false
         exit_code = $null
+        capture_attempts = 0
         trace_requested = $false
         trace_status = 'not_run'
         application_log_requested = $false
@@ -1148,6 +1149,8 @@ function Get-FieldSummary {
         installed_lifecycle = Get-FieldLifecycleGrade $Result
         verdict = Get-FieldVerdict $Result
         owned_residue = $residue
+        capture_exit_code = $Result.exit_code
+        capture_attempts = $Result.capture_attempts
     }
 }
 

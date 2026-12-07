@@ -71,7 +71,7 @@
 - [x] T028 [US4] Implement stderr `session.armed` plus live-child READY, source/receipt phase timestamps, exact native bundle readback, packet/loss classification, and controlled prelaunch retry in `scripts/InstalledFieldTest.psm1`.
 - [x] T029 [US4] Integrate independent field TCP/UDP trace ownership and exact owned cleanup in `scripts/InstalledFieldTest.psm1`, `scripts/InstalledFieldOrphan.psm1`, and the no-game hosted gate in `.github/workflows/windows-integration.yml`, without claiming production ETW network-event coverage.
 - [x] T030 [US4] Document operator invocation, default target-path evidence, exact output/report-path approval, zero-sink limitation, grades, and cleanup in `docs/maintainers/package-certification.md` and `specs/216-installed-stability/quickstart.md`.
-- [ ] T031 [US4] Run the full no-game installed runner matrix and installed-candidate identity gate, and read back an exact fixture output only where supplied; record fixtures and residual ownership in `specs/216-installed-stability/evidence.md`.
+- [x] T031 [US4] Run the full no-game installed runner matrix and installed-candidate identity gate, and read back an exact fixture output only where supplied; record fixtures and residual ownership in `specs/216-installed-stability/evidence.md`.
 
 ## Phase 7: User Story 5 - Accurate candidate wait plan (P2)
 

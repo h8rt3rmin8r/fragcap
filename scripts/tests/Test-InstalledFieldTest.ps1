@@ -405,8 +405,22 @@ $child.Dispose()
                     $capture.allow_retry = ($attempt -eq 1)
                     $writer.WriteLine(($capture | ConvertTo-Json -Compress))
                     $started = Read-FieldFixturePipe $reader 5000
-                    $terminal = Read-FieldFixturePipe $reader 5000
+                    $terminal = $null
+                    $diagnosticCount = 0
+                    for ($messageIndex = 0; $messageIndex -lt 6;
+                            $messageIndex++) {
+                        $message = Read-FieldFixturePipe $reader 5000
+                        if ($message.kind -eq 'capture_diagnostic') {
+                            $diagnosticCount++
+                            Assert-FieldFixture ($message.line.Length -le 512) `
+                                'pre-arm diagnostic exceeded its line bound'
+                            continue
+                        }
+                        $terminal = $message
+                        break
+                    }
                     Assert-FieldFixture ($started.kind -eq 'started' -and
+                        $diagnosticCount -gt 0 -and
                         $terminal.kind -eq 'terminal' -and
                         $terminal.ready -eq $false -and
                         $terminal.retryable -eq ($attempt -eq 1)) `
@@ -813,6 +827,7 @@ $child.Dispose()
             '{"event":"session.complete","stop_reason":"duration-reached","packets":3,"attributed":1,"dropped":0,"watching_discarded":0,"discarded_out_of_window":0,"scope_discarded":2,"scope_unresolved_discarded":0,"direction_discarded":0,"direction_unknown_discarded":0}')
         $result.cleanup = 'passed'
         $result.exit_code = 0
+        $result.capture_attempts = 1
         $result.worker_exited = $true
         $result.capture_child_exited = $true
         $fieldSummary = Get-FieldSummary $result
@@ -823,6 +838,8 @@ $child.Dispose()
             $fieldSummary.owned_residue -eq 'none' -and
             $fieldSummary.artifact -eq 'unavailable' -and
             $fieldSummary.verdict -eq 'partial' -and
+            $fieldSummary.capture_exit_code -eq 0 -and
+            $fieldSummary.capture_attempts -eq 1 -and
             -not $fieldSummary.Contains('target_id') -and
             -not $fieldSummary.Contains('executable')) `
             'bounded field summary did not preserve its public contract'

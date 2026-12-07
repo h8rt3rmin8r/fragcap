@@ -29,6 +29,10 @@
 .PARAMETER DurationSeconds
     Maximum seconds of capture from arm. Default: 3600. Alias: d
 
+.PARAMETER Loopback
+    Include the loopback adapter for a controlled local fixture. Ordinary
+    installed field runs leave this off and use normal adapter selection.
+
 .PARAMETER Out
     Exact operator-approved packet output file. No path is chosen by default.
     The parent directory must already exist. Alias: o
@@ -81,6 +85,9 @@ Param(
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias('d')][ValidateRange(1,43200)][int]$DurationSeconds = 3600,
+
+    [Parameter(Mandatory=$false,ParameterSetName='Default')]
+    [Switch]$Loopback,
 
     [Parameter(Mandatory=$false,ParameterSetName='Default')]
     [Alias('o')][string]$Out,
@@ -442,6 +449,9 @@ Param(
                 "$($Request.duration_seconds)s",'--json')) {
             [void]$info.ArgumentList.Add($argument)
         }
+        if ($Request.loopback) {
+            [void]$info.ArgumentList.Add('--loopback')
+        }
         if ($Request.out) {
             [void]$info.ArgumentList.Add('--out')
             [void]$info.ArgumentList.Add($Request.out)
@@ -454,6 +464,7 @@ Param(
         $stdoutDone = $false
         $events = 0
         $overflow = $false
+        $diagnostics = 0
         $startedProcess = $false
         $lease = $null
         $exitWatches = @{}
@@ -546,6 +557,14 @@ Param(
                                     installed_sha256 = $Request.installed_sha256
                                 }
                             }
+                        } elseif (-not $ready -and $diagnostics -lt 4) {
+                            Send-FieldMessage $Writer @{
+                                kind = 'capture_diagnostic'
+                                stream = 'stderr'
+                                line = $line.Substring(0,
+                                    [math]::Min($line.Length, 512))
+                            }
+                            $diagnostics++
                         }
                         $errorRead = $process.StandardError.ReadLineAsync()
                     }
@@ -555,6 +574,16 @@ Param(
                     if ($null -eq $outputRead.Result) {
                         $stdoutDone = $true
                     } else {
+                        if (-not $ready -and $diagnostics -lt 4) {
+                            $line = $outputRead.Result
+                            Send-FieldMessage $Writer @{
+                                kind = 'capture_diagnostic'
+                                stream = 'stdout'
+                                line = $line.Substring(0,
+                                    [math]::Min($line.Length, 512))
+                            }
+                            $diagnostics++
+                        }
                         $outputRead = $process.StandardOutput.ReadLineAsync()
                     }
                 }
@@ -964,6 +993,7 @@ Param(
                 op = 'capture'; executable = $installed
                 target_id = $TargetId; wait_seconds = $WaitSeconds
                 duration_seconds = $DurationSeconds; out = $Out
+                loopback = [bool]$Loopback
                 application_log_path = $ApplicationLogPath
                 allow_retry = $true
                 recovery_journal_path = $RecoveryJournalPath
@@ -973,6 +1003,7 @@ Param(
             Send-FieldMessage $writer $captureRequest
             $terminal = $null
             $captureAttempts = 1
+            $result['capture_attempts'] = $captureAttempts
             $limitMs = ($WaitSeconds + $DurationSeconds + 120) * 1000
             $clock = [System.Diagnostics.Stopwatch]::StartNew()
             while ($clock.ElapsedMilliseconds -lt $limitMs) {
@@ -985,6 +1016,13 @@ Param(
                         $event = ConvertFrom-FieldEvent $message.line $at
                         if ($null -ne $event) {
                             Add-FieldEvent $result $event
+                            if (-not $result.armed -and
+                                $event.event -eq 'error' -and
+                                $event.data.message -is [string]) {
+                                Write-ShruggieLog `
+                                    "Capture pre-arm error: $($event.data.message)" `
+                                    -Level Error
+                            }
                             if ($event.event -eq 'stage.exited' -and
                                 $event.data.pid -is [ValueType]) {
                                 $result.exit_observations.Add(@{
@@ -994,6 +1032,13 @@ Param(
                                     received_at = $event.received_at
                                 })
                             }
+                        }
+                    }
+                    'capture_diagnostic' {
+                        if (-not $result.armed) {
+                            Write-ShruggieLog `
+                                "Capture pre-arm $($message.stream): $($message.line)" `
+                                -Level Error
                         }
                     }
                     'application_log' {
@@ -1040,6 +1085,7 @@ Param(
                             $result.limitations.Add(
                                 "Pre-arm Capture attempt $captureAttempts exited; retrying in the same worker.")
                             $captureAttempts++
+                            $result.capture_attempts = $captureAttempts
                             Reset-FieldAttempt $result
                             [void]$result.Remove('capture_child')
                             $captureRequest.allow_retry =
@@ -1052,6 +1098,7 @@ Param(
                             -not $result.Contains('capture_child') -and
                             $captureAttempts -lt 3) {
                             $captureAttempts++
+                            $result.capture_attempts = $captureAttempts
                             Reset-FieldAttempt $result
                             $captureRequest.allow_retry =
                                 ($captureAttempts -lt 3)
