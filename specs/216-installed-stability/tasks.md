@@ -86,8 +86,8 @@
 ## Phase 8: Polish and integrated exact-candidate gate
 
 - [x] T035 Update public architecture, Doctor, passive acquisition, native cleanup, and testing documentation in `AGENTS.md`, `docs/fragcap-specification.md`, `docs/maintainers/package-certification.md`, `docs/maintainers/installed-field-test.md`, and new S216 fragments in `changelog.d/` without private target details.
-- [ ] T036 Run format, clippy all targets/all features, locked full tests, `cargo xtask ci`, package certification, native matrix, and generic installed plugin-host smoke on the final source; record source/package/native/installed grades in `specs/216-installed-stability/evidence.md`.
-- [ ] T037 Reconcile FR/SC and seven issue outcomes, verify no private identifiers or artifacts and no unexplained owned residue, then rerun the blocking Spec-Kit analyze pass against `specs/216-installed-stability/`.
+- [x] T036 Run format, clippy all targets/all features, locked full tests, `cargo xtask ci`, package certification, native matrix, and generic installed plugin-host smoke on the final source; record source/package/native/installed grades in `specs/216-installed-stability/evidence.md`.
+- [x] T037 Reconcile FR/SC and seven issue outcomes, verify no private identifiers or artifacts and no unexplained owned residue, then rerun the blocking Spec-Kit analyze pass against `specs/216-installed-stability/`.
 
 ## Dependencies and execution order
 
