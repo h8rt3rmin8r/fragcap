@@ -24,6 +24,10 @@ pub enum WriteError {
     /// about the capture that nobody observed.
     UndeclaredInterface { id: u32 },
 
+    /// Two declarations claimed the same capture-source identifier.
+    /// A packet could not be assigned to one output interface unambiguously.
+    DuplicateSourceInterface { id: u32 },
+
     /// A timestamp that predates the Unix epoch.
     ///
     /// pcapng timestamps are unsigned, so the value has no representation.
@@ -65,6 +69,9 @@ impl fmt::Display for WriteError {
         match self {
             WriteError::UndeclaredInterface { id } => {
                 write!(f, "no interface with identifier {id} was declared")
+            }
+            WriteError::DuplicateSourceInterface { id } => {
+                write!(f, "source interface identifier {id} was declared twice")
             }
             WriteError::TimestampBeforeEpoch { nanos } => write!(
                 f,

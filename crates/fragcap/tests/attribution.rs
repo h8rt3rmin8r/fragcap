@@ -360,10 +360,11 @@ fn several_capture_threads_share_one_attributor() {
     assert_eq!(ids.len(), 2, "both interfaces produced packets");
 }
 
-// Retention, through the pipeline. The declared table is refreshed away
-// between two runs, and the second resolves the same flows as inference.
+// UDP retention, through the pipeline. After the socket leaves the table,
+// the same local endpoint could be reused between snapshots. Its packets
+// remain visible, but the old owner cannot be asserted from retention alone.
 #[test]
-fn a_flow_stays_attributed_after_its_socket_leaves_the_table() {
+fn retained_udp_packets_stay_visible_without_asserting_the_old_owner() {
     use fragcap_core::traits::FlowAttributor;
 
     let name = "udp-gameplay";
@@ -422,17 +423,14 @@ fn a_flow_stays_attributed_after_its_socket_leaves_the_table() {
         .clone();
     assert_conservation(&report, packets.len() as u64);
 
-    let retained: Vec<_> = packets
+    let unresolved = packets
         .iter()
-        .filter_map(|p| p.attribution.as_ref())
-        .filter(|a| a.fidelity == Fidelity::Retained)
-        .collect();
+        .filter(|p| p.attribution_state() == AttributionState::Unresolved)
+        .count();
     assert!(
-        !retained.is_empty(),
-        "the tail of a connection stays attributed, and says it is inference"
+        unresolved > 0,
+        "the UDP packets remain in output with unresolved ownership"
     );
-    for a in retained {
-        assert_eq!(a.pid, 4242);
-    }
+    assert!(packets.iter().all(|p| p.attribution.is_none()));
     let _unused: SocketAddr = addr("192.0.2.1:1");
 }

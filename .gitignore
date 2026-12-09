@@ -33,6 +33,9 @@ site/test-results/
 site/playwright-report/
 *.tsbuildinfo
 
+# Python test helpers in scripts/tests.
+__pycache__/
+
 # Local environment and secrets
 .env
 .env.local

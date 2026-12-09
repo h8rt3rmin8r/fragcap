@@ -118,14 +118,11 @@ mod tests {
         );
     }
 
-    /// Retention, against the real table: close the socket, refresh, and the
-    /// answer should survive as inferred rather than vanishing.
-    ///
-    /// This is the section 11.4 behavior that keeps the tail of a connection
-    /// attributed, demonstrated rather than asserted.
+    /// A closed real UDP socket stays visible as retained evidence but cannot
+    /// identify the sender of a later datagram after endpoint reuse.
     #[test]
     #[ignore = "tier 2: opens a real socket and reads the machine's socket table"]
-    fn a_closed_socket_stays_resolvable_and_is_marked_retained() {
+    fn a_closed_udp_socket_is_retained_without_assigning_an_owner() {
         let socket = UdpSocket::bind("127.0.0.1:0").expect("binding a loopback socket");
         let local: SocketAddr = socket.local_addr().expect("the socket reports its address");
 
@@ -153,14 +150,7 @@ mod tests {
         drop(socket);
         attributor.refresh().expect("the second read");
 
-        let a = attributor
-            .resolve(&key, SystemClock.now())
-            .expect("still inside the thirty second grace period");
-        assert_eq!(
-            a.fidelity,
-            Fidelity::Retained,
-            "the socket has gone; the answer is inference and says so"
-        );
-        assert_eq!(a.pid, std::process::id());
+        assert_eq!(attributor.resolve(&key, SystemClock.now()), None);
+        assert_eq!(attributor.active_endpoints().len(), 1);
     }
 }

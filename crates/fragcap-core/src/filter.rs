@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Capture filter programs and the narrowing strategy of specification sections
+//! Capture filter programs and the admission strategy of specification sections
 //! 12.2 and 12.3.
 //!
 //! A [`FilterProgram`] is the compiled artifact handed to a
@@ -11,11 +11,12 @@
 //!
 //! Two things stay true here, and both are load-bearing.
 //!
-//! **The kernel filter is only ever an optimization.** Specification section 12.3
-//! makes userspace attribution the authority on what is captured; a narrowed
-//! filter that is briefly stale is admitted, and the traffic it wrongly excludes
-//! is counted as a filter gap rather than silently lost. So nothing here needs a
-//! live handle to be correct, and everything here is a pure decision over a value.
+//! **The kernel filter is only an admission boundary.** Specification section
+//! 12.3 makes userspace attribution the authority on what is retained. A stale
+//! narrowed filter can exclude packets before userspace sees them; gap counts
+//! cover only endpoints known to the manager, never unseen short connections.
+//! Ordinary target Capture can therefore keep broad IP admission. Nothing here
+//! needs a live handle, and every decision is pure over supplied values.
 //!
 //! **A compiled filter is text to core.** [`FilterProgram::narrowed`] builds a
 //! libpcap expression, but `fragcap-core` treats the result as an opaque string;
@@ -139,6 +140,20 @@ impl Default for FilterConfig {
     }
 }
 
+/// Driver admission policy for one capture handle.
+///
+/// A handle starts with the `ip or ip6` bootstrap filter installed by the live
+/// source. `BroadIp` retains that effective filter for the whole handle life;
+/// userspace attribution still decides which packets reach target output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilterAdmissionMode {
+    /// Narrow to observed socket endpoints after the normal debounce.
+    #[default]
+    SnapshotNarrowed,
+    /// Keep the bootstrap IP filter so new ports cannot be prefiltered away.
+    BroadIp,
+}
+
 /// One program to install on one handle, returned by [`FilterManager::poll`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Install {
@@ -159,6 +174,9 @@ enum Installed {
 }
 
 struct HandleState {
+    /// Immutable after the first poll; a broad handle never issues a narrowed
+    /// program and cannot accrue a known-endpoint filter gap.
+    admission: FilterAdmissionMode,
     /// Exact session infrastructure that survives dynamic endpoint changes.
     fixed: BTreeSet<Endpoint>,
     installed: Installed,
@@ -198,6 +216,21 @@ pub struct FilterManager {
 }
 
 impl FilterManager {
+    /// Select the driver's admission policy before the first poll.
+    ///
+    /// The live source has already installed broad IP at open. Switching after
+    /// a narrowed install would require a new backend acknowledgement, so this
+    /// setup-only method refuses that unsafe transition.
+    pub fn set_admission_mode(&mut self, handle: usize, mode: FilterAdmissionMode) {
+        assert!(
+            self.last_wanted.is_none(),
+            "filter admission mode must be set before the first poll"
+        );
+        if let Some(state) = self.handles.get_mut(handle) {
+            state.admission = mode;
+        }
+    }
+
     /// Configure endpoints preserved by every narrowed program on this handle.
     /// Set before the first poll. Ordinary handles keep an empty fixed set.
     pub fn set_fixed_endpoints(&mut self, handle: usize, endpoints: &[Endpoint]) {
@@ -211,6 +244,7 @@ impl FilterManager {
     pub fn new(handle_count: usize, config: FilterConfig) -> Self {
         let handles = (0..handle_count)
             .map(|_| HandleState {
+                admission: FilterAdmissionMode::default(),
                 fixed: BTreeSet::new(),
                 installed: Installed::Bootstrap,
                 last_install: None,
@@ -270,7 +304,7 @@ impl FilterManager {
         // whether or not an install follows.
         let mut new_gaps = 0u64;
         for handle in self.handles.iter_mut() {
-            if handle.retired {
+            if handle.retired || handle.admission == FilterAdmissionMode::BroadIp {
                 continue;
             }
             let excluded: BTreeSet<Endpoint> = match &handle.installed {
@@ -296,7 +330,7 @@ impl FilterManager {
 
         let mut installs = Vec::new();
         for (idx, handle) in self.handles.iter_mut().enumerate() {
-            if handle.retired {
+            if handle.retired || handle.admission == FilterAdmissionMode::BroadIp {
                 continue;
             }
             // Preserve retained closing tails when the active set becomes empty.
@@ -554,6 +588,45 @@ mod tests {
             Duration::from_secs(5)
         );
         assert_eq!(FilterConfig::default(), FilterConfig::PRODUCTION);
+    }
+
+    #[test]
+    fn ordinary_target_capture_keeps_broad_admission_for_new_ports() {
+        let mut manager = FilterManager::new(1, cfg(0, 0));
+        manager.set_admission_mode(0, FilterAdmissionMode::BroadIp);
+        let start = Instant::now();
+        let first = ep("192.0.2.10:40000", Proto::Tcp);
+        let later = ep("192.0.2.10:40001", Proto::Tcp);
+
+        assert!(
+            manager.poll(&[first], start).is_empty(),
+            "ordinary target capture must not narrow away a future port"
+        );
+        assert!(
+            manager
+                .poll(&[first, later], start + Duration::from_millis(50))
+                .is_empty(),
+            "a short new flow must remain inside the driver admission scope"
+        );
+        assert_eq!(manager.filter_gaps(), 0);
+    }
+
+    #[test]
+    fn broad_admission_is_per_handle_and_never_masks_a_narrow_handle_gap() {
+        let mut manager = FilterManager::new(2, cfg(0, 0));
+        manager.set_admission_mode(0, FilterAdmissionMode::BroadIp);
+        let start = Instant::now();
+        let first = ep("192.0.2.10:40000", Proto::Udp);
+        let later = ep("192.0.2.10:40001", Proto::Udp);
+
+        let installs = manager.poll(&[first], start);
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].handle, 1);
+        manager.acknowledge(1, true);
+        let installs = manager.poll(&[first, later], start + Duration::from_millis(50));
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].handle, 1);
+        assert_eq!(manager.filter_gaps(), 1, "only the narrow handle has a gap");
     }
 
     #[test]

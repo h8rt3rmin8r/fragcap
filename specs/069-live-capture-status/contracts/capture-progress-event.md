@@ -7,12 +7,12 @@ every event already uses).
 
 ## Fields
 
-The scalar counters from `LiveStatusSnapshot`, matching `SessionComplete`'s
-existing naming where the same quantity already has a name there:
+The scalar counters from `LiveStatusSnapshot`. S217 names the live volume as
+gate admission because the final sink write count is unavailable during a tick:
 
 ```json
-{"ts":"...", "event":"capture.progress", "elapsed_secs": 135, "packets": 4102,
- "bytes": 812004, "active_endpoints": 3, "watching_discarded": 0,
+{"ts":"...", "event":"capture.progress", "elapsed_secs": 135, "admitted_packets": 4102,
+ "admitted_bytes": 812004, "active_endpoints": 3, "watching_discarded": 0,
  "discarded_out_of_window": 0, "buffer_dropped": 0, "sink_dropped": 0,
  "scope_discarded": 0, "scope_unresolved_discarded": 0}
 ```

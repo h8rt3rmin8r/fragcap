@@ -15,9 +15,9 @@ filter-narrowing transitions) may therefore emit zero heartbeats.
 
 ## Content
 
-One line: elapsed time and packets written so far, in the same plain
+One line: elapsed time and packets admitted by the gate so far, in the same plain
 `label: value` shape as today's existing progress lines (for example `still
-capturing: elapsed 00:02:15, 4102 packets written`), carrying no ANSI escape
+capturing: elapsed 00:02:15, 4102 packets admitted`), carrying no ANSI escape
 byte.
 
 ## Non-goals

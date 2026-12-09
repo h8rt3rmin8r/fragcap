@@ -1306,6 +1306,123 @@ impl deep_capture_api::SessionClock for LibraryClockAdapter {
     }
 }
 
+/// Packet loss measured by the managed Capture pipeline. Driver counts are
+/// available only when every selected interface returned a report. An absent
+/// driver report cannot be folded into a numeric zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PacketLossSummary {
+    buffer_dropped: u64,
+    sink_dropped: u64,
+    filter_gaps: u64,
+    /// Gate admissions with no proven process owner. Packet bytes may be
+    /// complete while target ownership coverage remains limited.
+    scope_unresolved_admitted: u64,
+    sink_failures: usize,
+    selected_interfaces: usize,
+    unavailable_interfaces: Vec<InterfaceId>,
+    driver_dropped: Option<(u64, u64)>,
+}
+
+impl PacketLossSummary {
+    fn from_report(report: &fragcap::PipelineReport, scope_unresolved_admitted: u64) -> Self {
+        let expected: Vec<_> = report
+            .retirements
+            .iter()
+            .map(|retirement| retirement.interface)
+            .collect();
+        let mut summary = Self::from_stats(&report.stats, &expected);
+        summary.sink_failures = report.sink_failures.len();
+        summary.scope_unresolved_admitted = scope_unresolved_admitted;
+        summary
+    }
+
+    fn from_stats(stats: &CaptureStats, expected: &[InterfaceId]) -> Self {
+        let unavailable_interfaces = expected
+            .iter()
+            .copied()
+            .filter(|interface| stats.source_for(*interface).is_none())
+            .collect();
+        let driver_dropped = if expected.is_empty() || !stats.source_stats_complete(expected) {
+            None
+        } else {
+            let source = stats.source();
+            Some((source.kernel_dropped, source.interface_dropped))
+        };
+        Self {
+            buffer_dropped: stats.buffer_dropped,
+            sink_dropped: stats.sink_dropped,
+            filter_gaps: stats.filter_gaps,
+            scope_unresolved_admitted: 0,
+            sink_failures: 0,
+            selected_interfaces: expected.len(),
+            unavailable_interfaces,
+            driver_dropped,
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.buffer_dropped == 0
+            && self.sink_dropped == 0
+            && self.filter_gaps == 0
+            && self.sink_failures == 0
+            && self.driver_dropped == Some((0, 0))
+    }
+
+    fn loss_json(&self) -> Value {
+        let observed = self.buffer_dropped > 0
+            || self.sink_dropped > 0
+            || self
+                .driver_dropped
+                .is_some_and(|(kernel, interface)| kernel > 0 || interface > 0);
+        let mut loss = json!({
+            "state": if observed { "observed" } else if self.driver_dropped.is_none() || self.sink_failures > 0 { "unknown" } else { "none" },
+            "buffer_dropped": self.buffer_dropped,
+            "sink_dropped": self.sink_dropped,
+            "coverage_state": if self.filter_gaps > 0 { "limited" } else if self.scope_unresolved_admitted > 0 { "limited-unresolved-ownership" } else { "no-observed-filter-gap" },
+            "coverage_gaps": self.filter_gaps,
+            "selected_interfaces": self.selected_interfaces,
+            "source_stats_status": if self.driver_dropped.is_some() { "available" } else { "unavailable" },
+        });
+        if let Some((kernel, interface)) = self.driver_dropped {
+            loss["kernel_dropped"] = json!(kernel);
+            loss["interface_dropped"] = json!(interface);
+        }
+        if self.sink_failures > 0 {
+            loss["sink_failures"] = json!(self.sink_failures);
+        }
+        if self.scope_unresolved_admitted > 0 {
+            loss["scope_unresolved_admitted"] = json!(self.scope_unresolved_admitted);
+            loss["ownership_coverage_state"] = json!("limited-unresolved-ownership");
+        }
+        if !self.unavailable_interfaces.is_empty() {
+            loss["unavailable_interfaces"] = json!(self
+                .unavailable_interfaces
+                .iter()
+                .map(|id| id.index())
+                .collect::<Vec<_>>());
+        }
+        loss
+    }
+}
+
+fn retained_target_packet_count(
+    report: &fragcap::PipelineReport,
+    scope_unresolved_admitted: u64,
+) -> Option<u64> {
+    // The aggregate sink counter cannot identify which packet or which file
+    // missed a write. When any sink failed, gate admission is not proof that
+    // the named packet artifact retained every target packet.
+    if report.stats.sink_dropped != 0 || !report.sink_failures.is_empty() {
+        return None;
+    }
+    report
+        .stats
+        .packets_captured
+        .checked_sub(report.stats.gate_dropped)?
+        .checked_sub(report.stats.buffer_dropped)?
+        .checked_sub(scope_unresolved_admitted)
+}
+
 #[derive(Default)]
 struct LibraryRuntime {
     output_access: Option<fragcap::deep_capture::BundleAccessVerification>,
@@ -1316,6 +1433,7 @@ struct LibraryRuntime {
     process_evidence: Option<fragcap::deep_capture::CaptureProcessEvidence>,
     process_release_watch: Option<crate::orchestrator::ProcessReleaseWatch>,
     retained_target_packets: Option<u64>,
+    packet_loss: Option<PacketLossSummary>,
     capture_terminal_failure: Option<String>,
     flow_summaries: Vec<fragcap::FlowSummary>,
     globally_unretained_flow_observations: u64,
@@ -1747,7 +1865,11 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
         } else {
             shutdown::missing_evidence()
         };
-        if let Some(report) = packet_report {
+        if let Some((report, scope_unresolved_admitted)) = packet_report {
+            runtime.packet_loss = Some(PacketLossSummary::from_report(
+                &report,
+                scope_unresolved_admitted,
+            ));
             if !matches!(report.ended, fragcap::EndReason::Stopped) {
                 runtime.capture_terminal_failure = Some(format!(
                     "managed packet capture ended before verified route release: {}",
@@ -1759,13 +1881,8 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
                     report.sink_failures.len()
                 ));
             }
-            runtime.retained_target_packets = Some(
-                report
-                    .stats
-                    .packets_captured
-                    .saturating_sub(report.stats.gate_dropped)
-                    .saturating_sub(report.stats.buffer_dropped),
-            );
+            runtime.retained_target_packets =
+                retained_target_packet_count(&report, scope_unresolved_admitted);
             let registry = self.observation_context.flow_registry();
             runtime.flow_summaries = registry.summaries();
             runtime.globally_unretained_flow_observations = registry.globally_unretained();
@@ -2159,6 +2276,7 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
             process_evidence: runtime.process_evidence.as_ref(),
             flow_summaries: &runtime.flow_summaries,
             globally_unretained_flow_observations: runtime.globally_unretained_flow_observations,
+            packet_loss: runtime.packet_loss.as_ref(),
             calibration,
             calibration_outcome: outcome,
             deadlines: self.deadlines,
@@ -5037,7 +5155,10 @@ fn run_real_capture(
         .as_ref()
         .map(|outcome| outcome.process_evidence.clone())
         .unwrap_or_default();
-    let retained_target_packets = result.as_ref().ok().map(|outcome| outcome.retained_packets);
+    let retained_target_packets = result
+        .as_ref()
+        .ok()
+        .and_then(|outcome| outcome.retained_packets);
     let capture_timing = timing.intervals();
     let capture_statuses = timing.phase_statuses();
     let result = result.and_then(|outcome| {
@@ -5372,6 +5493,7 @@ struct BundleContext<'a> {
     process_evidence: Option<&'a fragcap::deep_capture::CaptureProcessEvidence>,
     flow_summaries: &'a [fragcap::FlowSummary],
     globally_unretained_flow_observations: u64,
+    packet_loss: Option<&'a PacketLossSummary>,
     calibration: Option<CalibrationPhase>,
     calibration_outcome: Option<CalibrationOutcome>,
     deadlines: CalibrationDeadlines,
@@ -6161,7 +6283,20 @@ fn manifest_json(
             "application/x-pcapng",
             true,
         );
-        packet_artifact["loss"] = json!({"state":"reported-in-artifact"});
+        if ctx.controlled {
+            // The controlled fixture writes its own synthetic pcapng. It has no
+            // managed packet-report source and retains its established contract.
+            packet_artifact["loss"] = json!({"state":"reported-in-artifact"});
+        } else if let Some(loss) = ctx.packet_loss {
+            packet_artifact["loss"] = loss.loss_json();
+            if !loss.complete() {
+                packet_artifact["completeness"] = json!("partial");
+            }
+        } else {
+            packet_artifact["completeness"] = json!("unavailable");
+            packet_artifact["loss"] =
+                json!({"state":"unknown","reason":"capture-report-unavailable"});
+        }
         artifacts.insert(0, packet_artifact);
     } else {
         omissions.push(fragcap::deep_capture::manifest_omission(
@@ -6253,20 +6388,7 @@ fn manifest_json(
             "not-requested",
         ));
     }
-    let manifest_state = if ctx.session_state == "complete"
-        && (artifacts.iter().any(|artifact| {
-            matches!(
-                artifact["completeness"].as_str(),
-                Some("partial" | "truncated" | "failed" | "pending")
-            ) || (artifact["required"] == true && artifact["completeness"] == "omitted")
-        }) || omissions
-            .iter()
-            .any(|omission| omission["severity"] == "error"))
-    {
-        "partial"
-    } else {
-        ctx.session_state
-    };
+    let manifest_state = aggregate_manifest_state(ctx.session_state, &artifacts, &omissions);
     serde_json::to_string_pretty(&json!({
         "$schema": "https://fragcap.dev/schema/deep-capture-manifest.v2.json",
         "manifest_version": 2,
@@ -6382,6 +6504,27 @@ fn manifest_json(
         },
     }))
     .map_err(|e| CliError::failure(e.to_string()))
+}
+
+fn aggregate_manifest_state<'a>(
+    session_state: &'a str,
+    artifacts: &[Value],
+    omissions: &[Value],
+) -> &'a str {
+    if session_state == "complete"
+        && (artifacts.iter().any(|artifact| {
+            matches!(
+                artifact["completeness"].as_str(),
+                Some("partial" | "truncated" | "failed" | "pending" | "unavailable")
+            ) || (artifact["required"] == true && artifact["completeness"] == "omitted")
+        }) || omissions
+            .iter()
+            .any(|omission| omission["severity"] == "error"))
+    {
+        "partial"
+    } else {
+        session_state
+    }
 }
 
 fn artifact(
@@ -6664,7 +6807,7 @@ mod tests {
             stop_reason: Some(fragcap::StopReason::AcquisitionTimeout),
             process_evidence,
             process_release_watch: None,
-            retained_packets: 0,
+            retained_packets: Some(0),
             capture_prepare_elapsed: None,
             acquisition_elapsed: None,
             observation_elapsed: None,
@@ -7607,6 +7750,133 @@ mod tests {
     }
 
     #[test]
+    fn retained_target_count_excludes_unknown_owners_and_requires_sink_delivery() {
+        let mut report = fragcap::PipelineReport {
+            stats: CaptureStats {
+                packets_captured: 6,
+                gate_dropped: 1,
+                buffer_dropped: 1,
+                ..CaptureStats::default()
+            },
+            ended: fragcap::EndReason::Stopped,
+            sink_failures: Vec::new(),
+            retirements: Vec::new(),
+        };
+        assert_eq!(retained_target_packet_count(&report, 1), Some(3));
+        report.stats.sink_dropped = 1;
+        assert_eq!(
+            retained_target_packet_count(&report, 1),
+            None,
+            "one sink refusal cannot be labeled retained target evidence"
+        );
+        report.stats.sink_dropped = 0;
+        assert_eq!(
+            retained_target_packet_count(&report, 5),
+            None,
+            "inconsistent counters must not become a fabricated zero"
+        );
+    }
+
+    #[test]
+    fn managed_packet_loss_preserves_unknown_driver_counts_and_partial_manifest_state() {
+        let interfaces = [InterfaceId::new(0), InterfaceId::new(1)];
+        let mut stats = CaptureStats {
+            buffer_dropped: 7,
+            sink_dropped: 2,
+            ..CaptureStats::default()
+        };
+        stats.set_source(
+            interfaces[0],
+            fragcap::SourceStats {
+                received: 30,
+                kernel_dropped: 3,
+                ..fragcap::SourceStats::default()
+            },
+        );
+        let missing = PacketLossSummary::from_stats(&stats, &interfaces);
+        assert!(!missing.complete());
+        assert_eq!(missing.unavailable_interfaces, vec![interfaces[1]]);
+        let loss = missing.loss_json();
+        assert_eq!(loss["state"], "observed");
+        assert_eq!(loss["buffer_dropped"], 7);
+        assert_eq!(loss["sink_dropped"], 2);
+        assert_eq!(loss["source_stats_status"], "unavailable");
+        assert_eq!(loss["unavailable_interfaces"], json!([1]));
+        assert!(loss.get("kernel_dropped").is_none());
+        assert!(loss.get("interface_dropped").is_none());
+
+        stats.set_source(interfaces[1], fragcap::SourceStats::default());
+        let measured = PacketLossSummary::from_stats(&stats, &interfaces);
+        assert_eq!(measured.loss_json()["kernel_dropped"], 3);
+        assert_eq!(measured.loss_json()["interface_dropped"], 0);
+        assert!(!measured.complete());
+
+        let mut packet = artifact(
+            "pcapng",
+            "capture.fcapng",
+            "packet-truth",
+            "ordinary",
+            "application/x-pcapng",
+            true,
+        );
+        for incomplete in ["partial", "unavailable"] {
+            packet["completeness"] = json!(incomplete);
+            assert_eq!(
+                aggregate_manifest_state("complete", &[packet.clone()], &[]),
+                "partial"
+            );
+        }
+        packet["completeness"] = json!("complete");
+        assert_eq!(
+            aggregate_manifest_state("complete", &[packet], &[]),
+            "complete"
+        );
+
+        let no_report = PacketLossSummary::from_stats(&CaptureStats::default(), &interfaces);
+        assert!(!no_report.complete());
+        assert_eq!(no_report.loss_json()["state"], "unknown");
+
+        let mut clean_stats = CaptureStats::default();
+        clean_stats.set_source(interfaces[0], fragcap::SourceStats::default());
+        clean_stats.set_source(interfaces[1], fragcap::SourceStats::default());
+        let clean = PacketLossSummary::from_stats(&clean_stats, &interfaces);
+        assert!(clean.complete());
+        assert_eq!(clean.loss_json()["state"], "none");
+        let mut failed_sink = clean.clone();
+        failed_sink.sink_failures = 1;
+        assert!(!failed_sink.complete());
+        assert_eq!(failed_sink.loss_json()["state"], "unknown");
+        assert_eq!(failed_sink.loss_json()["sink_failures"], 1);
+
+        let mut gap_stats = CaptureStats {
+            filter_gaps: 1,
+            ..CaptureStats::default()
+        };
+        gap_stats.set_source(interfaces[0], fragcap::SourceStats::default());
+        gap_stats.set_source(interfaces[1], fragcap::SourceStats::default());
+        let gap = PacketLossSummary::from_stats(&gap_stats, &interfaces);
+        assert!(!gap.complete());
+        assert_eq!(gap.loss_json()["state"], "none");
+        assert_eq!(gap.loss_json()["coverage_state"], "limited");
+        assert_eq!(gap.loss_json()["coverage_gaps"], 1);
+
+        let mut owner_unknown = clean.clone();
+        owner_unknown.scope_unresolved_admitted = 2;
+        assert!(owner_unknown.complete(), "raw packet bytes remain complete");
+        let ownership = owner_unknown.loss_json();
+        assert_eq!(
+            ownership["state"], "none",
+            "unknown owner is not packet loss"
+        );
+        assert_eq!(ownership["scope_unresolved_admitted"], 2);
+        assert_eq!(ownership["coverage_state"], "limited-unresolved-ownership");
+        assert_eq!(
+            ownership["ownership_coverage_state"],
+            "limited-unresolved-ownership"
+        );
+    }
+
+    #[test]
     fn manifest_reports_observed_roles_without_promoting_missing_ownership_or_partial_trace() {
         let root = tempfile::tempdir().unwrap();
         let listener =
@@ -7674,6 +7944,7 @@ mod tests {
             process_evidence: None,
             flow_summaries: &[],
             globally_unretained_flow_observations: 0,
+            packet_loss: None,
             calibration: None,
             calibration_outcome: None,
             deadlines: CalibrationDeadlines {
@@ -7744,6 +8015,55 @@ mod tests {
             .unwrap();
         assert_eq!(process["completeness"], "partial");
         assert_eq!(process["loss"]["events_unretained"], 1);
+        let packet = manifest["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact["role"] == "pcapng")
+            .unwrap();
+        assert_eq!(packet["completeness"], "unavailable");
+        assert_eq!(packet["loss"]["state"], "unknown");
+        let packet_loss = PacketLossSummary {
+            buffer_dropped: 2,
+            sink_dropped: 0,
+            filter_gaps: 0,
+            scope_unresolved_admitted: 0,
+            sink_failures: 0,
+            selected_interfaces: 1,
+            unavailable_interfaces: Vec::new(),
+            driver_dropped: Some((0, 0)),
+        };
+        ctx.packet_loss = Some(&packet_loss);
+        let with_loss = render(&ctx);
+        let packet = with_loss["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact["role"] == "pcapng")
+            .unwrap();
+        assert_eq!(packet["completeness"], "partial");
+        assert_eq!(packet["loss"]["buffer_dropped"], 2);
+        assert_eq!(with_loss["state"], "partial");
+        let owner_unknown = PacketLossSummary {
+            buffer_dropped: 0,
+            scope_unresolved_admitted: 1,
+            ..packet_loss.clone()
+        };
+        ctx.packet_loss = Some(&owner_unknown);
+        let with_unknown_owner = render(&ctx);
+        let packet = with_unknown_owner["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|artifact| artifact["role"] == "pcapng")
+            .unwrap();
+        assert_eq!(packet["completeness"], "complete");
+        assert_eq!(packet["loss"]["state"], "none");
+        assert_eq!(packet["loss"]["scope_unresolved_admitted"], 1);
+        assert_eq!(
+            packet["loss"]["ownership_coverage_state"],
+            "limited-unresolved-ownership"
+        );
         ctx.observations = &observations[3..];
         assert_eq!(render(&ctx)["correlation"]["process_roles"], json!([]));
         ctx.controlled = true;

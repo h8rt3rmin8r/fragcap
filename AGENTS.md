@@ -88,35 +88,39 @@ comments, and JSON Lines. `fixtures/` holds the committed corpus of section 25.3
 and, since S06, a golden per fixture per format.
 
 **fragcap attributes flows to processes.** S10 filled in specification section
-11. `SocketTableAttributor` snapshots the socket table, joins captured flows
-against it by 5-tuple, keeps a closing connection's tail attributed through a
-thirty second retention window, and publishes each snapshot as an immutable
-value every capture thread reads without locking. Every attributor before it
-answered from a text file a test wrote.
+11. `SocketTableAttributor` snapshots the socket table, joins captured TCP flows
+by 5-tuple and UDP flows by local endpoint, and publishes each snapshot as an
+immutable value every capture thread reads without locking. TCP close-tail
+attribution may use the thirty second retention window when ownership is not
+contradicted. Retained UDP rows remain evidence but cannot establish a later
+datagram's process owner on their own. Every attributor before S10 answered
+from a text file a test wrote.
 
-**The join's order is total, and that is load-bearing rather than tidy.**
-Competing entries rank by exactness, then by the latest socket creation instant
-at or before the packet, then by a declared tiebreak whose only job is to make
-the order total. An implementation that iterates the platform's rows and takes
-the first hit passes an ordinary test and produces answers that change between
-runs over identical traffic; the permutation test in `index.rs` is what fails
-it. Do not replace that test with one that resolves a single unambiguous flow.
+**The join's order is total within one owner.** Eligible rows for the same
+process rank by exactness, then by the latest socket creation instant at or
+before the packet, then by a deterministic tiebreak. Eligible rows from
+different process owners leave the packet unattributed; ordering cannot prove
+which process sent it. The permutation and cross-owner tests in `index.rs`
+guard both properties. Do not replace them with a single unambiguous flow.
 
-**A socket created after a packet cannot have owned it**, and that filter is
-the only mechanism available that distinguishes the previous owner of a reused
-port from the current one. Both tables are therefore read by owning module
-rather than by owning process identifier, which is the class that carries a
-creation instant. Appendix D attributes the timestamp to TCP alone; it is on
-both, and the correction is in the S10 decisions fragment. It matters more for
-UDP, whose key is the local endpoint alone.
+**A socket created after a packet cannot have owned it**, so both tables are
+read by owning module rather than by owning process identifier, which is the
+class that carries a creation instant. Appendix D attributes the timestamp to
+TCP alone; it is on both, and the correction is in the S10 decisions fragment.
+Creation time cannot prove a closed UDP socket still owned a later packet: its
+local endpoint may be reused by a short-lived process between snapshots. A
+retained UDP row alone therefore resolves no owner; a live UDP row can resolve
+when no competing owner remains eligible.
 
 **A retained answer is marked, and the window's origin is exact.** Retention
 runs from the instant an endpoint was last observed present in a table, not
 from the refresh that noticed it gone; those differ by up to one interval, and
-measuring from the later one would make thirty seconds silently thirty-one. A
-retained answer can be wrong in exactly one way, a port reassigned inside the
-window, which is why `Fidelity::Retained` exists and why widening the window
-quietly is a P-9 problem rather than a tuning question.
+measuring from the later one would make thirty seconds silently thirty-one.
+TCP attribution from retention carries `Fidelity::Retained`; a PID 0 closing
+row needs packet-specific owner evidence that current ETW connect/disconnect
+events do not supply. UDP retention never promotes an
+old owner on its own, because native IPv6 testing proved exact endpoint reuse
+could otherwise mislabel an unrelated packet as target traffic.
 
 **The pipeline no longer locks per packet.** S08 held the attributor behind a
 mutex and said in `pipeline/mod.rs` that the lock was not the destination; S10

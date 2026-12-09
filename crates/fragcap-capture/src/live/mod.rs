@@ -60,6 +60,12 @@ pub use enumerate::enumerate;
 /// attribution map, belong to slice S13.
 pub const BOOTSTRAP_FILTER: &str = "ip or ip6";
 
+/// Finite Npcap driver buffer requested before handle activation. This is per
+/// interface, separate from the pipeline queue and sink buffers. The request
+/// can reduce transient driver drops but cannot prove packet completeness;
+/// the driver's measured counters remain authoritative.
+const NPCAP_KERNEL_BUFFER_BYTES: i32 = 8 * 1024 * 1024;
+
 /// How a live handle is opened.
 #[derive(Clone, Copy, Debug)]
 pub struct LiveOptions {
@@ -149,10 +155,14 @@ impl LiveSource {
             })?;
 
         let timeout_ms = i32::try_from(options.read_timeout.as_millis()).unwrap_or(i32::MAX);
+        // `pcap` exposes buffer sizing only on an inactive handle. Its builder
+        // does not expose the setter's return code, so this is a request, not
+        // a verified effective size. Activation failures still propagate.
         let handle = inactive
             .snaplen(options.snaplen as i32)
             .promisc(options.promiscuous)
             .timeout(timeout_ms)
+            .buffer_size(NPCAP_KERNEL_BUFFER_BYTES)
             .open()
             .map_err(|e| SourceError::Backend {
                 detail: format!("{name}: {e}"),
@@ -259,22 +269,30 @@ impl PacketSource for LiveSource {
         self.install_filter(filter.expression())
     }
 
+    fn initial_filter(&self) -> Option<FilterProgram> {
+        // `open` successfully installs this before returning a LiveSource.
+        Some(FilterProgram::new(BOOTSTRAP_FILTER))
+    }
+
     fn stats(&self) -> SourceStats {
-        // `pcap::Stat` counts from the start of the run to the moment of the
-        // call, so this is a copy rather than an accumulation. That distinction
-        // is what makes "relayed unaltered" literally true: there is no
-        // arithmetic here in which an alteration could hide.
-        //
-        // A backend that cannot report is reported as zeroes rather than as an
-        // error, because `PacketSource::stats` has no failure channel. That is
-        // a known weakness of the seam rather than a decision made here.
+        // Compatibility seam for callers of the original infallible trait
+        // method. The pipeline uses `stats_result` so failed live measurements
+        // never enter its report as zeroes.
+        self.stats_result().unwrap_or_default()
+    }
+
+    fn stats_result(&self) -> Result<SourceStats, SourceError> {
+        // `pcap::Stat` is cumulative from the start of the handle's run. A
+        // failed query must remain unavailable, not become measured zero loss.
         match self.handle.borrow_mut().stats() {
-            Ok(stat) => SourceStats {
+            Ok(stat) => Ok(SourceStats {
                 received: stat.received as u64,
                 kernel_dropped: stat.dropped as u64,
                 interface_dropped: stat.if_dropped as u64,
-            },
-            Err(_) => SourceStats::default(),
+            }),
+            Err(error) => Err(SourceError::Backend {
+                detail: format!("{}: capture statistics unavailable: {error}", self.name),
+            }),
         }
     }
 

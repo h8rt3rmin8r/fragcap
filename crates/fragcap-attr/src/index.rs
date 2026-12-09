@@ -20,7 +20,8 @@
 //! implementation that iterates the platform's rows and takes the first hit
 //! produces an answer that depends on row order, and therefore changes between
 //! runs over identical traffic. [`MatchRank`] and the tiebreaks below make the
-//! order total, and a test permutes a table to prove it.
+//! order total within one owner's rows. They cannot turn competing process
+//! identifiers into proof of ownership; such a lookup remains unattributed.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -115,6 +116,50 @@ struct Candidate<'a> {
     rank: MatchRank,
 }
 
+/// A socket-table answer must distinguish no match from competing owners.
+/// Falling through to retained ownership after a live conflict would turn an
+/// observed ambiguity into a confident but potentially wrong attribution.
+enum OwnerLookup<T> {
+    Missing,
+    Unique(T),
+    Ambiguous,
+}
+
+/// Why one immutable socket-table snapshot did or did not identify an owner.
+/// This is an opt-in diagnostic classification, never an attribution authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerResolutionCause {
+    ResolvedLive,
+    ResolvedRetained,
+    NoMatchingRow,
+    CreatedAfterPacket,
+    RetentionExpired,
+    NoEligibleRow,
+    PidZeroUnproven,
+    LiveCrossOwner,
+    LiveRetainedCrossOwner,
+    RetainedCrossOwner,
+    RetainedUdpUnproven,
+}
+
+impl OwnerResolutionCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResolvedLive => "resolved_live",
+            Self::ResolvedRetained => "resolved_retained",
+            Self::NoMatchingRow => "no_matching_row",
+            Self::CreatedAfterPacket => "created_after_packet",
+            Self::RetentionExpired => "retention_expired",
+            Self::NoEligibleRow => "no_eligible_row",
+            Self::PidZeroUnproven => "pid_zero_unproven",
+            Self::LiveCrossOwner => "live_cross_owner",
+            Self::LiveRetainedCrossOwner => "live_retained_cross_owner",
+            Self::RetainedCrossOwner => "retained_cross_owner",
+            Self::RetainedUdpUnproven => "retained_udp_unproven",
+        }
+    }
+}
+
 /// An attribution for an observed identifier, named if a name was known.
 ///
 /// A free function rather than a method, because the retained path takes its
@@ -152,13 +197,13 @@ fn attribution(
 /// Three terms, applied in order:
 ///
 /// 1. The rank. A more exact match always wins.
-/// 2. The creation instant, latest first, with `None` last. Under port reuse
-///    the socket created most recently at or before the packet is the one that
-///    most plausibly owned it, and an entry whose creation the platform did not
-///    report cannot make that claim.
+/// 2. The creation instant, latest first, with `None` last. It selects the
+///    best row among one owner's eligible sockets. It does not resolve two
+///    different owners that could both have sent the packet.
 /// 3. The process identifier, ascending. This decides nothing meaningful and
 ///    exists only so the order is total rather than dependent on the order the
-///    platform reported its rows in. Do not give it a meaning it does not have.
+///    platform reported its rows in. A caller must reject eligible cross-owner
+///    candidates instead of presenting this tiebreak as ownership proof.
 fn better(a: &Candidate<'_>, b: &Candidate<'_>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match a.rank.cmp(&b.rank) {
@@ -305,24 +350,122 @@ impl AttributionIndex {
     /// Specification section 11.4 is explicit that the question is always who
     /// owned this flow *then*.
     pub fn resolve(&self, key: &FlowKey, at: Timestamp) -> Option<Attribution> {
-        // A live entry beats a retained one, always. The table is evidence and
-        // retention is inference, and the case where they disagree is exactly
-        // the port-reuse case where the inference is wrong.
-        if let Some(entry) = self.best_live(key, at) {
-            let name = self.names.get(&entry.pid).cloned();
-            return Some(attribution(entry.pid, name, Fidelity::Live, entry.created));
+        // The current table is stronger evidence than retention, but neither
+        // a newer creation time nor live status identifies the sender when
+        // eligible rows from different owners can describe this packet.
+        match self.best_live(key, at) {
+            OwnerLookup::Ambiguous => None,
+            OwnerLookup::Unique(entry) => {
+                // A retained row may still have owned a packet timestamped
+                // before the refresh that observed its disappearance. A newer
+                // live row is not proof that the older owner had already
+                // closed at this packet's instant.
+                let competing_retained = self.retained.values().any(|r| {
+                    r.entry.pid != entry.pid
+                        && self.within_retention(r, at)
+                        && Self::existed_by(r.entry.created, at)
+                        && socket_match_rank(&r.entry, key).is_some()
+                });
+                if competing_retained || entry.pid == 0 {
+                    // The OS can expose a closing socket under PID 0. That
+                    // row is real evidence of the tuple, but PID 0 is not a
+                    // proven process owner. Keep it in the index so it still
+                    // blocks an unjustified retained-owner promotion.
+                    None
+                } else {
+                    let name = self.names.get(&entry.pid).cloned();
+                    Some(attribution(entry.pid, name, Fidelity::Live, entry.created))
+                }
+            }
+            OwnerLookup::Missing => {
+                // The retained answer takes its name from the record rather
+                // than from the current name map, because the process may be
+                // gone and its identifier may already belong to another one.
+                match self.best_retained(key, at) {
+                    // A UDP table row proves a bind only while it is live.
+                    // After close, another process can reuse the same local
+                    // endpoint and send a datagram between table snapshots.
+                    // UDP has no connection event to prove which generation
+                    // sent this packet, even when the remote peer matches.
+                    OwnerLookup::Unique(r) if r.entry.pid != 0 && key.proto != Proto::Udp => {
+                        Some(attribution(
+                            r.entry.pid,
+                            r.name.clone(),
+                            Fidelity::Retained,
+                            r.entry.created,
+                        ))
+                    }
+                    OwnerLookup::Unique(_) => None,
+                    OwnerLookup::Missing | OwnerLookup::Ambiguous => None,
+                }
+            }
         }
-        // The retained answer takes its name from the record rather than from
-        // the current name map, because the process may be gone and its
-        // identifier may already belong to something else.
-        self.best_retained(key, at).map(|r| {
-            attribution(
-                r.entry.pid,
-                r.name.clone(),
-                Fidelity::Retained,
-                r.entry.created,
-            )
-        })
+    }
+
+    /// Explain a resolution from this exact published value. Call only from a
+    /// bounded opt-in trace: the normal packet path must not repeat the join.
+    pub fn resolution_cause(
+        &self,
+        key: &FlowKey,
+        at: Timestamp,
+        resolved: Option<&Attribution>,
+    ) -> OwnerResolutionCause {
+        if let Some(owner) = resolved {
+            return match owner.fidelity {
+                Fidelity::Live => OwnerResolutionCause::ResolvedLive,
+                Fidelity::Retained => OwnerResolutionCause::ResolvedRetained,
+                _ => OwnerResolutionCause::NoEligibleRow,
+            };
+        }
+        match self.best_live(key, at) {
+            OwnerLookup::Ambiguous => return OwnerResolutionCause::LiveCrossOwner,
+            OwnerLookup::Unique(entry) => {
+                if self.retained.values().any(|retained| {
+                    retained.entry.pid != entry.pid
+                        && self.within_retention(retained, at)
+                        && Self::existed_by(retained.entry.created, at)
+                        && socket_match_rank(&retained.entry, key).is_some()
+                }) {
+                    return OwnerResolutionCause::LiveRetainedCrossOwner;
+                }
+                if entry.pid == 0 {
+                    return OwnerResolutionCause::PidZeroUnproven;
+                }
+                // A successful unique live row cannot yield `None`; keep an
+                // explicit diagnostic if the caller ever violates that contract.
+                return OwnerResolutionCause::NoEligibleRow;
+            }
+            OwnerLookup::Missing => {}
+        }
+        match self.best_retained(key, at) {
+            OwnerLookup::Ambiguous => return OwnerResolutionCause::RetainedCrossOwner,
+            OwnerLookup::Unique(r) if r.entry.pid == 0 => {
+                return OwnerResolutionCause::PidZeroUnproven;
+            }
+            OwnerLookup::Unique(_) if key.proto == Proto::Udp => {
+                return OwnerResolutionCause::RetainedUdpUnproven;
+            }
+            OwnerLookup::Unique(_) => return OwnerResolutionCause::NoEligibleRow,
+            OwnerLookup::Missing => {}
+        }
+        if !self.carries(key) {
+            return OwnerResolutionCause::NoMatchingRow;
+        }
+        if self.table.entries().iter().any(|entry| {
+            socket_match_rank(entry, key).is_some() && !Self::existed_by(entry.created, at)
+        }) || self.retained.values().any(|retained| {
+            socket_match_rank(&retained.entry, key).is_some()
+                && !Self::existed_by(retained.entry.created, at)
+        }) {
+            return OwnerResolutionCause::CreatedAfterPacket;
+        }
+        if self.retained.values().any(|retained| {
+            socket_match_rank(&retained.entry, key).is_some()
+                && !self.within_retention(retained, at)
+        }) {
+            return OwnerResolutionCause::RetentionExpired;
+        }
+        OwnerResolutionCause::NoEligibleRow
     }
 
     /// Whether the index carries any socket, live or retained, that this flow
@@ -373,13 +516,13 @@ impl AttributionIndex {
     /// processes. The owner is the table entry's or retained record's `pid`,
     /// which for UDP is the owning module the socket table reports (specification
     /// appendix D), the only identifier a wildcard-bound datagram socket can be
-    /// joined by.
+    /// joined by. PID 0 remains an observed row but projects as unknown owner.
     pub fn endpoints_owned(&self, at: Timestamp) -> Vec<OwnedEndpoint> {
         let mut out: Vec<OwnedEndpoint> = self
             .table
             .entries()
             .iter()
-            .map(|e| OwnedEndpoint::new(e.endpoint(), Some(e.pid)))
+            .map(|e| OwnedEndpoint::new(e.endpoint(), (e.pid != 0).then_some(e.pid)))
             .collect();
         for r in self.retained.values() {
             if !self.within_retention(r, at) {
@@ -397,7 +540,10 @@ impl AttributionIndex {
             // rather than being briefly excluded from it. Found in review of pull
             // request 24. The profile filter (RoleStampingAttributor) keeps the
             // profiled owner and deduplicates the endpoints that survive.
-            let owned = OwnedEndpoint::new(r.entry.endpoint(), Some(r.entry.pid));
+            let owned = OwnedEndpoint::new(
+                r.entry.endpoint(),
+                (r.entry.pid != 0).then_some(r.entry.pid),
+            );
             if !out.contains(&owned) {
                 out.push(owned);
             }
@@ -406,18 +552,40 @@ impl AttributionIndex {
         out
     }
 
-    fn best_live(&self, key: &FlowKey, at: Timestamp) -> Option<&SocketTableEntry> {
-        self.table
-            .entries()
-            .iter()
-            .filter(|e| Self::existed_by(e.created, at))
-            .filter_map(|entry| socket_match_rank(entry, key).map(|rank| Candidate { entry, rank }))
-            .min_by(better)
-            .map(|c| c.entry)
+    fn best_live(&self, key: &FlowKey, at: Timestamp) -> OwnerLookup<&SocketTableEntry> {
+        let mut best: Option<Candidate<'_>> = None;
+        let mut owner = None;
+        let mut ambiguous = false;
+        for entry in self.table.entries() {
+            if !Self::existed_by(entry.created, at) {
+                continue;
+            }
+            let Some(rank) = socket_match_rank(entry, key) else {
+                continue;
+            };
+            if owner.is_some_and(|pid| pid != entry.pid) {
+                ambiguous = true;
+            }
+            owner = Some(entry.pid);
+            let candidate = Candidate { entry, rank };
+            if best
+                .as_ref()
+                .is_none_or(|current| better(&candidate, current).is_lt())
+            {
+                best = Some(candidate);
+            }
+        }
+        if ambiguous {
+            OwnerLookup::Ambiguous
+        } else {
+            best.map_or(OwnerLookup::Missing, |candidate| {
+                OwnerLookup::Unique(candidate.entry)
+            })
+        }
     }
 
-    /// The best retained socket for this flow, by exactly the rules the live
-    /// path uses.
+    /// The best retained socket for this flow, provided all eligible rows
+    /// identify one owner.
     ///
     /// This deliberately mirrors [`Self::best_live`] rather than implementing a
     /// simpler lookup, and the review of pull request 13 is why. The first
@@ -432,11 +600,12 @@ impl AttributionIndex {
     /// creation-time ordering that FR-008a establishes did not survive into
     /// retention at all.
     ///
-    /// Retention differs from the live table in two ways and no others: the
-    /// answer is marked `Retained`, and an entry past its grace period is not a
-    /// candidate.
-    fn best_retained(&self, key: &FlowKey, at: Timestamp) -> Option<&RetainedEntry> {
+    /// Retention differs from the live table in two ways: the answer is marked
+    /// `Retained`, and an entry past its grace period is not a candidate.
+    fn best_retained(&self, key: &FlowKey, at: Timestamp) -> OwnerLookup<&RetainedEntry> {
         let mut best: Option<(&RetainedEntry, MatchRank)> = None;
+        let mut owner = None;
+        let mut ambiguous = false;
         for r in self.retained.values() {
             if !self.within_retention(r, at) || !Self::existed_by(r.entry.created, at) {
                 continue;
@@ -449,6 +618,10 @@ impl AttributionIndex {
                 entry: &r.entry,
                 rank,
             };
+            if owner.is_some_and(|pid| pid != r.entry.pid) {
+                ambiguous = true;
+            }
+            owner = Some(r.entry.pid);
             let replace = match best {
                 None => true,
                 Some((current, current_rank)) => {
@@ -463,7 +636,11 @@ impl AttributionIndex {
                 best = Some((r, rank));
             }
         }
-        best.map(|(r, _)| r)
+        if ambiguous {
+            OwnerLookup::Ambiguous
+        } else {
+            best.map_or(OwnerLookup::Missing, |(r, _)| OwnerLookup::Unique(r))
+        }
     }
 
     fn within_retention(&self, r: &RetainedEntry, at: Timestamp) -> bool {
@@ -673,10 +850,10 @@ mod tests {
     }
 
     #[test]
-    fn a_specific_bind_beats_a_dual_stack_bind() {
+    fn a_specific_bind_beats_a_dual_stack_bind_for_one_owner() {
         let i = index(
             vec![
-                SocketTableEntry::udp(addr("[::]:30000"), 9),
+                SocketTableEntry::udp(addr("[::]:30000"), 7),
                 SocketTableEntry::udp(addr("192.0.2.10:30000"), 7),
             ],
             &[],
@@ -686,6 +863,18 @@ mod tests {
             7,
             "the exact local match outranks the dual-stack allowance"
         );
+    }
+
+    #[test]
+    fn competing_specific_and_dual_stack_owners_cannot_be_resolved_from_udp_table() {
+        let i = index(
+            vec![
+                SocketTableEntry::udp(addr("[::]:30000"), 9),
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 7),
+            ],
+            &[],
+        );
+        assert_eq!(i.resolve(&udp_key(), at(100)), None);
     }
 
     #[test]
@@ -743,12 +932,12 @@ mod tests {
         assert!(i.resolve(&udp_key(), at(i64::MAX)).is_some());
     }
 
-    // --- FR-008, FR-008a, FR-008b: the total order -----------------------
+    // --- FR-008, FR-008a, FR-008b: ordering without false ownership ------
 
     #[test]
-    fn the_latest_socket_at_or_before_the_packet_wins() {
-        // Port reuse. Three sockets have held this endpoint; the packet was
-        // observed while the second one was current.
+    fn creation_filters_future_sockets_but_not_competing_owners() {
+        // Three sockets may have held this UDP endpoint. Creation timestamps
+        // exclude future rows, but do not prove when an older row closed.
         let i = index(
             vec![
                 SocketTableEntry::udp(addr("192.0.2.10:30000"), 1).created_at(at(100)),
@@ -757,16 +946,16 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(i.resolve(&udp_key(), at(250)).expect("matches").pid, 2);
-        assert_eq!(i.resolve(&udp_key(), at(350)).expect("matches").pid, 3);
+        assert_eq!(i.resolve(&udp_key(), at(250)), None);
+        assert_eq!(i.resolve(&udp_key(), at(350)), None);
         assert_eq!(i.resolve(&udp_key(), at(150)).expect("matches").pid, 1);
     }
 
     #[test]
-    fn an_entry_with_a_creation_instant_outranks_one_without() {
+    fn an_entry_with_a_creation_instant_outranks_one_without_for_the_same_owner() {
         let i = index(
             vec![
-                SocketTableEntry::udp(addr("192.0.2.10:30000"), 9),
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 5),
                 SocketTableEntry::udp(addr("192.0.2.10:30000"), 5).created_at(at(10)),
             ],
             &[],
@@ -788,32 +977,30 @@ mod tests {
         ];
         // Every rotation, and the reverse of each, which covers enough
         // orderings to catch any rule that depends on position.
-        let expected = index(entries.clone(), &[])
-            .resolve(&udp_key(), at(100))
-            .expect("the table matches");
-        assert_eq!(expected.pid, 25, "latest creation at or before the packet");
+        let expected = index(entries.clone(), &[]).resolve(&udp_key(), at(100));
+        assert_eq!(expected, None, "competing owners remain unattributed");
 
         for rotation in 0..entries.len() {
             let mut permuted = entries.clone();
             permuted.rotate_left(rotation);
             assert_eq!(
                 index(permuted.clone(), &[]).resolve(&udp_key(), at(100)),
-                Some(expected.clone()),
+                expected.clone(),
                 "rotation {rotation}"
             );
             permuted.reverse();
             assert_eq!(
                 index(permuted, &[]).resolve(&udp_key(), at(100)),
-                Some(expected.clone()),
+                expected.clone(),
                 "reversed rotation {rotation}"
             );
         }
     }
 
     #[test]
-    fn a_residual_tie_is_broken_by_the_lower_identifier() {
+    fn a_residual_cross_owner_tie_remains_unattributed() {
         // Two entries indistinguishable under every meaningful rule. The
-        // tiebreak decides nothing except that the answer is stable.
+        // lower PID is a stable ordering key, not proof it sent the datagram.
         let i = index(
             vec![
                 SocketTableEntry::udp(addr("192.0.2.10:30000"), 77).created_at(at(10)),
@@ -821,7 +1008,20 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(i.resolve(&udp_key(), at(100)).expect("matches").pid, 12);
+        assert_eq!(i.resolve(&udp_key(), at(100)), None);
+    }
+
+    #[test]
+    fn simultaneous_udp_owners_remain_unattributed_despite_unequal_creation_times() {
+        let i = index(
+            vec![
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 77).created_at(at(10)),
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 12).created_at(at(20)),
+            ],
+            &[(77, "unrelated.exe"), (12, "target.exe")],
+        );
+        assert_eq!(i.resolve(&udp_key(), at(15)).map(|a| a.pid), Some(77));
+        assert_eq!(i.resolve(&udp_key(), at(25)), None);
     }
 
     // --- FR-032: an attribution with no name -----------------------------
@@ -870,13 +1070,14 @@ mod tests {
     }
 
     #[test]
-    fn a_retained_endpoint_resolves_and_is_marked_retained() {
+    fn a_retained_tcp_endpoint_resolves_and_is_marked_retained() {
         let i = retained_index(vec![retained(
-            SocketTableEntry::udp(addr("192.0.2.10:30000"), 5).created_at(at(15)),
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 5)
+                .created_at(at(15)),
             100,
             Some("g.exe"),
         )]);
-        let a = i.resolve(&udp_key(), at(110)).expect("inside the window");
+        let a = i.resolve(&tcp_key(), at(110)).expect("inside the window");
         assert_eq!(a.pid, 5);
         assert_eq!(&*a.process, "g.exe");
         assert_eq!(a.socket_created_at, Some(at(15)));
@@ -890,17 +1091,86 @@ mod tests {
     #[test]
     fn a_retained_endpoint_expires() {
         let i = retained_index(vec![retained(
-            SocketTableEntry::udp(addr("192.0.2.10:30000"), 5),
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 5),
             100,
             None,
         )]);
-        assert!(i.resolve(&udp_key(), at(129)).is_some(), "just inside");
-        assert_eq!(i.resolve(&udp_key(), at(130)), None, "at the boundary");
-        assert_eq!(i.resolve(&udp_key(), at(500)), None, "well past");
+        assert!(i.resolve(&tcp_key(), at(129)).is_some(), "just inside");
+        assert_eq!(i.resolve(&tcp_key(), at(130)), None, "at the boundary");
+        assert_eq!(i.resolve(&tcp_key(), at(500)), None, "well past");
     }
 
     #[test]
-    fn a_live_entry_beats_a_retained_one() {
+    fn retained_udp_owner_remains_unproven_after_competing_owner_expires() {
+        let i = retained_index(vec![
+            retained(
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 12).created_at(at(20)),
+                100,
+                Some("target.exe"),
+            ),
+            retained(
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 77).created_at(at(10)),
+                90,
+                Some("unrelated.exe"),
+            ),
+        ]);
+        assert_eq!(i.resolve(&udp_key(), at(110)), None);
+        assert_eq!(i.resolve(&udp_key(), at(120)), None);
+        assert_eq!(
+            i.resolution_cause(&udp_key(), at(120), None),
+            OwnerResolutionCause::RetainedUdpUnproven
+        );
+    }
+
+    #[test]
+    fn retained_udp_port_reused_between_snapshots_cannot_claim_old_owner() {
+        // The target's socket closed after the last table snapshot. An
+        // unrelated process then bound the same local endpoint and sent a
+        // datagram before the next snapshot. The UDP table has no peer or
+        // connection generation proof to distinguish those two packets.
+        let old_target = retained(
+            SocketTableEntry::udp(addr("[::1]:58274"), 12).created_at(at(20)),
+            100,
+            Some("target.exe"),
+        );
+        let reused_tuple = FlowKey::new(Proto::Udp, addr("[::1]:58274"), addr("[::1]:65535"));
+        let i = retained_index(vec![old_target]);
+        assert_eq!(i.resolve(&reused_tuple, at(110)), None);
+        assert_eq!(
+            i.resolution_cause(&reused_tuple, at(110), None),
+            OwnerResolutionCause::RetainedUdpUnproven
+        );
+        assert!(
+            i.carries(&reused_tuple),
+            "the retained row remains diagnostic evidence"
+        );
+
+        let live_target = index(
+            vec![SocketTableEntry::udp(addr("[::1]:58274"), 12).created_at(at(20))],
+            &[(12, "target.exe")],
+        );
+        assert_eq!(
+            live_target.resolve(&reused_tuple, at(90)).map(|a| a.pid),
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn duplicate_rows_for_one_owner_still_choose_the_best_socket_evidence() {
+        let i = index(
+            vec![
+                SocketTableEntry::udp(addr("0.0.0.0:30000"), 12).created_at(at(10)),
+                SocketTableEntry::udp(addr("192.0.2.10:30000"), 12).created_at(at(20)),
+            ],
+            &[],
+        );
+        let owner = i.resolve(&udp_key(), at(25)).expect("one owner");
+        assert_eq!(owner.pid, 12);
+        assert_eq!(owner.socket_created_at, Some(at(20)));
+    }
+
+    #[test]
+    fn a_live_entry_cannot_displace_a_competing_retained_owner_without_close_proof() {
         let old = retained(
             SocketTableEntry::udp(addr("192.0.2.10:30000"), 5),
             100,
@@ -917,9 +1187,145 @@ mod tests {
             map,
             30_000_000_000,
         );
-        let a = i.resolve(&udp_key(), at(110)).expect("matches");
-        assert_eq!(a.pid, 6, "the table is evidence, retention is inference");
-        assert_eq!(a.fidelity, Fidelity::Live);
+        assert_eq!(i.resolve(&udp_key(), at(110)), None);
+    }
+
+    #[test]
+    fn pid_zero_rows_remain_competing_evidence_without_becoming_process_owners() {
+        let target = retained(
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 42),
+            100,
+            Some("target.exe"),
+        );
+        let mut map = RetentionMap::new();
+        map.insert(target.key(), target);
+        let zero_row = SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 0);
+        let zero_retained = retained(zero_row, 109, None);
+        map.insert(zero_retained.key(), zero_retained);
+        let with_retained = AttributionIndex::new(
+            SocketTable::new(at(109), vec![zero_row]),
+            HashMap::new(),
+            map,
+            30,
+        );
+        let flow = tcp_key();
+        assert_eq!(with_retained.resolve(&flow, at(110)), None);
+        assert_eq!(
+            with_retained.resolution_cause(&flow, at(110), None),
+            OwnerResolutionCause::LiveRetainedCrossOwner
+        );
+
+        let without_retained = index(vec![zero_row], &[]);
+        let observed = without_retained.resolve(&flow, at(110));
+        assert_eq!(observed, None);
+        assert_eq!(
+            without_retained.resolution_cause(&flow, at(110), observed.as_ref()),
+            OwnerResolutionCause::PidZeroUnproven
+        );
+        assert!(without_retained
+            .endpoints_owned(at(110))
+            .iter()
+            .any(|entry| entry.owner.is_none()));
+
+        let retained_zero = retained(zero_row, 100, None);
+        let mut zero_map = RetentionMap::new();
+        zero_map.insert(retained_zero.key(), retained_zero);
+        let only_retained_zero = AttributionIndex::new(
+            SocketTable::new(at(109), vec![]),
+            HashMap::new(),
+            zero_map.clone(),
+            30,
+        );
+        assert_eq!(only_retained_zero.resolve(&flow, at(110)), None);
+        assert_eq!(
+            only_retained_zero.resolution_cause(&flow, at(110), None),
+            OwnerResolutionCause::PidZeroUnproven
+        );
+        assert!(only_retained_zero
+            .endpoints_owned(at(110))
+            .iter()
+            .any(|entry| entry.owner.is_none()));
+
+        let live_target_with_retained_zero = AttributionIndex::new(
+            SocketTable::new(
+                at(109),
+                vec![SocketTableEntry::tcp(
+                    addr("192.0.2.10:51000"),
+                    addr("198.51.100.5:443"),
+                    42,
+                )],
+            ),
+            HashMap::new(),
+            zero_map,
+            30,
+        );
+        assert_eq!(live_target_with_retained_zero.resolve(&flow, at(110)), None);
+        assert_eq!(
+            live_target_with_retained_zero.resolution_cause(&flow, at(110), None),
+            OwnerResolutionCause::LiveRetainedCrossOwner
+        );
+        let no_row = index(vec![], &[]);
+        assert_eq!(no_row.resolve(&flow, at(110)), None);
+        assert_eq!(
+            no_row.resolution_cause(&flow, at(110), None),
+            OwnerResolutionCause::NoMatchingRow
+        );
+    }
+
+    #[test]
+    fn pid_zero_live_row_keeps_retained_target_owner_unresolved() {
+        let flow = tcp_key();
+        let target = retained(
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 42)
+                .created_at(at(100)),
+            105,
+            Some("target.exe"),
+        );
+        let mut map = RetentionMap::new();
+        map.insert(target.key(), target);
+        let zero_row = SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 0);
+        let index = AttributionIndex::new(
+            SocketTable::new(at(109), vec![zero_row]),
+            HashMap::new(),
+            map,
+            30,
+        );
+        assert_eq!(index.resolve(&flow, at(110)), None);
+    }
+
+    #[test]
+    fn reversed_live_loopback_peer_cannot_own_a_retained_tcp_client_flow() {
+        // Both ends are on this host. The parser's canonical flow uses the
+        // lower client port as local, even for packets sent by the peer. A
+        // live peer row has the opposite local/remote pair and cannot replace
+        // the retained client's exact TCP answer during close.
+        let client = addr("127.0.0.1:30000");
+        let peer = addr("127.0.0.1:65535");
+        let key = FlowKey::new(Proto::Tcp, client, peer);
+        let old = retained(
+            SocketTableEntry::tcp(client, peer, 5),
+            100,
+            Some("client.exe"),
+        );
+        let mut retained = RetentionMap::new();
+        retained.insert(old.key(), old);
+        let with_client = AttributionIndex::new(
+            SocketTable::new(at(110), vec![SocketTableEntry::tcp(peer, client, 6)]),
+            names(&[(5, "client.exe"), (6, "peer.exe")]),
+            retained,
+            30,
+        );
+        let owner = with_client.resolve(&key, at(110)).expect("retained client");
+        assert_eq!(owner.pid, 5);
+        assert_eq!(owner.fidelity, Fidelity::Retained);
+
+        let without_client = AttributionIndex::new(
+            SocketTable::new(at(110), vec![SocketTableEntry::tcp(peer, client, 6)]),
+            names(&[(6, "peer.exe")]),
+            RetentionMap::new(),
+            30,
+        );
+        assert_eq!(without_client.resolve(&key, at(110)), None);
     }
 
     #[test]
@@ -939,42 +1345,36 @@ mod tests {
     #[test]
     fn a_retained_socket_created_after_the_packet_still_does_not_match() {
         let i = retained_index(vec![retained(
-            SocketTableEntry::udp(addr("192.0.2.10:30000"), 5).created_at(at(200)),
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 5)
+                .created_at(at(200)),
             210,
             None,
         )]);
-        assert_eq!(i.resolve(&udp_key(), at(150)), None);
-        assert!(i.resolve(&udp_key(), at(215)).is_some());
+        assert_eq!(i.resolve(&tcp_key(), at(150)), None);
+        assert!(i.resolve(&tcp_key(), at(215)).is_some());
     }
 
     // --- Review of pull request 13: retention resolves like the live path ---
 
-    // A wildcard bind is retained under the wildcard and asked about under a
-    // concrete address. The first version keyed retention by endpoint and
-    // looked up the packet's own local address, so every UDP socket bound to
-    // `0.0.0.0` became unattributable the instant it closed. That is the whole
-    // class of game sockets, and the tail of every one of their flows.
+    // A retained wildcard bind still describes a concrete local address, but
+    // cannot prove who sent a later UDP datagram after the bind has closed.
     #[test]
-    fn a_retained_wildcard_bind_still_matches_a_concrete_local_address() {
+    fn a_retained_wildcard_bind_remains_visible_without_claiming_udp_owner() {
         for bind in ["0.0.0.0:30000", "[::]:30000"] {
             let i = retained_index(vec![retained(
                 SocketTableEntry::udp(addr(bind), 9),
                 100,
                 Some("g.exe"),
             )]);
-            let a = i
-                .resolve(&udp_key(), at(110))
-                .unwrap_or_else(|| panic!("{bind} must still match while retained"));
-            assert_eq!(a.pid, 9, "{bind}");
-            assert_eq!(a.fidelity, Fidelity::Retained, "{bind}");
+            assert_eq!(i.resolve(&udp_key(), at(110)), None, "{bind}");
+            assert!(i.carries(&udp_key()), "{bind}");
         }
     }
 
-    // The live path and the retained path agree on which socket owns a flow.
-    // If they can disagree, a connection changes owner at the instant its
-    // socket closes, which is a fabricated event.
+    // The live and retained paths agree that competing owners cannot be
+    // resolved from the available socket-table evidence.
     #[test]
-    fn retention_answers_exactly_what_the_live_table_would_have() {
+    fn retention_preserves_a_live_cross_owner_ambiguity() {
         let entries = vec![
             SocketTableEntry::udp(addr("[::]:30000"), 40),
             SocketTableEntry::udp(addr("0.0.0.0:30000"), 30),
@@ -990,13 +1390,8 @@ mod tests {
         )
         .resolve(&udp_key(), at(100));
 
-        assert_eq!(live.as_ref().map(|a| a.pid), Some(25));
-        assert_eq!(
-            retained_answer.as_ref().map(|a| a.pid),
-            live.as_ref().map(|a| a.pid),
-            "retention must rank candidates the way the live table does"
-        );
-        assert_eq!(retained_answer.unwrap().fidelity, Fidelity::Retained);
+        assert_eq!(live, None);
+        assert_eq!(retained_answer, None);
     }
 
     // Several sockets on one local endpoint. A server holds a row per client on
@@ -1035,7 +1430,7 @@ mod tests {
     fn a_retained_record_keeps_the_name_it_was_captured_with() {
         let mut map = RetentionMap::new();
         let r = retained(
-            SocketTableEntry::udp(addr("192.0.2.10:30000"), 5),
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 5),
             100,
             Some("the-game.exe"),
         );
@@ -1048,7 +1443,7 @@ mod tests {
             map,
             30,
         );
-        let a = i.resolve(&udp_key(), at(110)).expect("retained");
+        let a = i.resolve(&tcp_key(), at(110)).expect("retained");
         assert_eq!(
             &*a.process, "the-game.exe",
             "a recycled identifier must not rename a closed connection"
@@ -1058,11 +1453,11 @@ mod tests {
     #[test]
     fn a_retained_record_with_no_captured_name_still_attributes() {
         let i = retained_index(vec![retained(
-            SocketTableEntry::udp(addr("192.0.2.10:30000"), 4242),
+            SocketTableEntry::tcp(addr("192.0.2.10:51000"), addr("198.51.100.5:443"), 4242),
             100,
             None,
         )]);
-        let a = i.resolve(&udp_key(), at(110)).expect("retained");
+        let a = i.resolve(&tcp_key(), at(110)).expect("retained");
         assert_eq!(a.pid, 4242, "the identifier is what was observed");
         assert_eq!(&*a.process, "");
     }

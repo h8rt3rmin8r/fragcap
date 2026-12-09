@@ -73,7 +73,11 @@
 pub(crate) mod buffer;
 mod live_stats;
 
-pub use live_stats::LiveStats;
+use live_stats::Stage;
+pub use live_stats::{
+    FilterObservation, LiveStats, PacketTraceRecord, PacketTraceSnapshot, QueueSnapshot,
+    SourceStatsFailure, StageTimingSnapshot,
+};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
@@ -81,14 +85,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use crate::attribution::Attribution;
 use crate::error::{SinkError, SourceError};
-use crate::filter::{FilterConfig, FilterManager, FilterProgram};
+use crate::filter::{FilterAdmissionMode, FilterConfig, FilterManager, FilterProgram};
 use crate::flow::Endpoint;
 use crate::interface::{InterfaceId, InterfaceRetirement, RetirementReason};
 use crate::packet::{AttributionState, CapturedPacket};
@@ -122,6 +126,13 @@ const FILTER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PENDING_PROOF_WINDOW: Duration = Duration::from_millis(250);
 const PENDING_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 const MAX_DEFERRED_PACKETS: usize = 256;
+
+fn wall_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
 
 /// What an operator can vary without changing which components are attached.
 #[derive(Clone, Debug)]
@@ -363,6 +374,8 @@ pub struct Pipeline {
     sinks: Vec<Box<dyn Sink>>,
     config: PipelineConfig,
     filter_config: FilterConfig,
+    filter_admission_mode: FilterAdmissionMode,
+    pending_payload_budget: Option<usize>,
     fixed_filter_endpoints: Vec<Vec<Endpoint>>,
     stop: StopHandle,
     /// Consulted by the output thread before the per-sink fan-out, if attached.
@@ -482,6 +495,8 @@ impl Pipeline {
             sinks: Vec::new(),
             config,
             filter_config: FilterConfig::default(),
+            filter_admission_mode: FilterAdmissionMode::SnapshotNarrowed,
+            pending_payload_budget: None,
             stop: StopHandle::default(),
             gate: None,
             live: LiveStats::new(),
@@ -514,6 +529,12 @@ impl Pipeline {
         self.packet_attributor = Some(attributor);
     }
 
+    /// Opt into a bounded, payload-free diagnostic for one exact fixture port.
+    /// Configure only before `run`; zero disables it.
+    pub fn enable_packet_trace(&mut self, port: u16) {
+        self.live.enable_packet_trace(port);
+    }
+
     /// Override the filter maintenance timings the control thread uses. Defaults
     /// to [`FilterConfig::PRODUCTION`], the specification section 12.2 constants.
     ///
@@ -523,6 +544,18 @@ impl Pipeline {
     /// zero-debounce config here.
     pub fn set_filter_config(&mut self, config: FilterConfig) {
         self.filter_config = config;
+    }
+
+    /// Keep the installed broad IP filter for the full run. Ordinary exact-target
+    /// Capture uses this so a new port is not excluded before attribution.
+    pub fn set_filter_admission_mode(&mut self, mode: FilterAdmissionMode) {
+        self.filter_admission_mode = mode;
+    }
+
+    /// Bound payload retained in the shared pending queue independently of its
+    /// packet count. Other pending lanes must be reserved by the caller.
+    pub fn set_pending_payload_budget(&mut self, bytes: usize) {
+        self.pending_payload_budget = Some(bytes);
     }
 
     /// Preserve exact infrastructure endpoints in one source's narrowed filter.
@@ -588,6 +621,8 @@ impl Pipeline {
             sinks,
             config,
             filter_config,
+            filter_admission_mode,
+            pending_payload_budget,
             fixed_filter_endpoints,
             stop,
             gate,
@@ -597,8 +632,9 @@ impl Pipeline {
         let source_count = sources.len();
         let attributor: Arc<dyn FlowAttributor> = Arc::from(attributor);
 
-        let (tx, rx) = buffer::channel(config.capacity);
+        let (tx, rx) = buffer::channel_with_budget(config.capacity, pending_payload_budget);
         let deferred_capacity = config.capacity.min(MAX_DEFERRED_PACKETS);
+        let acquisition_live = live.clone();
         let output_stop = stop.clone();
         let output_flow_registry = Arc::clone(&flow_registry);
         let output_attributor = Arc::clone(&attributor);
@@ -664,6 +700,8 @@ impl Pipeline {
         // installed. One shared channel suffices because the control thread is the
         // single consumer.
         let (ack_tx, ack_rx) = mpsc::channel::<(usize, bool)>();
+        let source_ids: Vec<_> = sources.iter().map(|source| source.id).collect();
+        acquisition_live.set_selected_sources(&source_ids);
 
         let mut threads = Vec::with_capacity(source_count);
         for (
@@ -684,6 +722,16 @@ impl Pipeline {
             let read_timeout = config.read_timeout;
             let ack_tx = ack_tx.clone();
             let flow_registry = Arc::clone(&flow_registry);
+            let source_live = acquisition_live.clone();
+            if let Some(initial) = source.initial_filter() {
+                acquisition_live.record_filter_observation(FilterObservation {
+                    interface: id,
+                    generation: 0,
+                    expression: initial.expression().to_owned(),
+                    installed: true,
+                    observed_unix_ns: wall_unix_ns(),
+                });
+            }
             threads.push(std::thread::spawn(move || {
                 // Winds the other capture threads down the moment this one
                 // unwinds, rather than when the main thread gets around to
@@ -709,9 +757,16 @@ impl Pipeline {
                     &ack_tx,
                     &flow_registry,
                     packet_attributor.as_deref(),
+                    &source_live,
                 );
                 stats.parse = *parser.stats();
-                stats.set_source(id, source.stats());
+                match source.stats_result() {
+                    Ok(measured) => stats.set_source(id, measured),
+                    Err(error) => source_live.record_source_stats_failure(SourceStatsFailure {
+                        interface: id,
+                        detail: error.to_string(),
+                    }),
+                }
                 AcquisitionOutcome { id, stats, ended }
             }));
         }
@@ -730,6 +785,7 @@ impl Pipeline {
                 let mut manager = FilterManager::new(source_count, filter_config);
                 for (handle, endpoints) in fixed_filter_endpoints.iter().enumerate() {
                     manager.set_fixed_endpoints(handle, endpoints);
+                    manager.set_admission_mode(handle, filter_admission_mode);
                 }
                 while !control_stop.load(Ordering::Relaxed) {
                     // Apply the install acknowledgements the capture threads sent
@@ -943,7 +999,9 @@ fn acquire(
     ack_tx: &Sender<(usize, bool)>,
     flow_registry: &FlowRegistry,
     packet_attributor: Option<&PacketAttributor>,
+    live: &LiveStats,
 ) -> EndReason {
+    let mut installed_generation = 0_u64;
     loop {
         if stop.is_stopped() {
             return EndReason::Stopped;
@@ -971,6 +1029,16 @@ fn acquire(
             // current. A failed send means the control thread has already ended,
             // which is harmless here.
             let installed_ok = source.set_filter(&program).is_ok();
+            if installed_ok {
+                installed_generation = installed_generation.saturating_add(1);
+            }
+            live.record_filter_observation(FilterObservation {
+                interface,
+                generation: installed_generation,
+                expression: program.expression().to_owned(),
+                installed: installed_ok,
+                observed_unix_ns: wall_unix_ns(),
+            });
             let _ = ack_tx.send((handle, installed_ok));
         }
 
@@ -986,7 +1054,10 @@ fn acquire(
 
         let mut packet = CapturedPacket::from_raw(raw, interface);
         stats.packets_captured = stats.packets_captured.saturating_add(1);
+        let parse_started = Instant::now();
         parser.apply(link, &mut packet);
+        live.record_stage(Stage::Parse, parse_started.elapsed());
+        let attribution_started = Instant::now();
         if let Some(key) = packet.flow.as_ref() {
             // The packet's own instant, not the present one. Specification
             // section 11.4: capture and socket table observation are not
@@ -1003,6 +1074,8 @@ fn acquire(
                 packet.attribution = Some(proved);
             }
         }
+        live.record_stage(Stage::Attribution, attribution_started.elapsed());
+        live.record_packet_received(&packet);
         match packet.attribution_state() {
             AttributionState::Resolved => {
                 stats.packets_attributed = stats.packets_attributed.saturating_add(1);
@@ -1018,8 +1091,9 @@ fn acquire(
         // The only interaction with the output side. Never waits for a sink to
         // make progress; see the buffer's module documentation for the exact
         // claim and why it is stated that way.
-        if tx.push(Item::Packet(Box::new(packet))).is_some() {
-            flow_registry.mark_globally_unretained();
+        let dropped = tx.push(Item::Packet(Box::new(packet)));
+        if dropped != 0 {
+            flow_registry.mark_globally_unretained_n(dropped);
         }
     }
 }
@@ -1054,7 +1128,7 @@ impl OutputThread {
     fn finish(&mut self, stats: CaptureStats) -> OutputOutcome {
         if let Some(tx) = self.tx.take() {
             let evicted = tx.push(Item::End(Box::new(stats)));
-            debug_assert!(evicted.is_none(), "terminal items never evict packets");
+            debug_assert_eq!(evicted, 0, "terminal items never evict packets");
             // Explicit, because the ordering is the whole point: the consumer
             // must see the terminal item and then the close, in that order.
             drop(tx);
@@ -1097,7 +1171,8 @@ struct DeferredPacket {
 /// Retry each due decision without waiting on a missing PID. A socket-table
 /// refresh may replace stale attribution, but must never erase an exact
 /// packet-specific direct-route proof. The returned decisions are final and
-/// must be accounted once by the output loop.
+/// must be accounted once by the output loop. Returns the number of packets
+/// that gained an owner after the acquisition thread counted them.
 fn retry_deferred(
     deferred: &mut VecDeque<DeferredPacket>,
     ready: &mut VecDeque<(Box<CapturedPacket>, GateDecision)>,
@@ -1105,11 +1180,14 @@ fn retry_deferred(
     attributor: &dyn FlowAttributor,
     packet_attributor: Option<&PacketAttributor>,
     next_due: &mut Option<Instant>,
-) {
+    live: &LiveStats,
+) -> u64 {
     let now = Instant::now();
     if next_due.is_none_or(|due| now < due) {
-        return;
+        return 0;
     }
+    let started = Instant::now();
+    let mut late_attributed = 0_u64;
     *next_due = None;
     for _ in 0..deferred.len() {
         let mut entry = deferred.pop_front().expect("the counted deferred entry");
@@ -1120,6 +1198,8 @@ fn retry_deferred(
             deferred.push_back(entry);
             continue;
         }
+        let owner_unknown_on_entry =
+            entry.packet.flow.is_some() && entry.packet.attribution.is_none();
         if let Some(flow) = entry.packet.flow {
             if !entry
                 .packet
@@ -1141,8 +1221,14 @@ fn retry_deferred(
                 entry.packet.attribution = Some(proved);
             }
         }
+        if owner_unknown_on_entry && entry.packet.attribution.is_some() {
+            // The acquisition thread counted this packet as unattributed.
+            // Reclassify it once when the delayed owner proof arrives so the
+            // final counters agree with the packet handed to the sinks.
+            late_attributed = late_attributed.saturating_add(1);
+        }
         let decision = if now >= entry.deadline {
-            match gate.decide(&entry.packet) {
+            match gate.finish_pending(&entry.packet, Duration::ZERO) {
                 GateDecision::Pending => GateDecision::Reject(GateRejection::Unresolved),
                 final_decision => final_decision,
             }
@@ -1158,6 +1244,8 @@ fn retry_deferred(
             ready.push_back((entry.packet, decision));
         }
     }
+    live.record_stage(Stage::Deferred, started.elapsed());
+    late_attributed
 }
 
 fn finish_displaced(
@@ -1168,7 +1256,7 @@ fn finish_displaced(
     // The lane is full. Give the gate one nonblocking chance to recognize a
     // proof that arrived since the last retry, then account any rejection as a
     // gate drop and a flow-local omission. There is no hidden eviction.
-    let decision = match gate.decide(&packet) {
+    let decision = match gate.finish_pending(&packet, Duration::ZERO) {
         GateDecision::Pending => GateDecision::Reject(GateRejection::Unresolved),
         final_decision => final_decision,
     };
@@ -1218,6 +1306,7 @@ fn output_loop(
     let mut deferred: VecDeque<DeferredPacket> = VecDeque::new();
     let mut next_due: Option<Instant> = None;
     let mut ready: VecDeque<(Box<CapturedPacket>, GateDecision)> = VecDeque::new();
+    let mut late_attributed = 0_u64;
     let mut input_ended = false;
 
     loop {
@@ -1230,14 +1319,15 @@ fn output_loop(
             ready_packet
         } else if input_ended {
             let Some(gate) = gate.as_ref() else { break };
-            retry_deferred(
+            late_attributed = late_attributed.saturating_add(retry_deferred(
                 &mut deferred,
                 &mut ready,
                 gate.as_ref(),
                 attributor.as_ref(),
                 packet_attributor.as_deref(),
                 &mut next_due,
-            );
+                &live,
+            ));
             if !ready.is_empty() {
                 continue;
             }
@@ -1272,14 +1362,15 @@ fn output_loop(
                 }
                 buffer::TimedItem::Timeout => {
                     if let Some(gate) = gate.as_ref() {
-                        retry_deferred(
+                        late_attributed = late_attributed.saturating_add(retry_deferred(
                             &mut deferred,
                             &mut ready,
                             gate.as_ref(),
                             attributor.as_ref(),
                             packet_attributor.as_deref(),
                             &mut next_due,
-                        );
+                            &live,
+                        ));
                     }
                     continue;
                 }
@@ -1288,9 +1379,11 @@ fn output_loop(
                     continue;
                 }
             };
+            let gate_started = Instant::now();
             let decision = gate
                 .as_ref()
                 .map_or(GateDecision::Admit, |gate| gate.decide(&packet));
+            live.record_stage(Stage::Gate, gate_started.elapsed());
             if decision == GateDecision::Pending {
                 let gate = gate.as_ref().expect("only a gate can return pending");
                 if deferred.len() == deferred_capacity {
@@ -1315,14 +1408,15 @@ fn output_loop(
                         finish_displaced(displaced.packet, &mut ready, gate.as_ref());
                     } else {
                         finish_displaced(packet, &mut ready, gate.as_ref());
-                        retry_deferred(
+                        late_attributed = late_attributed.saturating_add(retry_deferred(
                             &mut deferred,
                             &mut ready,
                             gate.as_ref(),
                             attributor.as_ref(),
                             packet_attributor.as_deref(),
                             &mut next_due,
-                        );
+                            &live,
+                        ));
                         continue;
                     }
                 }
@@ -1334,14 +1428,15 @@ fn output_loop(
                 });
                 let due = now + PENDING_RETRY_INTERVAL;
                 next_due = Some(next_due.map_or(due, |current| current.min(due)));
-                retry_deferred(
+                late_attributed = late_attributed.saturating_add(retry_deferred(
                     &mut deferred,
                     &mut ready,
                     gate.as_ref(),
                     attributor.as_ref(),
                     packet_attributor.as_deref(),
                     &mut next_due,
-                );
+                    &live,
+                ));
                 continue;
             }
             (packet, decision)
@@ -1349,6 +1444,7 @@ fn output_loop(
         // Consult the gate before any sink sees the packet, so a rejected
         // packet is written nowhere. Count each final rejection once, before
         // fan-out, including timeout and deferred-capacity displacement.
+        live.record_packet_final_decision(&packet, decision);
         if let GateDecision::Reject(reason) = decision {
             // The packet still existed as correlation evidence even though
             // capture policy withheld it from every sink. Preserve that
@@ -1379,17 +1475,19 @@ fn output_loop(
             }
             gate_dropped = gate_dropped.saturating_add(1);
             if let Some(gate) = gate.as_ref() {
-                retry_deferred(
+                late_attributed = late_attributed.saturating_add(retry_deferred(
                     &mut deferred,
                     &mut ready,
                     gate.as_ref(),
                     attributor.as_ref(),
                     packet_attributor.as_deref(),
                     &mut next_due,
-                );
+                    &live,
+                ));
             }
             continue;
         }
+        let flow_started = Instant::now();
         if let Some(flow) = packet.flow {
             packet.flow_id = Some(flow_registry.observe_packet_at(
                 flow,
@@ -1408,6 +1506,8 @@ fn output_loop(
             *slot = slot.saturating_add(1);
             live.record_holder(&attr.process);
         }
+        live.record_stage(Stage::Flow, flow_started.elapsed());
+        let sink_started = Instant::now();
         for (index, sink) in sinks.iter_mut().enumerate() {
             if retired[index] {
                 // A retired sink cannot accept, which is exactly what section
@@ -1431,6 +1531,7 @@ fn output_loop(
                 }
             }
         }
+        live.record_stage(Stage::Sink, sink_started.elapsed());
         if !sinks.is_empty() && retired.iter().all(|r| *r) && !all_retired {
             all_retired = true;
             // Wind the acquisition side down, then keep draining and counting
@@ -1438,18 +1539,41 @@ fn output_loop(
             stop.stop();
         }
         if let Some(gate) = gate.as_ref() {
-            retry_deferred(
+            late_attributed = late_attributed.saturating_add(retry_deferred(
                 &mut deferred,
                 &mut ready,
                 gate.as_ref(),
                 attributor.as_ref(),
                 packet_attributor.as_deref(),
                 &mut next_due,
-            );
+                &live,
+            ));
         }
     }
 
-    stats.buffer_dropped = rx.evicted();
+    let queue = rx.metrics();
+    stats.buffer_dropped = queue.dropped;
+    // The source counts the first lookup before bounded proof retry. Shift
+    // only those packets whose attribution changed on that lane; the total
+    // captured count remains authoritative even on abnormal termination.
+    let reclassified = late_attributed.min(stats.packets_unattributed);
+    stats.packets_unattributed -= reclassified;
+    stats.packets_attributed = stats.packets_attributed.saturating_add(reclassified);
+    live.set_queue_snapshot(QueueSnapshot {
+        high_water_packets: queue.high_water_packets,
+        high_water_payload_bytes: queue.high_water_payload_bytes,
+        dropped: queue.dropped,
+        evicted: queue.evicted,
+        oversized: queue.oversized,
+        dropped_payload_bytes: queue.dropped_payload_bytes,
+        first_drop_after: queue.first_drop_after,
+        last_drop_after: queue.last_drop_after,
+        dequeue_age_samples: queue.dequeue_age_samples,
+        dequeue_age_total_ns: queue.dequeue_age_total_ns,
+        dequeue_age_max_ns: queue.dequeue_age_max_ns,
+        dropped_by_interface: queue.dropped_by_interface,
+        unlocalized_interface_drops: queue.unlocalized_interface_drops,
+    });
     stats.sink_dropped = sink_dropped;
     stats.gate_dropped = gate_dropped;
     // The output side owns the holder tally: it saw every admitted packet from
@@ -1462,8 +1586,18 @@ fn output_loop(
             failures.push(SinkFailure { index, error });
         }
     }
+    let scope_unresolved_discarded = gate
+        .as_ref()
+        .map_or(0, |gate| gate.scope_unresolved_discarded());
+    let scope_unresolved_admitted = gate
+        .as_ref()
+        .map_or(0, |gate| gate.scope_unresolved_admitted());
     for (index, sink) in sinks.into_iter().enumerate() {
-        if let Err(error) = sink.finish(&stats) {
+        if let Err(error) = sink.finish_with_scope_ownership(
+            &stats,
+            scope_unresolved_discarded,
+            scope_unresolved_admitted,
+        ) {
             failures.push(SinkFailure { index, error });
         }
     }
@@ -1874,6 +2008,7 @@ mod tests {
         flushes: usize,
         finishes: usize,
         finished_with: Option<CaptureStats>,
+        scope_unresolved_at_finish: Option<u64>,
         flushed_before_finish: bool,
     }
 
@@ -1998,6 +2133,19 @@ mod tests {
                 return Err(SinkError::Closed);
             }
             Ok(())
+        }
+
+        fn finish_with_scope_unresolved(
+            self: Box<Self>,
+            stats: &CaptureStats,
+            scope_unresolved_discarded: u64,
+        ) -> Result<(), SinkError> {
+            let log = Arc::clone(&self.log);
+            let result = self.finish(stats);
+            log.lock()
+                .expect("the log mutex is never poisoned")
+                .scope_unresolved_at_finish = Some(scope_unresolved_discarded);
+            result
         }
     }
 
@@ -2209,6 +2357,36 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_coverage_reaches_sink_finish_after_all_gate_decisions() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct UnresolvedGate(AtomicU64);
+        impl WriteGate for UnresolvedGate {
+            fn admit(&self, _packet: &CapturedPacket) -> bool {
+                false
+            }
+
+            fn decide(&self, _packet: &CapturedPacket) -> GateDecision {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                GateDecision::Reject(GateRejection::Unresolved)
+            }
+
+            fn scope_unresolved_discarded(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let log = log();
+        let mut pipeline = pipeline(Box::new(StubSource::new(frames(3))), 64);
+        pipeline.set_write_gate(Arc::new(UnresolvedGate(AtomicU64::new(0))));
+        pipeline.add_sink(StubSink::recording(&log));
+        let report = pipeline.run();
+        assert_eq!(report.stats.gate_dropped, 3);
+        assert_eq!(log.lock().unwrap().scope_unresolved_at_finish, Some(3));
+        assert_conserved(&report, &log, 0);
+    }
+
+    #[test]
     fn managed_rejection_causes_survive_the_packet_conservation_path() {
         struct ReasonGate;
         impl WriteGate for ReasonGate {
@@ -2302,6 +2480,49 @@ mod tests {
             !report.stats.lost_anything(),
             "not writing is scope, not loss"
         );
+    }
+
+    #[test]
+    fn failed_source_stats_read_keeps_the_selected_interface_unmeasured() {
+        struct UnmeasuredSource(StubSource);
+        impl PacketSource for UnmeasuredSource {
+            fn next_packet(&mut self, timeout: Duration) -> Result<Option<RawPacket>, SourceError> {
+                self.0.next_packet(timeout)
+            }
+
+            fn set_filter(&mut self, filter: &FilterProgram) -> Result<(), SourceError> {
+                self.0.set_filter(filter)
+            }
+
+            fn stats(&self) -> SourceStats {
+                self.0.stats()
+            }
+
+            fn stats_result(&self) -> Result<SourceStats, SourceError> {
+                Err(SourceError::Backend {
+                    detail: "synthetic counter read failure".to_owned(),
+                })
+            }
+
+            fn link_type(&self) -> LinkType {
+                self.0.link_type()
+            }
+        }
+
+        let pipeline = pipeline(Box::new(UnmeasuredSource(StubSource::new(frames(2)))), 64);
+        let live = pipeline.live_stats();
+        let report = pipeline.run();
+        let selected = live.selected_sources();
+        assert_eq!(selected, vec![InterfaceId::default()]);
+        assert_eq!(report.stats.packets_captured, 2);
+        assert!(!report.stats.source_stats_complete(&selected));
+        assert_eq!(report.stats.source_for(selected[0]), None);
+        let failures = live.source_stats_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].interface, selected[0]);
+        assert!(failures[0]
+            .detail
+            .contains("synthetic counter read failure"));
     }
 
     // ------------------------------------------------------------------
@@ -2815,6 +3036,9 @@ mod tests {
         pending_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("the packet initially had no owner or direct proof");
+        pending_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("one deferred retry still lacks proof");
         proof_ready.store(true, Ordering::Release);
         let report = run.join().unwrap();
         let held = log.lock().unwrap();
@@ -2825,6 +3049,9 @@ mod tests {
         );
         drop(held);
         assert_eq!(report.stats.gate_dropped, 0);
+        assert_eq!(report.stats.packets_captured, 1);
+        assert_eq!(report.stats.packets_attributed, 1);
+        assert_eq!(report.stats.packets_unattributed, 0);
         assert_conserved(&report, &log, 0);
     }
 
@@ -2890,6 +3117,14 @@ mod tests {
                 } else {
                     GateDecision::Reject(GateRejection::OutOfScope)
                 }
+            }
+
+            fn finish_pending(
+                &self,
+                packet: &CapturedPacket,
+                _remaining: Duration,
+            ) -> GateDecision {
+                self.decide(packet)
             }
         }
 
@@ -3577,6 +3812,65 @@ mod tests {
         );
         assert_eq!(report.ended, EndReason::SourceClosed);
         assert_eq!(report.stats.packets_captured, 0);
+    }
+
+    #[test]
+    fn live_filter_observations_name_bootstrap_and_confirmed_generation() {
+        struct BootstrapSource(RecordingSource);
+        impl PacketSource for BootstrapSource {
+            fn next_packet(&mut self, timeout: Duration) -> Result<Option<RawPacket>, SourceError> {
+                self.0.next_packet(timeout)
+            }
+
+            fn set_filter(&mut self, filter: &FilterProgram) -> Result<(), SourceError> {
+                self.0.set_filter(filter)
+            }
+
+            fn stats(&self) -> SourceStats {
+                self.0.stats()
+            }
+
+            fn link_type(&self) -> LinkType {
+                self.0.link_type()
+            }
+
+            fn initial_filter(&self) -> Option<FilterProgram> {
+                Some(FilterProgram::new("ip or ip6"))
+            }
+        }
+
+        let installed = Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = Pipeline::new(
+            vec![SourceBinding::new(
+                InterfaceId::new(4),
+                Box::new(BootstrapSource(RecordingSource::new(vec![], &installed))),
+                local_addrs(),
+            )],
+            Box::new(StubAttributor::resolving().with_endpoints(vec![narrow_endpoint()])),
+            PipelineConfig::default(),
+        )
+        .unwrap();
+        pipeline.set_filter_config(FilterConfig {
+            debounce: Duration::ZERO,
+            min_reinstall_interval: Duration::ZERO,
+        });
+        let live = pipeline.live_stats();
+        let report = pipeline.run();
+        assert_eq!(report.stats.packets_captured, 0);
+        let (_, observed, omitted) = live.filter_observations_since(0);
+        assert_eq!(omitted, 0);
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].interface, InterfaceId::new(4));
+        assert_eq!(observed[0].generation, 0);
+        assert_eq!(observed[0].expression, "ip or ip6");
+        assert!(observed[0].installed);
+        assert_eq!(observed[1].generation, 1);
+        assert_eq!(
+            observed[1].expression,
+            FilterProgram::narrowed(&[narrow_endpoint()]).expression()
+        );
+        assert!(observed[1].installed);
+        assert!(observed[1].observed_unix_ns >= observed[0].observed_unix_ns);
     }
 
     // S13, FR-005. Userspace attribution runs on every packet regardless of the

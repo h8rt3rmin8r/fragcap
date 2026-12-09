@@ -1,11 +1,11 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.141-draft \
+**Version:** 0.1.142-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
-**Date:** 2026-12-06 \
+**Date:** 2026-12-08 \
 **Repository:** `github.com/h8rt3rmin8r/fragcap` \
 **License:** Apache-2.0 \
 **Supersedes:** `fragcap-v0.1.0-Spec-Outline.md`
@@ -231,6 +231,7 @@ enforcement.
 | 0.1.139-draft | 2026-11-24 | Codex | S213 removes the site-only exception for a withdrawn advisory, retains the unfiltered full site audit, and rejects workspace, package-manifest, and repository configuration bypasses before it runs. Updates sections 24.2, 24.3, and 27.3; the separate Rust exceptions and published v0.11.2 identity remain unchanged. |
 | 0.1.140-draft | 2026-12-04 | Codex | S214 adds a generic external plugin host lifecycle with local package installation, doctor, run, exact-run stop, and truthful terminal status. Updates sections 8.7 and 28; the first supported runtime uses a separately installed local wheel and does not change the published v0.11.2 installer. |
 | 0.1.141-draft | 2026-12-06 | Codex | S216 updates sections 10.3, 17.2, 20.3, 24.3, 26.3, and 27.3 for effective packet-API readiness, passive candidate path proof, ETW handle cleanup, honest Doctor history and direct-route timing, the maintained field-test workflow, and the patched Rust graph. Source and installed evidence remain separate. |
+| 0.1.142-draft | 2026-12-08 | Codex | S217 revises sections 6.2, 11.1-11.4, 12.2-12.4, 25.6, 28, and 29 after a short-flow counterexample and managed-buffer loss. Ordinary target Capture's broad admission, finite owner retry, owner-directed unknown-packet admission across target-scoped packet outputs, cross-owner ambiguity handling, byte-bounded managed queue, and truthful source-stat availability are unreleased candidate behavior; source tests and native qualification retain separate evidence. |
 
 ## 2. Purpose and Problem Statement
 
@@ -430,9 +431,11 @@ extcap interface.
 to a glossary entry, verified by the documentation linter in
 continuous integration.
 
-**SC-7.** Attribution accuracy on a full ESO session is at or above 99
-percent of captured packets belonging to profiled processes, measured
-against socket table ground truth.
+**SC-7.** Attribution accuracy on a full profiled-target session is at or
+above 99 percent of captured packets belonging to profiled processes,
+measured against independent process-ownership evidence. This denominator
+contains only packets admitted by the driver and does not establish packet
+capture completeness.
 
 ## 4. Glossary and Terminology Policy
 
@@ -725,12 +728,17 @@ attribution.**
   fraction of packets on connections shorter than the poll interval.
 - *Fallback:* Reduce poll interval, then promote to event-driven socket
   tracking if the measured loss exceeds the SC-7 threshold.
-- *Result:* **CONFIRMED, 2026-08-06.** Of 11,246 and 1,003 connections
-  observed opening and closing, none lived less than the 250 millisecond
-  measurement interval. Gameplay connections ran for hundreds of
-  seconds. Neither fallback step is warranted, and the event-driven
-  backend in section 28 stays deferred on evidence rather than on
-  preference.
+- *Original result:* **CONFIRMED for the measured sample, 2026-08-06.** Of
+  11,246 and 1,003 connections observed opening and closing, none lived less
+  than the 250 millisecond measurement interval. Gameplay connections ran for
+  hundreds of seconds. That sample did not warrant either fallback then.
+- *Later counterexample:* An installed v0.11.2 passive Capture run on
+  2026-11-22 independently traced three exact-target TCP connections lasting
+  231-275 milliseconds after target acquisition. Its pcapng had no packets for
+  those tuples while reporting zero buffer and sink drops. The old sample does
+  not establish a general minimum connection lifetime or complete packet
+  admission. Endpoint-only filter exclusion is a code-and-timing inference;
+  that field run did not retain the installed filter expression. See #638.
 
 **A-3. Neither focal title tunnels gameplay through a relay service.**
 
@@ -958,9 +966,12 @@ roles, allowing a session to exclude persistent platform service noise.
 are retained and explicitly marked. fragcap never discards a packet for
 lack of attribution.
 
-**FR-14. Late resolution.** Attribution data for closed flows is
-retained for a bounded grace period, so packets arriving after socket
-closure still resolve.
+**FR-14. Late resolution.** Attribution data for closed flows is retained
+for a bounded grace period. A retained TCP row may resolve a closing packet
+when no competing owner exists; a PID 0 closing row needs packet-specific owner
+evidence not supplied by current ETW connect/disconnect events. A retained UDP row alone cannot establish ownership of
+a later datagram, because another process can reuse its local endpoint between
+snapshots. Such packets remain visible as unattributed under FR-13.
 
 ### 7.4 Output
 
@@ -1239,6 +1250,15 @@ pub trait Sink: Send {
         -> Result<(), SinkError>;
 }
 ```
+
+The sketch above predates several shipped trait additions and is retained as
+an architectural overview, not compilable current API. S217's unreleased
+candidate adds defaulted `PacketSource::stats_result()` and
+`PacketSource::initial_filter()` methods. Existing implementers continue to
+compile; the Npcap backend overrides both to report an actual final counter
+read and the confirmed broad bootstrap filter. A failed counter read leaves
+that interface's measured row absent rather than synthesizing zero. The
+runtime trait declarations in `fragcap-core` remain the API authority.
 
 `Dissector` is declared as a public trait in `fragcap-core` with no
 implementations. Declaring the seam in v0.2.0 fixes its shape before
@@ -1600,8 +1620,10 @@ system socket table and joining captured packets against it by 5-tuple.
 
 The socket table is read through the IP Helper API, which returns
 TCP and UDP endpoint tables with owning process identifiers. Each
-snapshot yields a map from endpoint, meaning the tuple of protocol,
-local address, and local port, to owning process identifier.
+snapshot yields endpoint rows with protocol, local address, local port,
+and a reported process identifier. More than one process can remain an
+eligible owner of a captured packet; the endpoint alone does not resolve
+that conflict.
 
 The resulting identifier is resolved against the process tree from
 section 10, which supplies the executable name and the profile role.
@@ -1610,6 +1632,29 @@ identifier through the socket table, and process identifier to role
 through the process tree.
 
 S169 corrects canonical TCP loopback ownership at the facade binding boundary. Both exact endpoint orientations are resolved at the packet timestamp against the existing socket-table index, then joined to one current stage-binding snapshot. A single distinct bound owner is stamped independently from which endpoint sorts first. Consistent same-process results preserve the weaker retention fidelity; competing bound owners or conflicting process identity remain unresolved. Non-loopback and UDP resolution, canonical flow IDs, creation-time exclusion, total candidate ranking and retention origin remain unchanged. Observing the proxy's server socket never establishes target ownership.
+
+S217's unreleased attribution correction treats every eligible cross-process
+socket-table match as unresolved. The table's rank and creation instant still
+order rows belonging to one process, but a later creation time or lower process
+identifier does not prove which of two matching owners sent a packet. This
+includes concurrent live UDP rows, multiple retained owners, and a live row
+whose packet instant can also match a retained owner. The target-scoped packet
+output retains such observed packets as unattributed after its finite retry;
+the ambiguity grants neither target identity nor Deep Capture route authority.
+The socket table has no exact close instant for a retained row, so this rule
+can reduce attribution during port reuse while preserving the observed packet.
+S217's controlled TCP close-tail trace placed process-owned connection events
+near two packets but supplied no PID-tagged event for either frame. A zero-loss
+ETW counter query is not a callback-delivery watermark or per-packet owner
+proof. These events remain bounded diagnostics; they cannot override a
+conflicting PID 0 `TIME_WAIT` row to assign the target PID.
+The native IPv6 UDP reuse fixture exposed a second case: the old target socket
+had disappeared, an unrelated short-lived socket reused its exact local and
+remote tuple between snapshots, and the sole retained target row incorrectly
+claimed the unrelated datagram. A retained UDP row is therefore never positive
+owner proof by itself. It remains available as diagnostic and competing
+evidence; a live UDP row can still establish ownership when no different
+retained owner competes.
 
 ### 11.2 Snapshot Cadence
 
@@ -1638,17 +1683,40 @@ snapshot, rate limited to one triggered snapshot per two hundred
 milliseconds. This bounds the attribution gap for a newly opened socket
 to a fraction of the poll interval in the common case.
 
+S217's unreleased ordinary target Capture candidate uses a 75 millisecond
+periodic socket snapshot and a finite 250 millisecond unresolved-owner wait.
+The ordinary attributor default and other capture modes keep their existing
+timings. A snapshot can still miss an entire connection; only an independent
+packet and owner witness can qualify the new short-flow behavior.
+For this candidate's ordinary target path, an opt-in 8,192-entry, nonblocking diagnostic
+trace records the exact unseen-flow key, request time, and whether the existing
+200 millisecond limiter accepted or rejected the refresh request. Local
+`capture.refresh_trigger` events expose these decisions; a terminal
+`capture.refresh_trigger_summary` counts omitted trace entries. An omitted
+entry makes a cooldown-specific test inconclusive. The clock is the same
+system wall clock used by the limiter, so a clock reversal also makes a
+timing comparison inconclusive. A `capture.refresh_trace_ready` event marks
+the start of the post-acquisition evidence interval without resetting the
+limiter. This trace is disabled in ordinary runs and enabled only when the
+Fragcap child receives the exact diagnostic environment value
+`FRAGCAP_REFRESH_TRACE=1`; the 75 millisecond ownership refresh does not
+depend on tracing. Packet payload is never retained by this trace.
+
 ### 11.3 The Race Window and Its Bound
 
 A socket opened and closed entirely between two snapshots is invisible
-to the attributor. Packets on that socket are unattributed.
+to the socket-table attributor. If the driver admits its packets, those
+packets can remain unattributed unless another exact ownership authority
+resolves them. A narrowed driver filter can exclude the whole socket
+before fragcap observes even one packet. These are distinct failure stages.
 
-This is accepted rather than eliminated, because the exposure is
-bounded and small for the traffic fragcap targets. Game session
-connections are held open for minutes to hours. The measurable
-exposure is confined to short-lived connections, which in a game
-session are dominated by patcher and telemetry traffic rather than
-gameplay.
+The 2026-08-06 sample found no connection shorter than its 250 millisecond
+measurement interval, but the 2026-11-22 installed v0.11.2 observation in
+section 6.2 found three target-owned 231-275 millisecond connections absent
+from native output. Their application role is not established by duration,
+and their absence is not an observed packet drop. #638 owns the controlled
+filter and ownership repair. Do not infer that short target connections are
+only patcher or telemetry traffic.
 
 SC-7 sets the acceptance threshold at 99 percent of packets belonging
 to profiled processes. Assumption A-2 in section 6.2 defines the
@@ -1656,30 +1724,45 @@ validation method and the escalation path if the threshold is not met.
 
 ### 11.4 Endpoint Retention
 
-Endpoints that disappear from the socket table are retained in the
-attribution map for a grace period, defaulting to thirty seconds.
+Endpoints that disappear from the socket table remain in the attribution
+index for a grace period, defaulting to thirty seconds.
 
 Retention exists because capture and socket table observation are not
-synchronized. A connection closing produces final packets that may be
-processed after the socket has left the table. Discarding attribution
-at the instant an endpoint disappears would leave the tail of every
-connection unattributed.
+synchronized. A TCP connection closing produces final packets that may be
+processed after the socket has left the table. Retained TCP evidence can
+preserve those tails when ownership is not contradicted; a PID 0 closing row
+needs packet-specific owner proof that current connection events do not provide.
 
-Retained endpoints are marked, and their attributions carry a flag
-indicating resolution from a closed endpoint. The flag is preserved
-into output so that analysis can distinguish live from retained
-attribution.
+An attribution established from a retained endpoint carries a flag that is
+preserved into output, so analysis can distinguish live from retained
+attribution. A retained UDP row alone never establishes a process owner for
+a later datagram. UDP ownership uses the local endpoint, and another process
+can reuse that endpoint between snapshots; such a datagram remains
+unattributed in packet output. A live UDP row can still establish ownership.
+When eligible retained and live rows name different owners at the packet
+instant, no owner's row is chosen merely because it is newer or live.
 
 ### 11.5 Unattributed Packets
 
-A packet whose endpoint resolves to no process, or to a process not
-bound to any profile stage, is unattributed.
+A packet whose endpoint resolves to no process is unattributed. A packet whose
+owner is positively known but is not bound to a selected profile stage is
+known out-of-scope traffic, not unresolved ownership.
 
-Unattributed packets are never discarded on attribution grounds.
-Whether they are retained depends on the capture scope: when capture is
-restricted to specific roles, packets belonging to other roles are
-filtered as a scope decision, not an attribution failure, and are
-counted separately.
+Unattributed packets are retained and marked rather than assigned to a
+process by guesswork. Published v0.11.2 target-scope behavior can exclude a
+driver-delivered packet whose owner remains unresolved; S217 corrects that
+older behavior. Under S217's unreleased target-scoped packet output,
+including the managed Deep Capture packet artifact, such a packet is admitted
+to fan-out with no target role and the existing explicit unattributed marker.
+Normal counted buffer or sink loss may still prevent file retention. A packet
+positively proven to belong to another process is excluded as a scope
+decision, not an attribution failure. Unknown-owner admission may retain
+traffic from an unrelated process whose ownership cannot be proved, and can
+increase default packet-artifact volume amid ambient workstation traffic. The
+ordinary target queue remains capped at 4,096 packets and 64 MiB of retained
+payload, and the managed pending and deferred bounds remain finite. An unknown
+packet does not become target-attributed or establish Deep Capture route,
+holder, compatibility, or application-inspection authority.
 
 Retained unattributed packets are emitted with an explicit marker
 rather than an absent field, so that analysis can distinguish a packet
@@ -1751,9 +1834,27 @@ The complication is that game endpoints are not known until a session
 begins, so no useful filter can be installed in advance. fragcap
 resolves this with a three-phase filter lifecycle.
 
+The following three-phase lifecycle describes published v0.11.2 and modes
+that still use endpoint narrowing. S217's unreleased ordinary target Capture
+candidate keeps phase one's broad IP admission for the run, then applies
+target scope after packet delivery with finite owner resolution. It records
+the actual installed filter generation and failures. This prevents a future
+port from being excluded by a stale endpoint filter; it does not establish
+ownership when the corresponding socket lived entirely between snapshots.
+Because broad admission can copy unrelated machine traffic, this candidate
+limits the ordinary target Capture queue to 4,096 packets and 64 MiB of
+captured payload. It counts every packet displaced by either limit. The
+final target gate still excludes packets with positively proven unrelated
+ownership. A packet whose owner remains unresolved after finite resolution is
+admitted to the target-scoped packet output path and marked unattributed, not
+target-attributed. Broad driver admission is still not proof of target
+ownership, and the managed Deep Capture route remains exact.
+
 **Phase one, bootstrap.** Before any target is matched, the installed
 filter admits IPv4 and IPv6 traffic and nothing else. Packets are
-discarded in userspace, because no attribution exists yet.
+discarded in userspace because the target's admitted capture window has not
+opened. The absence of attribution also prevents claiming those packets as
+target traffic; it is not an ownership-based rejection inside an open window.
 
 **Phase two, narrowing.** Once the attribution map contains endpoints
 belonging to profiled processes, fragcap compiles a filter admitting
@@ -1782,16 +1883,30 @@ depends on it rather than on traffic inspection.
 
 ### 12.3 Filter Correctness
 
-A narrowed filter is a performance optimization and never the sole
-determinant of what is captured. Userspace attribution runs on every
-packet regardless of the installed filter, and the capture scope
-decision is made there.
+A narrowed filter is intended as a performance optimization, but it is
+also a real admission boundary. Userspace attribution runs only on
+packets the installed driver filter delivered. It cannot rescue or count
+a packet rejected before that delivery.
 
-This ordering matters. A filter that is briefly stale during phase
-three admits packets fragcap does not want, which userspace discards
-correctly, and may briefly exclude packets fragcap does want, which is
-counted as a filter gap and reported in statistics. Correctness never
-depends on filter freshness.
+During phase three a stale filter may admit unwanted packets, which
+userspace scope rejects. It may also exclude wanted packets. The current
+`filter_gaps` statistic counts only wanted endpoints that entered a socket
+snapshot while an installed program excluded them; a connection absent
+from every snapshot can be lost with no gap count. Zero reported gaps and
+drops therefore do not prove complete target coverage. #638 records an
+installed field counterexample, while its exact prefilter mechanism remains
+to be established by a controlled filter-enforcing test.
+
+Published v0.11.2 can count and discard driver-delivered packets whose process
+owner remains unresolved under target scope. S217's unreleased correction
+admits those packets to ordinary and managed packet fan-out with explicit
+unattributed marking. `scope_unresolved_admitted` counts the gate decision
+before separate sink success or loss; it is not a file-retained count or proof
+of target ownership. A positive value yields
+`coverage_state=limited-unresolved-ownership` in the completion event and
+packet-output summaries. The human summary explains that these packets may
+include target or unrelated traffic. A zero count leaves the prior output
+shape unchanged and does not prove the driver observed every packet.
 
 The bootstrap filter is deliberately permissive for the same reason.
 Narrowing before attribution exists would discard traffic in the kernel
@@ -1808,6 +1923,15 @@ capture thread, because blocking a capture thread stalls the kernel
 buffer behind it and converts a fragcap drop into a kernel drop, which
 is both less visible and less controllable.
 
+S217's unreleased managed candidate permits 1,024 queued packets but caps
+their total captured payload at 33,423,618 bytes. A separate reserve of
+258 maximum-sized packets for the deferred lane, ready head, and writer head
+keeps these pending payloads within 48 MiB at the 65,535-byte Npcap snap
+length. The byte cap can displace several old packets for one arrival; each
+displacement is counted. Queue high water, dequeue age, and separate parse,
+attribution, gate, flow, sink, and deferred-stage times
+identify pressure without attributing it to a sink by assumption.
+
 Drop-oldest is chosen over drop-newest because a stalled sink is most
 often a transient condition, and preserving recent traffic across a
 stall keeps the capture aligned with whatever event caused the stall.
@@ -1820,9 +1944,12 @@ Three drop counters are maintained separately and reported separately.
 | `buffer_dropped` | Dropped by fragcap's bounded buffer |
 | `sink_dropped` | Dropped by a sink that could not accept |
 
-Separating them makes remediation obvious. Kernel drops indicate an
-undersized driver buffer. Buffer drops indicate a slow sink. Sink drops
-indicate a slow consumer downstream of fragcap.
+Separating them locates the loss boundary. A kernel drop occurred before
+fragcap received the packet. A buffer drop means the output path did not
+drain at the incoming rate; gate work, sink work, scheduling, and bursts are
+possible causes until measured. A sink drop means a particular sink did not
+accept an observed packet. Unavailable driver counters are never reported
+as measured zero.
 
 ### 12.5 Header Parsing
 
@@ -2031,6 +2158,15 @@ The stream is preceded by one header object declaring the fragcap
 version, session anchor, and interface set, and followed by one trailer
 object carrying final statistics. Both are distinguished by a `type`
 key that packet records do not carry.
+
+When target-scoped packet output admits packets whose process ownership
+remains unresolved, S217's unreleased trailer adds
+`scope_unresolved_admitted` and
+`coverage_state=limited-unresolved-ownership`. The count is taken before
+fan-out, so individual sink delivery or loss remains separate; it does not
+infer which process sent the packets. The corresponding pcapng
+interface-statistics comment repeats the capture-wide admitted count for each
+interface; it is not a per-interface attribution or file-retained count.
 
 ### 13.6 Statistics Reporting
 
@@ -4872,6 +5008,12 @@ Packets with no ground truth owner are excluded from the denominator,
 since they belong to no process fragcap was asked to attribute. The
 measurement tool is `cargo xtask accuracy`, and its output is retained in the private compatibility record. Only a scrubbed summary may enter the public repository.
 
+This accuracy fraction measures attribution among packets fragcap received.
+It cannot reveal a short target connection excluded by the installed driver
+filter before capture, and a zero-drop report does not fill that evidence gap.
+The S217 controlled witness compares independently observed packet identities
+and exact process ownership with native output to measure admission separately.
+
 ### 25.7 Native Threat-Model Gate
 
 The versioned Deep Capture threat registry binds each high-risk abuse case to
@@ -5780,17 +5922,22 @@ attribution, eBPF process watching. Includes the network namespace
 strategy from section 9.4, which provides exact attribution without a
 socket table join.
 
-**Event-driven attribution.** Replacing socket table polling with
-subscription, eliminating the race window in section 11.3. Scheduled
-only if measurement against A-2 shows polling insufficient.
+**Event-driven attribution.** Investigate an event source that can prove an
+individual packet's process owner across connection close and port reuse.
+Connection-level events alone do not establish that proof. Scheduled only if
+measurement against A-2 shows polling insufficient.
 
-Measurement has now been taken and does not support scheduling it. Of
-12,249 connections observed opening and closing across two focal-title
-sessions, none lived less than the 250 millisecond sampling interval,
-and the table interface sustains an interval far tighter than that at
-one to three milliseconds per snapshot. This item stays deferred on
-evidence. Revisit only if a future title measures differently, not on
-the general intuition that polling is inferior to subscription.
+The original 2026-08-06 measurement observed 12,249 opening and closing
+connections across two sessions, none shorter than its 250 millisecond
+sampling interval, and measured one to three milliseconds per table snapshot.
+The later installed v0.11.2 observation in section 6.2 found three
+target-owned connections of 231-275 milliseconds absent from output. That is
+evidence to revisit the polling and admission assumptions, though it does not
+by itself prove that event-driven ownership is required: the installed
+filter expression was not retained. S217 qualifies a faster bounded snapshot
+path against an independent packet and owner witness. A future event-driven
+owner path must identify the packet itself and establish a sound delivery
+boundary before it can resolve the native close-tail case.
 
 **Binary annotation options.** pcapng custom options carrying
 attribution in binary form alongside the text comment, reducing size
@@ -5832,6 +5979,8 @@ to section 6.2.
 | Q-14 | What is the first functional Deep Capture command path? | Build a narrow MVP over one stored target, known scoped proxy compatibility, explicit trust confirmation, a replaceable `mitmdump` backend boundary, session bundle output, compatibility fact updates, and controlled local verification | #219, #254 | **Resolved 2026-08-30.** `fragcap deep-capture` supports fact-backed cold Steam protocol and cold direct-executable launches. Warm Steam and warm direct cases are preflight refusals. It validates and retains the effective Capture launch before proxy or trust side effects, applies child-only proxy variables to a direct launch, refuses unknown compatibility and system-wide proxy fallback, writes the session bundle and local facts, and verifies with a controlled target path rather than game accounts. |
 | Q-15 | How are supported traffic types and target compatibility presented without guessing? | Publish an exact traffic-family reference and project the selected target's local facts through a read-only detail view | #220 | **Resolved 2026-08-26.** The public reference distinguishes Capture and Deep Capture outcomes for HTTP, HTTPS, WebSocket, non-HTTP TLS, QUIC, UDP, and plaintext traffic. `targets show` renders every local fact with launch case, source, and freshness, preserves conflicts, and reports unknown rather than inferring a title verdict. |
 | Q-16 | How can an unknown target produce the first Deep Capture compatibility evidence without weakening the ordinary safety gate? | Add an explicit, confirmed, bounded measurement workflow with separate reachability and TLS phases | #251 | **Resolved 2026-08-28.** `deep-capture --calibrate` measures one declared launch case, keeps reachability trust-free, gates TLS on current final-client routing, appends only direct observations to the existing store, and records phase and cleanup outcomes in the local bundle. Routing is no longer treated as proof of environment propagation. |
+| Q-17 | Does broad admission plus a 75 ms snapshot and finite owner wait retain independently witnessed 200-300 ms target flows, including a consumed 200 ms trigger cooldown? | S217 raw Npcap packet witness, exact ETW process-generation/tuple witness, and Fragcap output under idle and unrelated load | #638 | Open until same-source native parity and available zero-drop reports. |
+| Q-18 | Which stage saturates in a controlled managed workload and how much does the bounded queue correction reduce its losses? | Three identical managed gate-and-pipeline pairs with exact process-scope sentinels, plus candidate native managed load, stage timing, queue high water, driver availability, and manifest readback | #620 | Open until paired controlled improvement and native candidate accounting both pass. Preserve the historical live run's exact saturated stage as unknown unless separate native evidence identifies it. |
 
 Q-1 through Q-6 were answered by one reconnaissance session per focal
 title, using existing analyzer tooling and requiring no fragcap code.

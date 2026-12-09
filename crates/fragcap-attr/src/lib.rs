@@ -46,6 +46,7 @@
 
 pub mod etw;
 pub mod index;
+pub mod owner_trace;
 pub mod proc_script;
 pub mod resolver;
 pub mod schedule;
@@ -60,7 +61,12 @@ pub mod platform;
 
 pub use etw::WatcherError;
 pub use index::{
-    socket_match_rank, AttributionIndex, MatchRank, PublishedIndex, RetainedEntry, RetentionMap,
+    socket_match_rank, AttributionIndex, MatchRank, OwnerResolutionCause, PublishedIndex,
+    RetainedEntry, RetentionMap,
+};
+pub use owner_trace::{
+    OwnerRefreshSnapshot, OwnerResolutionObservation, OwnerTcpStateObservation, OwnerTrace,
+    OwnerTraceRead, OwnerTraceRow,
 };
 pub use proc_script::{ProcessScript, ScriptedWatcher};
 pub use resolver::PublishedResolver;

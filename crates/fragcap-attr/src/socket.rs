@@ -38,6 +38,7 @@ use fragcap_core::packet::Timestamp;
 use fragcap_core::traits::FlowAttributor;
 
 use crate::index::{AttributionIndex, PublishedIndex, RetainedEntry, RetainedKey, RetentionMap};
+use crate::owner_trace::OwnerTrace;
 use crate::resolver::PublishedResolver;
 use crate::schedule::RefreshSchedule;
 use crate::seam::{Clock, ProcessNamer, SocketTableSource};
@@ -70,6 +71,21 @@ impl Default for AttributorConfig {
     }
 }
 
+impl AttributorConfig {
+    /// Periodic ownership discovery for ordinary target Capture with broad IP
+    /// driver admission. The 75 ms interval gives a 200 ms socket multiple
+    /// table-read opportunities even when an unrelated endpoint has consumed
+    /// the existing 200 ms unseen-packet trigger. The control-thread poll and
+    /// platform read time still require a native bounded-load qualification.
+    /// Replay and managed Deep Capture keep the original one-second default.
+    pub fn short_flow_capture() -> Self {
+        Self {
+            interval: Duration::from_millis(75),
+            ..Self::default()
+        }
+    }
+}
+
 /// Attribution against the operating system socket table.
 ///
 /// Construction takes every seam explicitly and defaults none of them. That is
@@ -90,6 +106,7 @@ pub struct SocketTableAttributor {
     config: AttributorConfig,
     published: Arc<PublishedIndex>,
     schedule: Arc<RefreshSchedule>,
+    owner_trace: Option<Arc<OwnerTrace>>,
 }
 
 /// The state `refresh` mutates: the table source, the process namer, and the
@@ -112,6 +129,7 @@ impl SocketTableAttributor {
         config: AttributorConfig,
     ) -> Self {
         let retention = nanos(config.retention);
+        let schedule = Arc::new(RefreshSchedule::new());
         SocketTableAttributor {
             refresh_state: Mutex::new(RefreshState {
                 source,
@@ -126,8 +144,15 @@ impl SocketTableAttributor {
                 RetentionMap::new(),
                 retention,
             ))),
-            schedule: Arc::new(RefreshSchedule::new()),
+            schedule,
+            owner_trace: None,
         }
+    }
+
+    /// Arm a one-port diagnostic before sharing the attributor with capture
+    /// threads. Normal sessions have no trace allocation or packet-path work.
+    pub fn attach_owner_trace(&mut self, trace: Arc<OwnerTrace>) {
+        self.owner_trace = Some(trace);
     }
 
     /// The publication cell. Shareable, and the seam slice S13's control thread
@@ -188,7 +213,11 @@ impl FlowAttributor for SocketTableAttributor {
     /// in capture time.
     fn resolve(&self, key: &FlowKey, at: Timestamp) -> Option<Attribution> {
         let index = self.published.load();
-        if let Some(a) = index.resolve(key, at) {
+        let result = index.resolve(key, at);
+        if let Some(trace) = &self.owner_trace {
+            trace.record_resolution(&index, key, at, result.as_ref());
+        }
+        if let Some(a) = result {
             return Some(a);
         }
         // Unresolved. Section 11.2: an unattributed packet on a previously
@@ -197,7 +226,7 @@ impl FlowAttributor for SocketTableAttributor {
         // attribute must not be able to drive the table read rate.
         if !index.carries(key) {
             self.schedule
-                .request_triggered(self.clock.now(), self.config.trigger_limit);
+                .request_triggered_for(self.clock.now(), self.config.trigger_limit, key);
         }
         None
     }
@@ -274,12 +303,11 @@ impl FlowAttributor for SocketTableAttributor {
         // An extra read is cheap; a missed one loses attribution. Found by
         // review of pull request 13.
         self.schedule.mark_refreshed(self.clock.now());
-        self.published.publish(AttributionIndex::new(
-            table,
-            names,
-            state.retained.clone(),
-            retention,
-        ));
+        let index = AttributionIndex::new(table, names, state.retained.clone(), retention);
+        if let Some(trace) = &self.owner_trace {
+            trace.record_refresh(&index);
+        }
+        self.published.publish(index);
         Ok(())
     }
 
@@ -360,10 +388,29 @@ mod tests {
         )
     }
 
+    fn tcp_key() -> FlowKey {
+        FlowKey::new(
+            Proto::Tcp,
+            addr("192.0.2.10:30000"),
+            addr("198.51.100.5:5055"),
+        )
+    }
+
     fn one_entry(at_nanos: i64, pid: u32) -> SocketTable {
         SocketTable::new(
             at(at_nanos),
             vec![SocketTableEntry::udp(addr("192.0.2.10:30000"), pid)],
+        )
+    }
+
+    fn one_tcp_entry(at_nanos: i64, pid: u32) -> SocketTable {
+        SocketTable::new(
+            at(at_nanos),
+            vec![SocketTableEntry::tcp(
+                addr("192.0.2.10:30000"),
+                addr("198.51.100.5:5055"),
+                pid,
+            )],
         )
     }
 
@@ -459,10 +506,99 @@ mod tests {
     }
 
     #[test]
+    fn short_flow_refresh_does_not_record_per_flow_trace_without_opt_in() {
+        let attributor = SocketTableAttributor::new(
+            Box::new(DeclaredTable::sequence(vec![Ok(SocketTable::empty(at(0)))])),
+            Box::new(DeclaredNames::new()),
+            Arc::new(TestClock::at(at(0))) as Arc<dyn Clock>,
+            AttributorConfig::short_flow_capture(),
+        );
+        attributor.refresh().unwrap();
+        assert_eq!(attributor.resolve(&udp_key(), at(0)), None);
+        assert!(attributor.schedule().is_requested());
+        let trace = attributor.schedule().drain_trigger_trace();
+        assert!(trace.observations.is_empty());
+        assert_eq!(trace.omitted, 0);
+    }
+
+    #[test]
+    fn short_flow_capture_refreshes_while_unseen_trigger_is_saturated() {
+        let config = AttributorConfig::short_flow_capture();
+        let clock = Arc::new(TestClock::at(at(0)));
+        let target_table = SocketTable::new(
+            at(100_000_000),
+            vec![SocketTableEntry::udp(addr("192.0.2.10:30000"), 4242).created_at(at(26_000_000))],
+        );
+        let attributor = SocketTableAttributor::new(
+            Box::new(DeclaredTable::sequence(vec![
+                Ok(SocketTable::empty(at(0))),
+                Ok(SocketTable::empty(at(25_000_000))),
+                Ok(target_table),
+            ])),
+            Box::new(DeclaredNames::new().with(4242, "target.exe")),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            config,
+        );
+        // Per-flow timing diagnostics are opt-in; the short-flow refresh
+        // policy itself is independent of whether this trace is retained.
+        attributor.schedule().enable_trigger_trace();
+        attributor.refresh().unwrap();
+
+        let unrelated = FlowKey::new(
+            Proto::Udp,
+            addr("192.0.2.20:40000"),
+            addr("198.51.100.5:5055"),
+        );
+        attributor.resolve(&unrelated, at(0));
+        assert!(attributor.wants_refresh());
+        clock.set(at(25_000_000));
+        attributor.refresh().unwrap();
+
+        clock.set(at(26_000_000));
+        assert_eq!(attributor.resolve(&udp_key(), at(26_000_000)), None);
+        assert!(
+            !attributor.schedule().is_requested(),
+            "the target cannot use the unrelated flow's 200 ms trigger window"
+        );
+        let trace = attributor.schedule().drain_trigger_trace();
+        assert_eq!(trace.omitted, 0);
+        assert_eq!(trace.observations.len(), 2);
+        assert_eq!(trace.observations[0].flow, unrelated);
+        assert!(trace.observations[0].accepted);
+        assert_eq!(trace.observations[1].flow, udp_key());
+        assert!(!trace.observations[1].accepted);
+        assert_eq!(
+            trace.observations[1].requested_at.as_nanos()
+                - trace.observations[0].requested_at.as_nanos(),
+            26_000_000,
+        );
+        clock.set(at(99_000_000));
+        assert!(!attributor.wants_refresh());
+        clock.set(at(100_000_000));
+        assert!(
+            attributor.wants_refresh(),
+            "periodic refresh must rescue a 200 ms target socket independently of the trigger"
+        );
+        attributor.refresh().unwrap();
+        let owner = attributor
+            .resolve(&udp_key(), at(26_000_000))
+            .expect("the in-window packet acquires its exact owner");
+        assert_eq!(owner.pid, 4242);
+    }
+
+    #[test]
     fn an_unrefreshed_attributor_resolves_nothing_rather_than_panicking() {
         let f = fixture(vec![Ok(one_entry(0, 1))], &[]);
         assert_eq!(f.attributor.resolve(&udp_key(), at(100)), None);
         assert!(f.attributor.active_endpoints().is_empty());
+        assert!(
+            f.attributor
+                .schedule()
+                .drain_trigger_trace()
+                .observations
+                .is_empty(),
+            "other capture modes do not retain per-flow diagnostics"
+        );
     }
 
     #[test]
@@ -484,14 +620,14 @@ mod tests {
     fn one_endpoint_goes_live_then_retained_then_gone() {
         let f = fixture(
             vec![
-                Ok(one_entry(1_000, 5)),
+                Ok(one_tcp_entry(1_000, 5)),
                 Ok(SocketTable::empty(at(2_000_000_000))),
             ],
             &[(5, "g.exe")],
         );
 
         f.attributor.refresh().expect("the first table reads");
-        let live = f.attributor.resolve(&udp_key(), at(1_000)).expect("live");
+        let live = f.attributor.resolve(&tcp_key(), at(1_000)).expect("live");
         assert_eq!(live.fidelity, Fidelity::Live);
         assert_eq!(live.pid, 5);
 
@@ -502,14 +638,14 @@ mod tests {
         // from there, not from the refresh at two seconds that noticed it gone.
         let retained = f
             .attributor
-            .resolve(&udp_key(), at(5_000_000_000))
+            .resolve(&tcp_key(), at(5_000_000_000))
             .expect("inside the window");
         assert_eq!(retained.fidelity, Fidelity::Retained);
         assert_eq!(retained.pid, 5);
         assert_eq!(&*retained.process, "g.exe", "the name survives retention");
 
         assert_eq!(
-            f.attributor.resolve(&udp_key(), at(31_000_000_000)),
+            f.attributor.resolve(&tcp_key(), at(31_000_000_000)),
             None,
             "thirty seconds after it was last seen, not after it was noticed gone"
         );
@@ -517,7 +653,7 @@ mod tests {
 
     // SC-003. Port reuse inside the retention window.
     #[test]
-    fn a_reused_port_resolves_to_the_new_owner() {
+    fn a_reused_port_remains_unattributed_until_competing_retention_expires() {
         let f = fixture(
             vec![Ok(one_entry(1_000, 5)), Ok(one_entry(2_000, 6))],
             &[(5, "old.exe"), (6, "new.exe")],
@@ -526,11 +662,12 @@ mod tests {
         f.clock.set(at(2_000));
         f.attributor.refresh().expect("second");
 
+        assert_eq!(f.attributor.resolve(&udp_key(), at(2_500)), None);
         let a = f
             .attributor
-            .resolve(&udp_key(), at(2_500))
-            .expect("resolves");
-        assert_eq!(a.pid, 6, "the table is evidence, retention is inference");
+            .resolve(&udp_key(), at(30_000_001_001))
+            .expect("old retention has expired");
+        assert_eq!(a.pid, 6);
         assert_eq!(a.fidelity, Fidelity::Live);
     }
 
@@ -726,7 +863,10 @@ mod tests {
     #[test]
     fn the_whole_sequence_is_drivable_through_the_seam_alone() {
         let f = fixture(
-            vec![Ok(one_entry(1_000, 5)), Ok(SocketTable::empty(at(2_000)))],
+            vec![
+                Ok(one_tcp_entry(1_000, 5)),
+                Ok(SocketTable::empty(at(2_000))),
+            ],
             &[(5, "g.exe")],
         );
         // A shared reference now suffices: slice 015 made `refresh` take
@@ -736,12 +876,12 @@ mod tests {
 
         seam.refresh().expect("first");
         assert_eq!(
-            seam.resolve(&udp_key(), at(1_000)).expect("live").fidelity,
+            seam.resolve(&tcp_key(), at(1_000)).expect("live").fidelity,
             Fidelity::Live
         );
         seam.refresh().expect("second");
         assert_eq!(
-            seam.resolve(&udp_key(), at(2_000))
+            seam.resolve(&tcp_key(), at(2_000))
                 .expect("retained")
                 .fidelity,
             Fidelity::Retained
@@ -760,7 +900,7 @@ mod tests {
         let clock = Arc::new(TestClock::at(at(0)));
         let attributor = SocketTableAttributor::new(
             Box::new(DeclaredTable::sequence(vec![
-                Ok(one_entry(1_000, 5)),
+                Ok(one_tcp_entry(1_000, 5)),
                 Ok(SocketTable::empty(at(2_000))),
             ])),
             // The namer knows the process on the first refresh and forgets it
@@ -773,7 +913,7 @@ mod tests {
         attributor.refresh().expect("first");
         assert_eq!(
             &*attributor
-                .resolve(&udp_key(), at(1_000))
+                .resolve(&tcp_key(), at(1_000))
                 .expect("live")
                 .process,
             "the-game.exe"
@@ -782,7 +922,7 @@ mod tests {
         clock.set(at(2_000));
         attributor.refresh().expect("second");
 
-        let a = attributor.resolve(&udp_key(), at(2_000)).expect("retained");
+        let a = attributor.resolve(&tcp_key(), at(2_000)).expect("retained");
         assert_eq!(a.fidelity, Fidelity::Retained);
         assert_eq!(
             &*a.process, "the-game.exe",
@@ -797,7 +937,7 @@ mod tests {
         let clock = Arc::new(TestClock::at(at(0)));
         let attributor = SocketTableAttributor::new(
             Box::new(DeclaredTable::sequence(vec![
-                Ok(one_entry(1_000, 5)),
+                Ok(one_tcp_entry(1_000, 5)),
                 Ok(SocketTable::empty(at(2_000))),
             ])),
             Box::new(RenamingNamer::new(5, "the-game.exe", "something-else.exe")),
@@ -811,7 +951,7 @@ mod tests {
 
         assert_eq!(
             &*attributor
-                .resolve(&udp_key(), at(2_000))
+                .resolve(&tcp_key(), at(2_000))
                 .expect("retained")
                 .process,
             "the-game.exe",

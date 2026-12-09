@@ -54,6 +54,7 @@ const TSRESOL_MICROS: u8 = 6;
 pub struct PcapngWriter<W: Write> {
     out: W,
     interfaces: Vec<DeclaredInterface>,
+    source_ids: Vec<InterfaceId>,
     metadata_only: bool,
     /// Whether any packet block has been written. Once true, no further
     /// interface may be declared.
@@ -86,6 +87,7 @@ impl<W: Write> PcapngWriter<W> {
         Ok(PcapngWriter {
             out,
             interfaces: Vec::new(),
+            source_ids: Vec::new(),
             metadata_only,
             wrote_a_packet: false,
         })
@@ -103,8 +105,23 @@ impl<W: Write> PcapngWriter<W> {
     /// holds more than one, and a block already written cannot be revised, so
     /// the question has to be answerable once rather than per packet.
     pub fn declare_interface(&mut self, decl: &InterfaceDeclaration) -> Result<u32, WriteError> {
+        self.declare_source_interface(InterfaceId::new(self.interfaces.len() as u32), decl)
+    }
+
+    /// Bind an exact capture-source identifier to the next pcapng interface.
+    /// The returned identifier remains the pcapng declaration ordinal.
+    pub fn declare_source_interface(
+        &mut self,
+        source_id: InterfaceId,
+        decl: &InterfaceDeclaration,
+    ) -> Result<u32, WriteError> {
         if self.wrote_a_packet {
             return Err(WriteError::InterfaceAfterPacket);
+        }
+        if self.source_ids.contains(&source_id) {
+            return Err(WriteError::DuplicateSourceInterface {
+                id: source_id.index(),
+            });
         }
         let mut body = Vec::new();
         body.extend_from_slice(&decl.link_type.code().to_le_bytes());
@@ -122,6 +139,7 @@ impl<W: Write> PcapngWriter<W> {
             link_type: decl.link_type,
             ..DeclaredInterface::default()
         });
+        self.source_ids.push(source_id);
         Ok((self.interfaces.len() - 1) as u32)
     }
 
@@ -186,7 +204,12 @@ impl<W: Write> PcapngWriter<W> {
     }
 
     /// Write the Interface Statistics Blocks and consume the writer.
-    fn write_statistics(mut self, stats: &CaptureStats) -> Result<(), WriteError> {
+    fn write_statistics(
+        mut self,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+        scope_unresolved_admitted: u64,
+    ) -> Result<(), WriteError> {
         for idx in 0..self.interfaces.len() {
             let ts = self.interfaces[idx].last_ts_micros.unwrap_or(0);
 
@@ -201,22 +224,18 @@ impl<W: Write> PcapngWriter<W> {
             // Block that carried the total would tell anyone summing the blocks
             // that the capture lost several times what it lost.
             //
-            // An interface with no report is written as zeroes rather than
-            // omitted: it was declared, so it was watched, and saying nothing
-            // about it would be a gap where a measurement belongs.
-            let reported = stats
-                .source_for(InterfaceId::new(idx as u32))
-                .unwrap_or_default();
-            options.push_u64(opt::ISB_IFRECV, reported.received)?;
-            options.push_u64(opt::ISB_IFDROP, reported.interface_dropped)?;
-            options.push_u64(opt::ISB_OSDROP, reported.kernel_dropped)?;
+            // An absent backend report is unavailable, never measured zero.
+            // Preserve the other interface's measured values independently.
+            let reported = stats.source_for(self.source_ids[idx]);
+            if let Some(reported) = reported {
+                options.push_u64(opt::ISB_IFRECV, reported.received)?;
+                options.push_u64(opt::ISB_IFDROP, reported.interface_dropped)?;
+                options.push_u64(opt::ISB_OSDROP, reported.kernel_dropped)?;
+            }
 
-            // Correct because there is exactly one interface: a capture-wide
-            // `SourceStats` is that interface's stats. With two, copying this
-            // snapshot into each block would report every packet twice to
-            // anyone summing them, which is why a second interface is refused
-            // rather than written with numbers that do not mean what the
-            // format says they mean.
+            // The selected source's own backend report is written above.
+            // Copying the capture-wide sum into each block would report the
+            // same loss once per declared interface.
             //
             // fragcap's own losses have no standard field. Omitting them would
             // satisfy section 13.2 as written and violate P-4, which is the
@@ -224,13 +243,27 @@ impl<W: Write> PcapngWriter<W> {
             // report a fragcap loss as an operating system loss, which P-9
             // forbids. The comment carries them in the grammar the rest of the
             // file already uses.
-            options.push_str(
-                opt::COMMENT,
-                &format!(
-                    "fragcap:buffer_dropped={};sink_dropped={}",
-                    stats.buffer_dropped, stats.sink_dropped
-                ),
-            )?;
+            let mut comment = format!(
+                "fragcap:buffer_dropped={};sink_dropped={}",
+                stats.buffer_dropped, stats.sink_dropped
+            );
+            if reported.is_none() {
+                comment.push_str(";source_stats_unavailable=unmeasured");
+            }
+            if scope_unresolved_discarded != 0 {
+                comment.push_str(&format!(
+                    ";scope_unresolved_discarded={scope_unresolved_discarded}"
+                ));
+            }
+            if scope_unresolved_admitted != 0 {
+                comment.push_str(&format!(
+                    ";scope_unresolved_admitted={scope_unresolved_admitted}"
+                ));
+            }
+            if scope_unresolved_discarded != 0 || scope_unresolved_admitted != 0 {
+                comment.push_str(";coverage_state=limited-unresolved-ownership");
+            }
+            options.push_str(opt::COMMENT, &comment)?;
             body.extend_from_slice(&options.finish());
 
             write_block(&mut self.out, block_type::INTERFACE_STATISTICS, &body)?;
@@ -265,8 +298,14 @@ impl<W: Write + Send> Sink for PcapngWriter<W> {
     /// assume. A packet naming an interface that was never declared is still
     /// refused rather than written against a fabricated declaration.
     fn write(&mut self, packet: &CapturedPacket) -> Result<(), SinkError> {
-        self.write_packet(packet.interface.index(), packet)
-            .map_err(Into::into)
+        let index = self
+            .source_ids
+            .iter()
+            .position(|id| *id == packet.interface)
+            .ok_or(WriteError::UndeclaredInterface {
+                id: packet.interface.index(),
+            })?;
+        self.write_packet(index as u32, packet).map_err(Into::into)
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
@@ -277,7 +316,28 @@ impl<W: Write + Send> Sink for PcapngWriter<W> {
     }
 
     fn finish(self: Box<Self>, stats: &CaptureStats) -> Result<(), SinkError> {
-        (*self).write_statistics(stats).map_err(Into::into)
+        (*self).write_statistics(stats, 0, 0).map_err(Into::into)
+    }
+
+    fn finish_with_scope_unresolved(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+    ) -> Result<(), SinkError> {
+        (*self)
+            .write_statistics(stats, scope_unresolved_discarded, 0)
+            .map_err(Into::into)
+    }
+
+    fn finish_with_scope_ownership(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+        scope_unresolved_admitted: u64,
+    ) -> Result<(), SinkError> {
+        (*self)
+            .write_statistics(stats, scope_unresolved_discarded, scope_unresolved_admitted)
+            .map_err(Into::into)
     }
 }
 
@@ -684,6 +744,71 @@ mod tests {
     }
 
     #[test]
+    fn nonconsecutive_source_id_maps_packet_and_stats_to_output_interface() {
+        let mut buf = Vec::new();
+        let source_id = InterfaceId::new(7);
+        {
+            let mut w = PcapngWriter::new(&mut buf).unwrap();
+            assert_eq!(
+                w.declare_source_interface(source_id, &decl("eth7"))
+                    .unwrap(),
+                0
+            );
+            let mut observed = packet(4_000_000, 8);
+            observed.interface = source_id;
+            w.write(&observed).unwrap();
+            let mut stats = CaptureStats::default();
+            stats.set_source(
+                source_id,
+                SourceStats {
+                    received: 1,
+                    kernel_dropped: 2,
+                    interface_dropped: 3,
+                },
+            );
+            Box::new(w).finish(&stats).unwrap();
+        }
+        let epb = find_block(&buf, block_type::ENHANCED_PACKET).unwrap();
+        assert_eq!(le32(&epb[8..epb.len() - 4], 0), 0);
+        let isb = find_block(&buf, block_type::INTERFACE_STATISTICS).unwrap();
+        let body = &isb[8..isb.len() - 4];
+        assert_eq!(le32(body, 0), 0);
+        let counter =
+            |code| u64::from_le_bytes(find_option(body, 12, code).unwrap().try_into().unwrap());
+        assert_eq!(counter(opt::ISB_IFRECV), 1);
+        assert_eq!(counter(opt::ISB_IFDROP), 3);
+        assert_eq!(counter(opt::ISB_OSDROP), 2);
+    }
+
+    #[test]
+    fn nonconsecutive_missing_source_id_omits_driver_counters() {
+        let mut buf = Vec::new();
+        let mut w = PcapngWriter::new(&mut buf).unwrap();
+        w.declare_source_interface(InterfaceId::new(7), &decl("eth7"))
+            .unwrap();
+        Box::new(w).finish(&CaptureStats::default()).unwrap();
+        let isb = find_block(&buf, block_type::INTERFACE_STATISTICS).unwrap();
+        let body = &isb[8..isb.len() - 4];
+        assert!(find_option(body, 12, opt::ISB_IFRECV).is_none());
+        assert!(find_option(body, 12, opt::ISB_IFDROP).is_none());
+        assert!(find_option(body, 12, opt::ISB_OSDROP).is_none());
+        let comment = String::from_utf8(find_option(body, 12, opt::COMMENT).unwrap()).unwrap();
+        assert!(comment.contains("source_stats_unavailable=unmeasured"));
+    }
+
+    #[test]
+    fn duplicate_source_binding_is_refused_before_second_declaration() {
+        let mut w = PcapngWriter::new(Vec::new()).unwrap();
+        w.declare_source_interface(InterfaceId::new(7), &decl("eth7"))
+            .unwrap();
+        assert_eq!(
+            w.declare_source_interface(InterfaceId::new(7), &decl("duplicate")),
+            Err(WriteError::DuplicateSourceInterface { id: 7 })
+        );
+        assert_eq!(w.interface_count(), 1);
+    }
+
+    #[test]
     fn fragcap_losses_are_never_reported_as_operating_system_losses() {
         let mut buf = Vec::new();
         let mut w = PcapngWriter::new(&mut buf).unwrap();
@@ -697,12 +822,64 @@ mod tests {
 
         let isb = find_block(&buf, block_type::INTERFACE_STATISTICS).unwrap();
         let body = &isb[8..isb.len() - 4];
-        let osdrop = find_option(body, 12, opt::ISB_OSDROP).unwrap();
+        assert!(find_option(body, 12, opt::ISB_IFRECV).is_none());
+        assert!(find_option(body, 12, opt::ISB_IFDROP).is_none());
+        assert!(find_option(body, 12, opt::ISB_OSDROP).is_none());
+        let comment = String::from_utf8(find_option(body, 12, opt::COMMENT).unwrap()).unwrap();
         assert_eq!(
-            u64::from_le_bytes(osdrop.try_into().unwrap()),
-            0,
-            "a fragcap buffer drop is not an operating system drop"
+            comment,
+            "fragcap:buffer_dropped=99;sink_dropped=42;source_stats_unavailable=unmeasured"
         );
+    }
+
+    #[test]
+    fn unresolved_scope_limits_coverage_without_fabricating_driver_loss() {
+        let mut buf = Vec::new();
+        let mut writer = PcapngWriter::new(&mut buf).unwrap();
+        writer.declare_interface(&decl("eth0")).unwrap();
+        Box::new(writer)
+            .finish_with_scope_unresolved(&CaptureStats::default(), 5)
+            .unwrap();
+        let isb = find_block(&buf, block_type::INTERFACE_STATISTICS).unwrap();
+        let body = &isb[8..isb.len() - 4];
+        assert!(find_option(body, 12, opt::ISB_IFDROP).is_none());
+        assert!(find_option(body, 12, opt::ISB_OSDROP).is_none());
+        let comment = String::from_utf8(find_option(body, 12, opt::COMMENT).unwrap()).unwrap();
+        assert!(comment.contains("scope_unresolved_discarded=5"));
+        assert!(comment.contains("coverage_state=limited-unresolved-ownership"));
+    }
+
+    #[test]
+    fn admitted_unknown_owner_has_no_identity_keys_and_a_distinct_terminal_count() {
+        let mut buf = Vec::new();
+        let mut writer = PcapngWriter::new(&mut buf).unwrap();
+        writer.declare_interface(&decl("eth0")).unwrap();
+        writer.write_packet(0, &packet(1_000_000, 8)).unwrap();
+        Box::new(writer)
+            .finish_with_scope_ownership(&CaptureStats::default(), 0, 1)
+            .unwrap();
+
+        let epb = find_block(&buf, block_type::ENHANCED_PACKET).unwrap();
+        let epb_body = &epb[8..epb.len() - 4];
+        let annotation =
+            String::from_utf8(find_option(epb_body, 20 + 8, opt::COMMENT).unwrap()).unwrap();
+        assert!(annotation.contains("attr=none"), "{annotation}");
+        for key in ["pid=", "proc=", "role=", "stage="] {
+            assert!(
+                !annotation.contains(key),
+                "{key} must not be invented: {annotation}"
+            );
+        }
+
+        let isb = find_block(&buf, block_type::INTERFACE_STATISTICS).unwrap();
+        let isb_body = &isb[8..isb.len() - 4];
+        let comment = String::from_utf8(find_option(isb_body, 12, opt::COMMENT).unwrap()).unwrap();
+        assert!(comment.contains("scope_unresolved_admitted=1"), "{comment}");
+        assert!(
+            !comment.contains("scope_unresolved_discarded="),
+            "{comment}"
+        );
+        assert!(comment.contains("coverage_state=limited-unresolved-ownership"));
     }
 
     #[test]

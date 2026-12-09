@@ -179,6 +179,128 @@ fn the_holder_tally_counts_only_gate_admitted_packets() {
     assert_eq!(stats.dominant_holder(), None, "no holder is observed");
 }
 
+// S217 T017. The same unresolved packet must reach both file formats with no
+// invented target identity. A third sink's refusal is counted independently
+// of the gate admission and the two successful file writes.
+#[test]
+fn unknown_owner_fans_out_without_target_identity_or_hidden_sink_loss() {
+    use fragcap::{SessionConfig, SessionGate};
+    use fragcap_core::attribution::{Attribution, Fidelity};
+    use fragcap_core::error::{AttrError, SinkError};
+    use fragcap_core::flow::{Endpoint, FlowKey};
+    use fragcap_core::stats::CaptureStats;
+    use fragcap_core::traits::{FlowAttributor, WriteGate};
+    use std::sync::Arc;
+
+    struct Owners {
+        unknown_at: Timestamp,
+        unrelated_at: Timestamp,
+    }
+
+    impl FlowAttributor for Owners {
+        fn resolve(&self, _key: &FlowKey, at: Timestamp) -> Option<Attribution> {
+            if at == self.unknown_at {
+                None
+            } else if at == self.unrelated_at {
+                Some(Attribution::new(99, "other.exe", Fidelity::Live))
+            } else {
+                Some(Attribution::new(42, "target.exe", Fidelity::Live).with_role("target"))
+            }
+        }
+
+        fn refresh(&self) -> Result<(), AttrError> {
+            Ok(())
+        }
+
+        fn active_endpoints(&self) -> Vec<Endpoint> {
+            Vec::new()
+        }
+    }
+
+    struct RefuseUnknown;
+
+    impl Sink for RefuseUnknown {
+        fn write(&mut self, packet: &CapturedPacket) -> Result<(), SinkError> {
+            if packet.attribution.is_none() {
+                Err(SinkError::Full)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>, _stats: &CaptureStats) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let (packets, _) = common::replay("tcp-session");
+    assert_eq!(packets.len(), 6);
+    let unknown_at = packets[1].ts;
+    let unrelated_at = packets[2].ts;
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let (gate, handle) = SessionGate::new_capture_with_pending(&SessionConfig::default(), tx);
+    handle.open_from(packets[0].ts);
+    handle.close_at(Timestamp::from_nanos(packets[5].ts.as_nanos() + 1));
+    let run = common::render_via_pipeline_with_extra_sink(
+        "tcp-session",
+        ROOMY,
+        Box::new(Owners {
+            unknown_at,
+            unrelated_at,
+        }),
+        Some(Arc::new(gate) as Arc<dyn WriteGate>),
+        Some(Box::new(RefuseUnknown)),
+    );
+
+    assert_eq!(run.report.stats.packets_captured, 6);
+    assert_eq!(run.report.stats.gate_dropped, 1, "proven unrelated owner");
+    assert_eq!(
+        run.report.stats.sink_dropped, 1,
+        "one sink refused one admitted packet"
+    );
+    assert_eq!(handle.scope_discarded(), 1);
+    assert_eq!(handle.scope_unresolved_admitted(), 1);
+    assert_eq!(handle.admitted(), 5);
+    assert!(run.report.sink_failures.is_empty());
+
+    let json = String::from_utf8(run.jsonl).unwrap();
+    let rows: Vec<serde_json::Value> = json
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let packets: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get("attr").is_some())
+        .collect();
+    assert_eq!(packets.len(), 5);
+    let unknown: Vec<_> = packets.iter().filter(|row| row["attr"] == "none").collect();
+    assert_eq!(unknown.len(), 1);
+    for key in ["pid", "proc", "role", "stage"] {
+        assert!(unknown[0].get(key).is_none(), "{key} must remain absent");
+    }
+    assert!(packets.iter().all(|row| row["pid"] != 99));
+    let trailer = rows.last().unwrap();
+    assert_eq!(trailer["scope_unresolved_admitted"], 1);
+    assert_eq!(trailer["sink_dropped"], 1);
+    assert_eq!(trailer["coverage_state"], "limited-unresolved-ownership");
+
+    let contains = |needle: &[u8]| run.pcapng.windows(needle.len()).any(|part| part == needle);
+    let occurrences = |needle: &[u8]| {
+        run.pcapng
+            .windows(needle.len())
+            .filter(|part| *part == needle)
+            .count()
+    };
+    assert_eq!(occurrences(b"attr=none"), 1);
+    assert!(!contains(b"pid=99"));
+    assert!(contains(b"scope_unresolved_admitted=1"));
+    assert!(contains(b"sink_dropped=1"));
+}
+
 // S197: one real packet pipeline and both output files see the whole managed
 // chain, including the unprofiled helper after client observation has ended.
 #[cfg(feature = "deep-capture")]

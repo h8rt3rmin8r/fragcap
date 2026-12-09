@@ -426,7 +426,17 @@ impl FlowRegistry {
     /// This is used only on acquisition threads, where blocking behind output
     /// correlation bookkeeping would amplify capture loss.
     pub fn mark_globally_unretained(&self) {
-        self.globally_unretained.fetch_add(1, Ordering::Relaxed);
+        self.mark_globally_unretained_n(1);
+    }
+
+    /// Record several queue losses in one atomic update when a byte-budgeted
+    /// admission displaced more than one older packet.
+    pub fn mark_globally_unretained_n(&self, count: u64) {
+        let _ =
+            self.globally_unretained
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(old.saturating_add(count))
+                });
     }
 
     pub fn globally_unretained(&self) -> u64 {

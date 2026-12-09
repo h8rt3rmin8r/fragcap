@@ -33,12 +33,16 @@
 //! Crate-private. A bounded queue with eviction is not a seam the project
 //! promises to anyone; [`super::Pipeline`] is.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::packet::CapturedPacket;
 use crate::stats::CaptureStats;
+use crate::InterfaceId;
+
+const AGE_SAMPLE_INTERVAL: u64 = 64;
+const MAX_INTERFACE_TALLIES: usize = 64;
 
 /// What crosses the buffer.
 #[derive(Debug)]
@@ -57,14 +61,45 @@ pub(crate) enum TimedItem {
     Closed,
 }
 
+/// Bounded aggregate measurements. These values describe the queue, not a
+/// downstream sink, so a full queue alone never assigns blame to a sink.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QueueMetrics {
+    pub current_packets: usize,
+    pub high_water_packets: usize,
+    pub current_payload_bytes: usize,
+    pub high_water_payload_bytes: usize,
+    /// All packets omitted by the buffer, including an oversized arrival.
+    pub dropped: u64,
+    /// Previously queued packets displaced to admit a newer packet.
+    pub evicted: u64,
+    /// Arrivals too large for the configured byte budget.
+    pub oversized: u64,
+    pub dropped_payload_bytes: u64,
+    pub first_drop_after: Option<Duration>,
+    pub last_drop_after: Option<Duration>,
+    pub dequeue_age_samples: u64,
+    pub dequeue_age_total_ns: u64,
+    pub dequeue_age_max_ns: u64,
+    pub dropped_by_interface: BTreeMap<InterfaceId, u64>,
+    pub unlocalized_interface_drops: u64,
+}
+
+#[derive(Debug)]
+struct QueuedItem {
+    item: Item,
+    sampled_at: Option<Instant>,
+}
+
 /// The state both halves share, guarded by one mutex.
 #[derive(Debug)]
 struct Shared {
-    queue: VecDeque<Item>,
+    queue: VecDeque<QueuedItem>,
     capacity: usize,
-    /// Advanced once per eviction, under the lock that performs it. Saturating,
-    /// because a count that wrapped would understate loss.
-    evicted: u64,
+    byte_budget: Option<usize>,
+    metrics: QueueMetrics,
+    started: Instant,
+    packet_pushes: u64,
     /// False once the producer is gone, for any reason including unwinding.
     open: bool,
 }
@@ -80,13 +115,26 @@ struct Shared {
 /// count, so the buffer would grow without bound while reporting losses that
 /// did not happen. A counter that lies is the one failure this module exists to
 /// prevent, so the precondition is enforced rather than documented.
+#[cfg(test)]
 pub(crate) fn channel(capacity: usize) -> (Producer, Consumer) {
+    channel_with_budget(capacity, None)
+}
+
+/// Create the same bounded queue with an optional aggregate payload-byte cap.
+/// The count cap remains active even when packet bodies are very small.
+pub(crate) fn channel_with_budget(
+    capacity: usize,
+    byte_budget: Option<usize>,
+) -> (Producer, Consumer) {
     assert!(capacity > 0, "a bounded buffer needs a non-zero capacity");
     let shared = Arc::new((
         Mutex::new(Shared {
             queue: VecDeque::new(),
             capacity,
-            evicted: 0,
+            byte_budget,
+            metrics: QueueMetrics::default(),
+            started: Instant::now(),
+            packet_pushes: 0,
             open: true,
         }),
         Condvar::new(),
@@ -109,27 +157,89 @@ pub(crate) struct Producer {
 }
 
 impl Producer {
-    /// Admit an item, evicting the oldest packet first if the buffer is full.
+    /// Admit an item, evicting as many old packets as its byte and slot cost
+    /// requires. An arrival larger than the whole byte budget is counted and
+    /// refused without sacrificing eligible packets already queued.
     ///
     /// Never waits for the consumer to remove anything.
-    pub(crate) fn push(&self, item: Item) -> Option<Box<CapturedPacket>> {
+    pub(crate) fn push(&self, item: Item) -> u64 {
         let (lock, cvar) = &*self.shared;
         let mut shared = lock.lock().expect("the buffer mutex is never poisoned");
-        // A terminal item is admitted regardless of length. See the module
-        // documentation and research decision R-6.
-        let evicted = if matches!(item, Item::Packet(_)) && shared.queue.len() >= shared.capacity {
-            shared.evicted = shared.evicted.saturating_add(1);
-            match shared.queue.pop_front() {
-                Some(Item::Packet(packet)) => Some(packet),
-                Some(Item::End(_)) | None => unreachable!("only packets are capacity bounded"),
-            }
-        } else {
-            None
+        let Item::Packet(ref incoming) = item else {
+            // The terminal item is outside both bounds and evicts nothing.
+            shared.queue.push_back(QueuedItem {
+                item,
+                sampled_at: None,
+            });
+            drop(shared);
+            cvar.notify_one();
+            return 0;
         };
-        shared.queue.push_back(item);
+        let length = incoming.captured_len();
+        if shared.byte_budget.is_some_and(|budget| length > budget) {
+            record_drop(&mut shared, incoming, true);
+            drop(shared);
+            return 1;
+        }
+
+        let mut displaced = Vec::new();
+        while shared.metrics.current_packets >= shared.capacity
+            || shared.byte_budget.is_some_and(|budget| {
+                shared.metrics.current_payload_bytes.saturating_add(length) > budget
+            })
+        {
+            let old = shared.queue.pop_front().expect("a full queue has a packet");
+            let Item::Packet(packet) = old.item else {
+                unreachable!("terminal items never occupy a packet slot");
+            };
+            shared.metrics.current_packets -= 1;
+            shared.metrics.current_payload_bytes -= packet.captured_len();
+            record_drop(&mut shared, &packet, false);
+            displaced.push(packet);
+        }
+
+        let sampled_at = (shared.packet_pushes % AGE_SAMPLE_INTERVAL == 0).then(Instant::now);
+        shared.packet_pushes = shared.packet_pushes.saturating_add(1);
+        shared.queue.push_back(QueuedItem { item, sampled_at });
+        shared.metrics.current_packets += 1;
+        shared.metrics.current_payload_bytes += length;
+        shared.metrics.high_water_packets = shared
+            .metrics
+            .high_water_packets
+            .max(shared.metrics.current_packets);
+        shared.metrics.high_water_payload_bytes = shared
+            .metrics
+            .high_water_payload_bytes
+            .max(shared.metrics.current_payload_bytes);
+        let dropped = displaced.len() as u64;
         drop(shared);
+        // Free displaced payload outside the shared queue lock.
+        drop(displaced);
         cvar.notify_one();
-        evicted
+        dropped
+    }
+}
+
+fn record_drop(shared: &mut Shared, packet: &CapturedPacket, oversized: bool) {
+    let metrics = &mut shared.metrics;
+    metrics.dropped = metrics.dropped.saturating_add(1);
+    if oversized {
+        metrics.oversized = metrics.oversized.saturating_add(1);
+    } else {
+        metrics.evicted = metrics.evicted.saturating_add(1);
+    }
+    metrics.dropped_payload_bytes = metrics
+        .dropped_payload_bytes
+        .saturating_add(packet.captured_len() as u64);
+    let elapsed = shared.started.elapsed();
+    metrics.first_drop_after.get_or_insert(elapsed);
+    metrics.last_drop_after = Some(elapsed);
+    if let Some(count) = metrics.dropped_by_interface.get_mut(&packet.interface) {
+        *count = count.saturating_add(1);
+    } else if metrics.dropped_by_interface.len() < MAX_INTERFACE_TALLIES {
+        metrics.dropped_by_interface.insert(packet.interface, 1);
+    } else {
+        metrics.unlocalized_interface_drops = metrics.unlocalized_interface_drops.saturating_add(1);
     }
 }
 
@@ -175,11 +285,28 @@ impl Consumer {
     ///
     /// Readable after the producer is gone, which is why it lives in the shared
     /// state rather than in the producer's stack frame.
+    #[cfg(test)]
     pub(crate) fn evicted(&self) -> u64 {
         let (lock, _) = &*self.shared;
         lock.lock()
             .expect("the buffer mutex is never poisoned")
+            .metrics
             .evicted
+    }
+
+    /// Every buffer omission, including an arrival larger than the byte cap.
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.metrics().dropped
+    }
+
+    /// One bounded snapshot, without a per-packet diagnostic log.
+    pub(crate) fn metrics(&self) -> QueueMetrics {
+        let (lock, _) = &*self.shared;
+        lock.lock()
+            .expect("the buffer mutex is never poisoned")
+            .metrics
+            .clone()
     }
 
     /// [`Consumer::next`], additionally returning the eviction count observed
@@ -196,11 +323,11 @@ impl Consumer {
         let (lock, cvar) = &*self.shared;
         let mut shared = lock.lock().expect("the buffer mutex is never poisoned");
         loop {
-            if let Some(item) = shared.queue.pop_front() {
-                return (Some(item), shared.evicted);
+            if let Some(item) = take_next(&mut shared) {
+                return (Some(item), shared.metrics.dropped);
             }
             if !shared.open {
-                return (None, shared.evicted);
+                return (None, shared.metrics.dropped);
             }
             shared = cvar
                 .wait(shared)
@@ -216,15 +343,15 @@ impl Consumer {
         let (lock, cvar) = &*self.shared;
         let mut shared = lock.lock().expect("the buffer mutex is never poisoned");
         loop {
-            if let Some(item) = shared.queue.pop_front() {
-                return (TimedItem::Item(item), shared.evicted);
+            if let Some(item) = take_next(&mut shared) {
+                return (TimedItem::Item(item), shared.metrics.dropped);
             }
             if !shared.open {
-                return (TimedItem::Closed, shared.evicted);
+                return (TimedItem::Closed, shared.metrics.dropped);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return (TimedItem::Timeout, shared.evicted);
+                return (TimedItem::Timeout, shared.metrics.dropped);
             }
             shared = cvar
                 .wait_timeout(shared, remaining)
@@ -232,6 +359,23 @@ impl Consumer {
                 .0;
         }
     }
+}
+
+fn take_next(shared: &mut Shared) -> Option<Item> {
+    let queued = shared.queue.pop_front()?;
+    if let Item::Packet(packet) = &queued.item {
+        shared.metrics.current_packets -= 1;
+        shared.metrics.current_payload_bytes -= packet.captured_len();
+        if let Some(sampled_at) = queued.sampled_at {
+            let age = sampled_at.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            shared.metrics.dequeue_age_samples =
+                shared.metrics.dequeue_age_samples.saturating_add(1);
+            shared.metrics.dequeue_age_total_ns =
+                shared.metrics.dequeue_age_total_ns.saturating_add(age);
+            shared.metrics.dequeue_age_max_ns = shared.metrics.dequeue_age_max_ns.max(age);
+        }
+    }
+    Some(queued.item)
 }
 
 #[cfg(test)]
@@ -246,6 +390,17 @@ mod tests {
                 Timestamp::from_nanos(n as i64),
                 Payload::copy_from_slice(&[n]),
                 1,
+            ),
+            InterfaceId::default(),
+        )))
+    }
+
+    fn packet_with_len(n: u8, len: usize) -> Item {
+        Item::Packet(Box::new(CapturedPacket::from_raw(
+            RawPacket::new(
+                Timestamp::from_nanos(n as i64),
+                Payload::copy_from_slice(&vec![n; len]),
+                len as u32,
             ),
             InterfaceId::default(),
         )))
@@ -291,6 +446,49 @@ mod tests {
         drop(tx);
         assert_eq!(drain(&rx), vec![0, 1, 2, 3, 4]);
         assert_eq!(rx.evicted(), 0, "nothing was full, so nothing was evicted");
+    }
+
+    #[test]
+    fn buffer_budget_evicts_as_many_old_packets_as_one_large_packet_needs() {
+        let (tx, rx) = channel_with_budget(10, Some(6));
+        for n in 1..=3 {
+            assert_eq!(tx.push(packet_with_len(n, 2)), 0);
+        }
+        assert_eq!(tx.push(packet_with_len(4, 3)), 2);
+        assert_eq!(rx.metrics().high_water_packets, 3);
+        assert_eq!(rx.metrics().high_water_payload_bytes, 6);
+        assert_eq!(rx.metrics().current_payload_bytes, 5);
+        assert_eq!(rx.metrics().evicted, 2);
+        assert_eq!(rx.dropped(), 2);
+        drop(tx);
+        assert_eq!(drain(&rx), vec![3, 4]);
+    }
+
+    #[test]
+    fn oversized_packet_is_counted_without_displacing_eligible_queued_packets() {
+        let (tx, rx) = channel_with_budget(10, Some(6));
+        tx.push(packet_with_len(1, 2));
+        assert_eq!(tx.push(packet_with_len(2, 7)), 1);
+        let metrics = rx.metrics();
+        assert_eq!(metrics.oversized, 1);
+        assert_eq!(metrics.evicted, 0);
+        assert_eq!(metrics.dropped, 1);
+        assert_eq!(metrics.current_payload_bytes, 2);
+        drop(tx);
+        assert_eq!(drain(&rx), vec![1]);
+    }
+
+    #[test]
+    fn byte_budget_retains_small_packet_burst_under_hard_slot_limit() {
+        let (tx, rx) = channel_with_budget(1_000, Some(1_024));
+        for n in 0..1_000u16 {
+            assert_eq!(tx.push(packet(n as u8)), 0);
+        }
+        assert_eq!(rx.metrics().high_water_packets, 1_000);
+        assert_eq!(rx.metrics().high_water_payload_bytes, 1_000);
+        assert_eq!(rx.dropped(), 0);
+        drop(tx);
+        assert_eq!(drain(&rx).len(), 1_000);
     }
 
     // T010. FR-012, FR-014, FR-016. The three properties together: the oldest

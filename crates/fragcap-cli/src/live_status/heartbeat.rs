@@ -43,13 +43,13 @@ impl Heartbeat {
     }
 }
 
-/// The heartbeat line's text: elapsed time and packets written, the same
+/// The heartbeat line's text: elapsed time and packets admitted, the same
 /// plain `label: value` shape as every other human progress line, carrying
 /// no ANSI byte.
-pub fn render_heartbeat(elapsed: Duration, packets: u64) -> String {
+pub fn render_heartbeat(elapsed: Duration, admitted_packets: u64) -> String {
     let secs = elapsed.as_secs();
     format!(
-        "still capturing: elapsed {:02}:{:02}:{:02}, {packets} packets written",
+        "still capturing: elapsed {:02}:{:02}:{:02}, {admitted_packets} packets admitted",
         secs / 3600,
         (secs % 3600) / 60,
         secs % 60
@@ -91,6 +91,8 @@ mod tests {
         let text = render_heartbeat(Duration::from_secs(135), 4102);
         assert!(text.contains("00:02:15"));
         assert!(text.contains("4102"));
+        assert!(text.contains("packets admitted"));
+        assert!(!text.contains("packets written"));
         assert!(!text.contains('\x1b'));
     }
 }

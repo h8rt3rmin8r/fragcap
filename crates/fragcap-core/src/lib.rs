@@ -99,7 +99,7 @@ pub mod traits;
 pub use attribution::{Attribution, Fidelity, StageId};
 pub use duration::DurationError;
 pub use error::{AttrError, SinkError, SourceError};
-pub use filter::{FilterConfig, FilterManager, FilterProgram, Install};
+pub use filter::{FilterAdmissionMode, FilterConfig, FilterManager, FilterProgram, Install};
 pub use flow::{
     AttributionKey, Direction, Endpoint, FlowId, FlowKey, FlowObservation, FlowOmission,
     FlowOmissionCause, FlowRegistry, FlowSummary, Proto,

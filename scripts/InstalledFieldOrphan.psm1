@@ -9,6 +9,7 @@ Import-Module (Join-Path $PSScriptRoot 'InstalledFieldProcess.psm1') `
 
 $script:FieldTraceName = 'fragcap-cli'
 $script:FieldProcessProvider = '151f55dc-467d-471f-83b5-5f889d46ff66'
+$script:FieldNetworkProvider = '7dd42a49-5329-4832-8dfd-43d979153a88'
 $script:FieldJournalEntropy = [Text.Encoding]::UTF8.GetBytes('fragcap-installed-field-orphan-v1')
 
 function Initialize-FieldEtwQuery {
@@ -214,10 +215,27 @@ function Get-FieldTraceIdentity {
 }
 
 function Get-FieldTraceProviderSet {
+    [CmdletBinding()]
+    Param([Parameter(DontShow=$true)][scriptblock]$QueryProviders)
     # Get-EtwTraceProvider returns the providers actually enabled on this
-    # session, not the system-wide registration list.
-    return @(Get-EtwTraceProvider -SessionName $script:FieldTraceName `
-        -ErrorAction Stop | ForEach-Object {
+    # session, not the system-wide registration list. During Fragcap shutdown,
+    # the provider is disabled before ControlTraceW(STOP). An interrupted STOP
+    # can therefore leave this exact session running with no enabled provider.
+    if (-not $QueryProviders) {
+        $QueryProviders = {
+            Get-EtwTraceProvider -SessionName $script:FieldTraceName `
+                -ErrorAction Stop
+        }
+    }
+    try {
+        $rows = @(& $QueryProviders)
+    } catch {
+        $emptyMessage = "No MSFT_EtwTraceProvider objects found with property 'SessionName' equal to '$script:FieldTraceName'."
+        if (-not $_.Exception.Message.StartsWith(
+                $emptyMessage, [StringComparison]::Ordinal)) { throw }
+        return @()
+    }
+    return @($rows | ForEach-Object {
             [pscustomobject]@{
                 guid = ([guid]$_.Guid).ToString('D')
                 keyword = [ulong]$_.MatchAnyKeyword
@@ -230,7 +248,8 @@ function Test-FieldTraceShape {
     [CmdletBinding()]
     Param(
         [Parameter(Mandatory=$true)]$Session,
-        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Providers
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Providers,
+        [switch]$AllowDisabledProviderForRecovery
     )
     if ($Session.name -cne $script:FieldTraceName) {
         return 'session_name_mismatch'
@@ -246,18 +265,45 @@ function Test-FieldTraceShape {
         return 'session_handle_unavailable'
     }
     # Fragcap's Rust controller requests real-time system-logger mode and
-    # system-time event stamps, with one process provider at INFO / KW_GENERAL.
+    # system-time event stamps. Process watching requires KW_GENERAL; ordinary
+    # target Capture may additionally enable the System IO network keyword.
     if (([uint32]$Session.mode -band 0x02000100) -ne 0x02000100 -or
         [int]$Session.clock -ne 2) {
         return 'session_mode_mismatch'
     }
-    if ($Providers.Count -ne 1) { return 'provider_count_mismatch' }
-    # This system provider reports level 0 on the hosted
-    # Windows runner even when EnableTraceEx2 requested informational level 4.
-    # Keep both observed values narrow to this exact provider and keyword.
-    if ([string]$Providers[0].guid -ine $script:FieldProcessProvider -or
-        [ulong]$Providers[0].keyword -ne 1 -or
-        [int]$Providers[0].level -notin @(0, 4)) {
+    if ($Providers.Count -eq 0 -and $AllowDisabledProviderForRecovery) {
+        return 'verified'
+    }
+    if ($Providers.Count -notin @(1, 2)) { return 'provider_count_mismatch' }
+    $processCount = 0
+    $networkCount = 0
+    foreach ($provider in $Providers) {
+        # System providers can report level 0 on Windows even when the Rust
+        # controller requested informational level 4. Admit only those two
+        # observed values and the exact provider-specific keyword.
+        if ([string]$provider.guid -ieq $script:FieldProcessProvider -and
+            [ulong]$provider.keyword -eq 1 -and
+            [int]$provider.level -in @(0, 4)) {
+            $processCount++
+        } elseif ([string]$provider.guid -ieq $script:FieldNetworkProvider -and
+            [ulong]$provider.keyword -eq 0x30 -and
+            [int]$provider.level -in @(0, 5)) {
+            $networkCount++
+        } else {
+            return 'provider_identity_mismatch'
+        }
+    }
+    if ($processCount -gt 1 -or $networkCount -gt 1) {
+        return 'provider_count_mismatch'
+    }
+    # An interrupted shutdown can leave only the exact network provider if
+    # process disable succeeded but network disable or STOP did not. This is
+    # recovery-only: an armed journal still requires the process provider.
+    if ($AllowDisabledProviderForRecovery -and $processCount -eq 0 -and
+        $networkCount -eq 1) {
+        return 'verified'
+    }
+    if ($processCount -ne 1 -or $networkCount -ne ($Providers.Count - 1)) {
         return 'provider_identity_mismatch'
     }
     return 'verified'
@@ -418,12 +464,13 @@ function Test-FieldRecoveryCandidate {
     Param(
         [Parameter(Mandatory=$true)][hashtable]$Journal,
         [Parameter(Mandatory=$true)]$Session,
-        [Parameter(Mandatory=$true)][object[]]$Providers,
+        [Parameter(Mandatory=$true)][AllowEmptyCollection()][object[]]$Providers,
         [Parameter(Mandatory=$true)][ValidateSet('absent','live','uncertain')]
         [string]$OwnerStatus
     )
     if ($Journal.state -ne 'active') { return 'journal_not_active' }
-    $shape = Test-FieldTraceShape $Session $Providers
+    $shape = Test-FieldTraceShape $Session $Providers `
+        -AllowDisabledProviderForRecovery
     if ($shape -ne 'verified') { return $shape }
     if ($Session.guid -ine $Journal.session_guid) {
         return 'session_guid_mismatch'

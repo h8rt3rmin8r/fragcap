@@ -59,8 +59,23 @@ pub trait PacketSource: Send {
     /// Install a capture filter. Slice S13 owns when this is called.
     fn set_filter(&mut self, filter: &FilterProgram) -> Result<(), SourceError>;
 
+    /// A filter already installed by the source before the pipeline receives
+    /// it, if the source can confirm one. This reports state, not an install
+    /// timestamp. Sources with no such proof leave it unknown.
+    fn initial_filter(&self) -> Option<FilterProgram> {
+        None
+    }
+
     /// What the backend reports about itself, relayed unaltered.
     fn stats(&self) -> SourceStats;
+
+    /// Read the backend's own counters, preserving an unavailable measurement.
+    /// Existing sources that cannot fail keep their `stats` implementation.
+    /// Live sources override this to avoid presenting a failed driver query as
+    /// measured zero loss.
+    fn stats_result(&self) -> Result<SourceStats, SourceError> {
+        Ok(self.stats())
+    }
 
     /// The link layer encapsulation this source produces.
     fn link_type(&self) -> LinkType;
@@ -190,6 +205,29 @@ pub trait Sink: Send {
     /// Takes `self: Box<Self>` so a boxed trait object can be consumed, which
     /// is what lets the pipeline own a heterogeneous set of sinks.
     fn finish(self: Box<Self>, stats: &CaptureStats) -> Result<(), SinkError>;
+
+    /// Finish with a final count of packets withheld because target ownership
+    /// could not be established. Existing sinks keep their previous contract;
+    /// writers that expose coverage limits may override this method.
+    fn finish_with_scope_unresolved(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        _scope_unresolved_discarded: u64,
+    ) -> Result<(), SinkError> {
+        self.finish(stats)
+    }
+
+    /// Finish with distinct target-scope unknown-owner admissions and
+    /// unresolved exclusions. The default preserves source compatibility for
+    /// sinks that do not record these additive scope details.
+    fn finish_with_scope_ownership(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+        _scope_unresolved_admitted: u64,
+    ) -> Result<(), SinkError> {
+        self.finish_with_scope_unresolved(stats, scope_unresolved_discarded)
+    }
 }
 
 /// Decides whether a captured packet reaches the sinks.
@@ -266,6 +304,20 @@ pub trait WriteGate: Send + Sync {
     fn finish_pending(&self, _packet: &CapturedPacket, _timeout: Duration) -> GateDecision {
         GateDecision::Reject(GateRejection::Unresolved)
     }
+
+    /// Final observed packets withheld because a known process could not be
+    /// proven inside the managed causal scope. Owner-unknown packets that are
+    /// otherwise eligible enter fan-out and use `scope_unresolved_admitted`.
+    /// Neither count establishes target identity or unseen driver traffic.
+    fn scope_unresolved_discarded(&self) -> u64 {
+        0
+    }
+
+    /// Target-scope packets admitted without a proven process owner. This is
+    /// gate admission, not a claim that every sink accepted the packet.
+    fn scope_unresolved_admitted(&self) -> u64 {
+        0
+    }
 }
 
 /// Protocol dissection.
@@ -320,6 +372,20 @@ mod tests {
         fn link_type(&self) -> LinkType {
             LinkType::ETHERNET
         }
+    }
+
+    #[test]
+    fn existing_sources_keep_measured_stats_without_claiming_an_initial_filter() {
+        let source = StubSource {
+            queued: Vec::new(),
+            stats: SourceStats {
+                received: 7,
+                kernel_dropped: 1,
+                interface_dropped: 0,
+            },
+        };
+        assert_eq!(source.stats_result().unwrap(), source.stats);
+        assert_eq!(source.initial_filter(), None);
     }
 
     struct StubAttributor {

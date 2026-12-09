@@ -151,14 +151,16 @@ fn completed_tasks_are_reaped_before_more_connections_are_admitted() {
 }
 
 #[test]
-fn ten_cycles_leave_no_listener_or_task_residue() {
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = reserved.local_addr().unwrap();
-    drop(reserved);
-
+fn ten_cycles_release_owned_listeners_and_tasks() {
     for _ in 0..10 {
-        let mut backend = backend(config(endpoint.port(), 2));
+        // Each connected cycle can leave its former local port in TIME_WAIT on
+        // Windows. That state is not a live listener or a task leak, so give
+        // each cycle an OS-reserved endpoint instead of racing a rebind.
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = reserved.local_addr().unwrap();
+        let mut backend = backend(config(endpoint.port(), 2)).with_reserved_listener(reserved);
         let mut lease = backend.start(Duration::from_secs(1)).expect("start cycle");
+        assert_eq!(lease.endpoint(), endpoint);
         let client = TcpStream::connect(endpoint).expect("connect cycle");
         drop(client);
         let report = lease.cleanup(Duration::from_secs(1));

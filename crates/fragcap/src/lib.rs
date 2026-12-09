@@ -29,6 +29,7 @@ pub mod core {
     pub use fragcap_core::attribution::{Attribution, Fidelity, StageId};
     pub use fragcap_core::duration::DurationError;
     pub use fragcap_core::error::{AttrError, SinkError, SourceError};
+    pub use fragcap_core::filter::FilterAdmissionMode;
     pub use fragcap_core::flow::{
         AttributionKey, Direction, Endpoint, FlowId, FlowKey, FlowObservation, FlowOmission,
         FlowOmissionCause, FlowRegistry, FlowSummary, Proto,
@@ -44,8 +45,10 @@ pub mod core {
     };
     pub use fragcap_core::parse::{HeaderParser, InterfaceAddrs, ParseOutcome, ParseReject};
     pub use fragcap_core::pipeline::{
-        ConfigError, EndReason, LiveStats, Pipeline, PipelineConfig, PipelineError, PipelineReport,
-        SinkFailure, SourceBinding, StopHandle, DEFAULT_CAPACITY, DEFAULT_READ_TIMEOUT,
+        ConfigError, EndReason, FilterObservation, LiveStats, PacketTraceRecord,
+        PacketTraceSnapshot, Pipeline, PipelineConfig, PipelineError, PipelineReport,
+        QueueSnapshot, SinkFailure, SourceBinding, SourceStatsFailure, StageTimingSnapshot,
+        StopHandle, DEFAULT_CAPACITY, DEFAULT_READ_TIMEOUT,
     };
     pub use fragcap_core::process::tree::NodeId;
     pub use fragcap_core::process::{
@@ -54,7 +57,8 @@ pub mod core {
     pub use fragcap_core::size::SizeError;
     pub use fragcap_core::stats::{CaptureStats, ParseStats, SourceStats};
     pub use fragcap_core::traits::{
-        Dissector, FlowAttributor, PacketSource, ProcessWatcher, Sink, WriteGate,
+        Dissector, FlowAttributor, GateDecision, GateRejection, PacketSource, ProcessWatcher, Sink,
+        WriteGate,
     };
 }
 
@@ -205,8 +209,14 @@ pub mod managed_shutdown;
 
 /// Flow attribution.
 pub mod attr {
+    pub use fragcap_attr::etw::network_owner;
     pub use fragcap_attr::index::{
-        AttributionIndex, MatchRank, PublishedIndex, RetainedEntry, RetentionMap,
+        AttributionIndex, MatchRank, OwnerResolutionCause, PublishedIndex, RetainedEntry,
+        RetentionMap,
+    };
+    pub use fragcap_attr::owner_trace::{
+        OwnerRefreshSnapshot, OwnerResolutionObservation, OwnerTcpStateObservation, OwnerTrace,
+        OwnerTraceRead, OwnerTraceRow,
     };
     pub use fragcap_attr::proc_script::{ProcessScript, ScriptedWatcher};
     pub use fragcap_attr::resolver::PublishedResolver;
@@ -229,7 +239,7 @@ pub mod attr {
     /// The ETW process watcher, behind the `etw` feature. The scripted watcher
     /// above is the offline stand-in that drives every tier-1 test.
     #[cfg(all(feature = "etw", windows))]
-    pub use fragcap_attr::etw::EtwWatcher;
+    pub use fragcap_attr::etw::{EtwWatcher, NetworkEventStatus, ProviderLossStatus};
 }
 
 /// Game profiles: schema, validation, resolution, and stage matching.

@@ -112,8 +112,9 @@ pub enum PacketDisposition {
 /// file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureScope {
-    /// Only what the operator asked for: a packet whose attribution carries a
-    /// bound stage or role, and whose role is inside the `--roles` set.
+    /// Packets with a proven bound stage or allowed role, plus observed packets
+    /// whose owner remains unknown after bounded resolution. Unknown-owner
+    /// packets retain no target identity or role in the output.
     ///
     /// The default. fragcap's claim is process attribution, and a user reading
     /// that expects the file to hold their target's traffic. Before slice S064
@@ -121,7 +122,8 @@ pub enum CaptureScope {
     /// file that was 91 percent other processes' traffic, because the narrowed
     /// kernel filter cannot engage until the target opens its first socket and
     /// nothing in the write path made the decision that specification section
-    /// 12.3 places in userspace.
+    /// 12.3 places in userspace. S217 keeps packets with unresolved ownership
+    /// visible and marked unattributed, while excluding proven unrelated ones.
     #[default]
     Target,
     /// Everything captured, which is the behavior before slice S064.
@@ -144,7 +146,10 @@ impl CaptureScope {
             CaptureScope::All => true,
             CaptureScope::Target => {
                 let Some(attr) = attribution else {
-                    return false;
+                    // P-4 keeps an observed packet whose owner could not be
+                    // established. The packet remains explicitly unattributed
+                    // in every sink; this does not assert target membership.
+                    return true;
                 };
                 let bound = attr.stage.is_some() || attr.role.is_some();
                 if !bound {
@@ -1297,9 +1302,8 @@ impl FlowAttributor for RoleStampingAttributor {
             && key.remote.ip().is_loopback()
             && key.local != key.remote
         {
-            let reversed = self
-                .inner
-                .resolve(&FlowKey::new(key.proto, key.remote, key.local), at);
+            let reversed_key = FlowKey::new(key.proto, key.remote, key.local);
+            let reversed = self.inner.resolve(&reversed_key, at);
             let first = original
                 .as_ref()
                 .filter(|owner| bound_at(&snapshot, owner.pid, at).is_some());
@@ -1464,6 +1468,10 @@ struct GateShared {
     /// The native route packet attestor may independently prove one exact
     /// first packet before ETW publishes its corresponding process interval.
     direct_original_proof: bool,
+    /// Ordinary target Capture may give a flow-keyed socket-table miss one
+    /// finite retry before refusing it. Only the explicit Capture constructor
+    /// enables this; replay and managed Deep Capture retain their own policy.
+    capture_unresolved_pending: bool,
     /// A short per-PID timeout avoids stalling the writer on every unrelated
     /// packet; a newly published exact binding always takes precedence.
     pending_cooldown: Mutex<HashMap<u32, std::time::Instant>>,
@@ -1480,16 +1488,15 @@ struct GateShared {
     /// is counted here if it ever does, so the counter's name stays true to what
     /// it counts rather than to today's binding semantics.
     scope_discarded: AtomicU64,
-    /// Packets discarded on scope grounds carrying no attribution at all.
-    ///
-    /// Kept apart from `scope_discarded` deliberately, and this is the split
-    /// most likely to be "simplified" by a later reader. These packets *might*
-    /// have been the target's, dropped because the socket table had not yet
-    /// published the socket that would have named them. Folding the two would
-    /// hide a possible real loss inside an intended exclusion, which is exactly
-    /// the P-4 failure a scope gate risks introducing. A non-zero value here on
-    /// a real capture is a signal to investigate, not an expected outcome.
+    /// Managed-scope packets discarded because causal membership was not
+    /// established. This includes a known PID lacking proof and no-owner
+    /// packets under all-scope mode. An owner-unknown packet within the
+    /// target-scope window is instead admitted after any bounded retry and
+    /// counted separately as `scope_unresolved_admitted`.
     scope_unresolved_discarded: AtomicU64,
+    /// In-window target-scope packets admitted without a proven owner. This is
+    /// gate admission, not a per-sink promise of retention after sink failure.
+    scope_unresolved_admitted: AtomicU64,
     /// Packets with a known direction opposite to the operator's selection.
     direction_discarded: AtomicU64,
     /// Packets whose direction could not be proven under an explicit selection.
@@ -1519,11 +1526,13 @@ impl GateShared {
             causal: None,
             causal_retained_roles: None,
             direct_original_proof: false,
+            capture_unresolved_pending: false,
             pending_cooldown: Mutex::new(HashMap::new()),
             direction: config.direction,
             allowed_roles: config.allowed_roles.clone(),
             scope_discarded: AtomicU64::new(0),
             scope_unresolved_discarded: AtomicU64::new(0),
+            scope_unresolved_admitted: AtomicU64::new(0),
             direction_discarded: AtomicU64::new(0),
             direction_unknown_discarded: AtomicU64::new(0),
             replay_duration: None,
@@ -1581,10 +1590,25 @@ impl SessionGate {
     /// opens it at acquisition for ordinary Capture or launch inception for a
     /// managed route. The offline driver opens it from `i64::MIN` before replay.
     pub fn new(config: &SessionConfig, tee: Sender<(u32, Timestamp)>) -> (Self, GateHandle) {
-        Self::with_replay_duration(config, tee, None)
+        Self::with_replay_duration(config, tee, None, false)
     }
 
-    /// Deep Capture packet membership follows the exact created launch chain.
+    /// Ordinary target Capture may wait briefly for an exact socket owner.
+    ///
+    /// The packet stays in the pipeline's finite deferred lane while refreshed
+    /// attribution may prove a bound stage or role. If ownership remains unknown,
+    /// it reaches the sink explicitly unattributed after that bounded retry.
+    /// Capture scope `All` has no ownership gate and therefore does not defer.
+    pub fn new_capture_with_pending(
+        config: &SessionConfig,
+        tee: Sender<(u32, Timestamp)>,
+    ) -> (Self, GateHandle) {
+        Self::with_replay_duration(config, tee, None, config.scope == CaptureScope::Target)
+    }
+
+    /// Deep Capture keeps proven unrelated owners out of the packet artifact.
+    /// Unknown owners may remain there without gaining launch-chain membership
+    /// or permission to enter the exact proxy route.
     pub fn new_managed(
         config: &SessionConfig,
         tee: Sender<(u32, Timestamp)>,
@@ -1630,16 +1654,18 @@ impl SessionGate {
     /// Build a replay gate whose packet-time duration is enforced before sinks.
     /// Live capture continues to use the driver's monotonic clock.
     pub fn new_replay(config: &SessionConfig, tee: Sender<(u32, Timestamp)>) -> (Self, GateHandle) {
-        Self::with_replay_duration(config, tee, config.duration)
+        Self::with_replay_duration(config, tee, config.duration, false)
     }
 
     fn with_replay_duration(
         config: &SessionConfig,
         tee: Sender<(u32, Timestamp)>,
         replay_duration: Option<Duration>,
+        capture_unresolved_pending: bool,
     ) -> (Self, GateHandle) {
         let mut state = GateShared::new(config);
         state.replay_duration = replay_duration;
+        state.capture_unresolved_pending = capture_unresolved_pending;
         let shared = Arc::new(state);
         let gate = SessionGate {
             shared: Arc::clone(&shared),
@@ -1720,11 +1746,18 @@ impl GateHandle {
         self.shared.scope_discarded.load(Ordering::Relaxed)
     }
 
-    /// Packets discarded on scope grounds that carried no attribution at all,
-    /// so it is not known whether they were the capture's.
+    /// Managed-scope packets discarded because causal membership was not
+    /// established. Owner-unknown target-scope packets are admitted separately.
     pub fn scope_unresolved_discarded(&self) -> u64 {
         self.shared
             .scope_unresolved_discarded
+            .load(Ordering::Relaxed)
+    }
+
+    /// In-window packets admitted under target scope with no proven owner.
+    pub fn scope_unresolved_admitted(&self) -> u64 {
+        self.shared
+            .scope_unresolved_admitted
             .load(Ordering::Relaxed)
     }
 
@@ -1821,26 +1854,38 @@ impl SessionGate {
         // Before the bound, deliberately: a packet that is not ours must not
         // consume the operator's `--max-bytes` budget.
         //
-        // The two counters are not one. A packet with no attribution might have
-        // been the target's, dropped because the socket table had not published
-        // yet; a packet attributed to an unbound process certainly was not. See
-        // `GateShared::scope_unresolved_discarded`.
+        // Known unrelated ownership and missing causal proof are distinct. An
+        // unknown owner stays unknown in the packet artifact after bounded retry.
+        // Retain unknown ownership after any finite retry. Do not skip the
+        // existing short-flow or direct-route proof window merely because the
+        // eventual fallback is an unattributed packet record.
+        let owner_unknown = packet.attribution.is_none() && shared.scope == CaptureScope::Target;
+        if owner_unknown
+            && allow_pending
+            && packet.flow.is_some()
+            && (shared.capture_unresolved_pending || shared.causal.is_some())
+        {
+            return GateDecision::Pending;
+        }
         let in_scope = if let Some(causal) = &shared.causal {
-            packet.attribution.as_ref().is_some_and(|attribution| {
-                let route_proved = shared.direct_original_proof
-                    && attribution.fidelity == Fidelity::DirectRoute
-                    && attribution.role.as_deref().is_some_and(|role| {
-                        shared
-                            .causal_retained_roles
-                            .as_ref()
-                            .is_none_or(|roles| roles.iter().any(|allowed| allowed == role))
-                    });
-                route_proved
-                    || match shared.causal_retained_roles.as_deref() {
-                        Some(roles) => causal.contains_role_at(attribution.pid, packet.ts, roles),
-                        None => causal.contains_at(attribution.pid, packet.ts),
-                    }
-            })
+            owner_unknown
+                || packet.attribution.as_ref().is_some_and(|attribution| {
+                    let route_proved = shared.direct_original_proof
+                        && attribution.fidelity == Fidelity::DirectRoute
+                        && attribution.role.as_deref().is_some_and(|role| {
+                            shared
+                                .causal_retained_roles
+                                .as_ref()
+                                .is_none_or(|roles| roles.iter().any(|allowed| allowed == role))
+                        });
+                    route_proved
+                        || match shared.causal_retained_roles.as_deref() {
+                            Some(roles) => {
+                                causal.contains_role_at(attribution.pid, packet.ts, roles)
+                            }
+                            None => causal.contains_at(attribution.pid, packet.ts),
+                        }
+                })
         } else {
             shared
                 .scope
@@ -1931,6 +1976,11 @@ impl SessionGate {
                 .fetch_add(1, Ordering::Relaxed);
             return GateDecision::Reject(GateRejection::VolumeReached);
         }
+        if owner_unknown {
+            shared
+                .scope_unresolved_admitted
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let n = shared.admitted.fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = shared.admitted_bytes.fetch_add(len, Ordering::Relaxed) + len;
         // A byte bound admits the crossing packet (retained-inclusive), then
@@ -1949,6 +1999,18 @@ impl SessionGate {
 }
 
 impl WriteGate for SessionGate {
+    fn scope_unresolved_admitted(&self) -> u64 {
+        self.shared
+            .scope_unresolved_admitted
+            .load(Ordering::Relaxed)
+    }
+
+    fn scope_unresolved_discarded(&self) -> u64 {
+        self.shared
+            .scope_unresolved_discarded
+            .load(Ordering::Relaxed)
+    }
+
     fn admit(&self, packet: &CapturedPacket) -> bool {
         match self.decide(packet) {
             GateDecision::Pending => {
@@ -2112,11 +2174,9 @@ mod gate_tests {
 
     /// A configuration whose scope admits everything.
     ///
-    /// The default scope is `Target` since slice S064, so a synthetic packet
-    /// with no attribution is out of scope and never reaches the window and
-    /// bound logic. Every test below that is about windows or bounds says so by
-    /// using this, which keeps each test about one thing; the scope tests build
-    /// their own configurations and their own attributed packets.
+    /// The default scope is `Target` since slice S064. Every test below that is
+    /// about windows or bounds uses this to keep the scope decision separate;
+    /// the scope tests build their own configurations and attributed packets.
     fn unscoped() -> SessionConfig {
         SessionConfig {
             scope: CaptureScope::All,
@@ -2171,10 +2231,154 @@ mod gate_tests {
             scoped.decide(&unbound_packet(64, 10)),
             GateDecision::Reject(GateRejection::OutOfScope)
         );
+        assert_eq!(scoped.decide(&packet(64, 11)), GateDecision::Admit);
+        assert_eq!(scoped_window.scope_unresolved_admitted(), 1);
+    }
+
+    #[test]
+    fn ordinary_target_capture_defers_only_flow_keyed_unknown_ownership() {
+        use fragcap_core::flow::{FlowKey, Proto};
+        use fragcap_core::traits::{GateDecision, GateRejection};
+
+        let (tx, _rx) = mpsc::channel();
+        let (gate, handle) = SessionGate::new_capture_with_pending(&SessionConfig::default(), tx);
+        handle.open_from(Timestamp::from_nanos(0));
+        let mut unknown = packet(64, 10);
+        unknown.flow = Some(FlowKey::new(
+            Proto::Tcp,
+            "192.0.2.10:40001".parse().unwrap(),
+            "198.51.100.5:5055".parse().unwrap(),
+        ));
+
+        assert_eq!(gate.decide(&unknown), GateDecision::Pending);
+        assert_eq!(handle.scope_unresolved_discarded(), 0);
         assert_eq!(
-            scoped.decide(&packet(64, 11)),
-            GateDecision::Reject(GateRejection::Unresolved)
+            handle.scope_unresolved_admitted(),
+            0,
+            "pending is not admission"
         );
+
+        let mut unrelated = unknown.clone();
+        unrelated.attribution = Some(Attribution::new(99, "other.exe", Fidelity::Live));
+        assert_eq!(
+            gate.decide(&unrelated),
+            GateDecision::Reject(GateRejection::OutOfScope),
+            "known unrelated ownership must not wait or reach target output"
+        );
+        assert_eq!(handle.scope_discarded(), 1);
+
+        let mut target = unknown.clone();
+        target.attribution = bound_packet(64, 10, "target").attribution;
+        assert_eq!(gate.decide(&target), GateDecision::Admit);
+
+        assert_eq!(
+            gate.finish_pending(&unknown, Duration::ZERO),
+            GateDecision::Admit
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
+        assert_eq!(
+            gate.decide(&packet(64, 11)),
+            GateDecision::Admit,
+            "a packet without a flow key remains explicitly owner-unknown"
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 2);
+        assert_eq!(handle.scope_unresolved_discarded(), 0);
+        assert_eq!(
+            WriteGate::scope_unresolved_admitted(&gate),
+            handle.scope_unresolved_admitted(),
+            "sink terminal coverage must read final gate admission"
+        );
+    }
+
+    #[test]
+    fn managed_target_artifact_keeps_unknown_owner_without_widening_causal_membership() {
+        use fragcap_core::flow::{FlowKey, Proto};
+        use fragcap_core::traits::{GateDecision, GateRejection};
+
+        let publisher = BindingPublisher::default();
+        let (tx, _rx) = mpsc::channel();
+        let (gate, handle) = SessionGate::new_managed_scoped_with_direct_original(
+            &SessionConfig {
+                packet_bound: Some(2),
+                ..SessionConfig::default()
+            },
+            tx,
+            publisher,
+            Some(vec!["client".into()]),
+            true,
+        );
+        let mut unknown_flow = packet(40, 20);
+        unknown_flow.flow = Some(FlowKey::new(
+            Proto::Tcp,
+            "192.0.2.10:40001".parse().unwrap(),
+            "198.51.100.5:5055".parse().unwrap(),
+        ));
+
+        assert_eq!(
+            gate.decide(&unknown_flow),
+            GateDecision::Reject(GateRejection::Waiting)
+        );
+        handle.open_from(Timestamp::from_nanos(10));
+        assert_eq!(gate.decide(&unknown_flow), GateDecision::Pending);
+        assert_eq!(handle.scope_unresolved_admitted(), 0);
+        assert_eq!(
+            gate.finish_pending(&unknown_flow, Duration::ZERO),
+            GateDecision::Admit
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
+
+        let mut unrelated = packet(40, 21);
+        unrelated.attribution = Some(Attribution::new(99, "other.exe", Fidelity::Live));
+        assert_eq!(gate.decide(&unrelated), GateDecision::Pending);
+        assert_eq!(
+            gate.finish_pending(&unrelated, Duration::ZERO),
+            GateDecision::Reject(GateRejection::CausalProofUnavailable),
+            "known process without causal membership is never admitted as unknown"
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
+
+        assert_eq!(gate.decide(&packet(40, 22)), GateDecision::Admit);
+        assert_eq!(handle.scope_unresolved_admitted(), 2);
+        assert_eq!(handle.admitted(), 2);
+        assert_eq!(
+            gate.decide(&packet(40, 23)),
+            GateDecision::Reject(GateRejection::VolumeReached)
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 2);
+        assert_eq!(handle.scope_unresolved_discarded(), 1);
+        handle.close_at(Timestamp::from_nanos(24));
+        assert_eq!(
+            gate.decide(&packet(40, 24)),
+            GateDecision::Reject(GateRejection::OutOfWindow)
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 2);
+    }
+
+    #[test]
+    fn managed_target_without_direct_route_still_waits_for_unknown_owner_resolution() {
+        use fragcap_core::flow::{FlowKey, Proto};
+
+        let (tx, _rx) = mpsc::channel();
+        let (gate, handle) = SessionGate::new_managed_scoped(
+            &SessionConfig::default(),
+            tx,
+            BindingPublisher::default(),
+            Some(vec!["client".into()]),
+        );
+        handle.open_from(Timestamp::from_nanos(0));
+        let mut unknown = packet(40, 20);
+        unknown.flow = Some(FlowKey::new(
+            Proto::Tcp,
+            "192.0.2.10:40001".parse().unwrap(),
+            "198.51.100.5:5055".parse().unwrap(),
+        ));
+        assert_eq!(gate.decide(&unknown), GateDecision::Pending);
+        assert_eq!(handle.scope_unresolved_admitted(), 0);
+        assert_eq!(
+            gate.finish_pending(&unknown, Duration::ZERO),
+            GateDecision::Admit
+        );
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
     }
 
     #[test]
@@ -2580,17 +2784,14 @@ mod gate_tests {
             "a packet attributed to an unbound process is not"
         );
         assert!(
-            !gate.admit(&packet(10, 3)),
-            "a packet with no attribution cannot be shown to be the capture's"
+            gate.admit(&packet(10, 3)),
+            "unknown ownership is retained without a target claim"
         );
 
-        assert_eq!(handle.admitted(), 1);
+        assert_eq!(handle.admitted(), 2);
         assert_eq!(handle.scope_discarded(), 1, "the unbound one");
-        assert_eq!(
-            handle.scope_unresolved_discarded(),
-            1,
-            "the unattributed one, counted apart because it might have been ours"
-        );
+        assert_eq!(handle.scope_unresolved_discarded(), 0);
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
     }
 
     // FR-005. `--scope all` reproduces the behavior before slice S064 exactly, so
@@ -2690,7 +2891,7 @@ mod gate_tests {
     // testable form of the conservation identity's gate term. A discard path added
     // later with no counter fails here.
     #[test]
-    fn the_four_discard_reasons_account_for_every_refusal() {
+    fn the_scope_and_window_discard_reasons_account_for_every_refusal() {
         let (gate, handle, _rx) = gate(SessionConfig {
             packet_bound: Some(1),
             ..SessionConfig::default()
@@ -2702,15 +2903,15 @@ mod gate_tests {
             refused += 1;
         }
         handle.open_from(Timestamp::from_nanos(1));
-        // Out of scope, both kinds.
+        // Known unrelated ownership is out of scope. Unknown ownership is
+        // admitted separately and retains its distinct counter.
         if !gate.admit(&unbound_packet(10, 2)) {
             refused += 1;
         }
-        if !gate.admit(&packet(10, 3)) {
-            refused += 1;
-        }
-        // Admitted, meeting the bound.
-        assert!(gate.admit(&bound_packet(10, 4, "target")));
+        assert!(gate.admit(&packet(10, 3)));
+        // The admitted unknown packet met the bound.
+        assert!(!gate.admit(&bound_packet(10, 4, "target")));
+        refused += 1;
         // Beyond the bound.
         if !gate.admit(&bound_packet(10, 5, "target")) {
             refused += 1;
@@ -2728,7 +2929,8 @@ mod gate_tests {
             handle.scope_discarded(),
             handle.scope_unresolved_discarded()
         );
-        assert_eq!(refused, 4, "the fixture exercises all four reasons");
+        assert_eq!(refused, 4, "the fixture exercises every refusal path");
+        assert_eq!(handle.scope_unresolved_admitted(), 1);
     }
 
     // FR-011 at the unit level. An open, unbounded window admits everything: the
@@ -3013,6 +3215,90 @@ mod stamping_tests {
             assert_eq!(owner.pid, 7);
             assert_eq!(owner.fidelity, Fidelity::Retained);
         }
+    }
+
+    #[test]
+    fn pid_zero_close_tail_remains_unresolved_despite_network_events() {
+        use fragcap_attr::etw::network_owner::{EventKind, Ledger, LedgerBounds, NetworkEvent};
+
+        let client = addr("127.0.0.1:42000");
+        let peer = addr("127.0.0.1:65535");
+        let flow = FlowKey::new(Proto::Tcp, client, peer);
+        let clock = Arc::new(crate::TestClock::at(Timestamp::from_nanos(20)));
+        let inner = crate::SocketTableAttributor::new(
+            Box::new(crate::DeclaredTable::sequence(vec![
+                Ok(crate::SocketTable::new(
+                    Timestamp::from_nanos(20),
+                    vec![crate::SocketTableEntry::tcp(client, peer, 7)
+                        .created_at(Timestamp::from_nanos(19))],
+                )),
+                Ok(crate::SocketTable::new(
+                    Timestamp::from_nanos(30),
+                    vec![crate::SocketTableEntry::tcp(client, peer, 0)],
+                )),
+            ])),
+            Box::new(crate::DeclaredNames::from([(7, "client.exe")])),
+            clock.clone(),
+            crate::AttributorConfig::default(),
+        );
+        inner.refresh().unwrap();
+        clock.set(Timestamp::from_nanos(30));
+        inner.refresh().unwrap();
+        let stamper = RoleStampingAttributor::new(Arc::new(inner));
+        let mut ledger = Ledger::new(LedgerBounds {
+            max_epochs: 16,
+            disconnect_window_nanos: 1_000_000,
+            history_nanos: 2_000_000_000,
+        })
+        .unwrap();
+        ledger.observe(NetworkEvent {
+            kind: EventKind::Connect,
+            flow,
+            pid: 7,
+            connection_id: None,
+            at: Timestamp::from_nanos(21),
+        });
+        ledger.observe(NetworkEvent {
+            kind: EventKind::Disconnect,
+            flow,
+            pid: 7,
+            connection_id: None,
+            at: Timestamp::from_nanos(29),
+        });
+        stamper.publisher().publish_exact(vec![RoleBindingInterval {
+            pid: 7,
+            started: Some(Timestamp::from_nanos(10)),
+            exited: None,
+            role: Some(Arc::from("client")),
+            stage: Some(StageId::new("client")),
+        }]);
+        let packet_at = Timestamp::from_nanos(29);
+        assert!(stamper.resolve(&flow, packet_at).is_none());
+        ledger.record_provider_counters(Some((0, 0)), Timestamp::from_nanos(31));
+        assert_eq!(ledger.counts().connected, 1);
+        assert_eq!(ledger.counts().disconnected, 1);
+        // A zero-loss QUERY does not prove delivery of every event before this
+        // packet. A later competing connect may still be buffered by ETW.
+        assert!(stamper.resolve(&flow, packet_at).is_none());
+
+        stamper.publisher().publish_exact(vec![RoleBindingInterval {
+            pid: 7,
+            started: Some(Timestamp::from_nanos(25)),
+            exited: None,
+            role: Some(Arc::from("client")),
+            stage: Some(StageId::new("client")),
+        }]);
+        assert!(stamper.resolve(&flow, packet_at).is_none());
+
+        // A startup snapshot cannot promote a retained row through PID 0.
+        stamper.publisher().publish_exact(vec![RoleBindingInterval {
+            pid: 7,
+            started: None,
+            exited: None,
+            role: Some(Arc::from("client")),
+            stage: Some(StageId::new("client")),
+        }]);
+        assert!(stamper.resolve(&flow, packet_at).is_none());
     }
 
     #[test]

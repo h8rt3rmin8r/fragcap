@@ -29,7 +29,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Once};
+#[cfg(all(feature = "etw", windows))]
+use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "etw", windows))]
+use fragcap::attr::network_owner::{Ledger as NetworkOwnerLedger, NetworkEvent};
 use fragcap::core::CaptureStats;
 // The stamper's active_endpoints (profiled-filtered, slice 015) is read for the
 // filter-narrowed event; the trait brings the method into scope.
@@ -94,8 +98,8 @@ pub struct CaptureOutcome {
     pub process_evidence: CaptureProcessEvidence,
     /// Retained ETW authority for Deep Capture route-owner release.
     pub process_release_watch: Option<ProcessReleaseWatch>,
-    /// Packets retained by the target window, separate from packets merely read.
-    pub retained_packets: u64,
+    /// Packets retained by every capture sink, if sink delivery was complete.
+    pub retained_packets: Option<u64>,
     /// Monotonic live-driver intervals, absent for offline replay.
     pub capture_prepare_elapsed: Option<std::time::Duration>,
     pub acquisition_elapsed: Option<std::time::Duration>,
@@ -174,7 +178,7 @@ impl CaptureOutcome {
             stop_reason: None,
             process_evidence: CaptureProcessEvidence::default(),
             process_release_watch: None,
-            retained_packets: 0,
+            retained_packets: None,
             capture_prepare_elapsed: None,
             acquisition_elapsed: None,
             observation_elapsed: None,
@@ -219,6 +223,9 @@ struct PacketReleaseCapture {
     publisher: BindingPublisher,
     stream_reports: Vec<assemble::StreamReports>,
     ring_evicted: Option<Arc<AtomicU64>>,
+    live: LiveStats,
+    filter_cursor: usize,
+    owner_trace: Option<Arc<fragcap::attr::OwnerTrace>>,
 }
 
 impl ProcessReleaseWatch {
@@ -291,7 +298,6 @@ impl ProcessReleaseWatch {
                 evidence.rundown_ignored = timing.final_rundown_ignored;
                 evidence.watcher_ended |= !timing.complete;
                 for (phase, elapsed_us) in [
-                    ("etw-report-query", timing.report_query_us),
                     ("etw-session-stop", timing.session_stop_us),
                     ("etw-consumer-close", timing.consumer_close_us),
                     ("etw-consumer-join", timing.consumer_join_us),
@@ -327,7 +333,12 @@ impl ProcessReleaseWatch {
     }
 
     /// Finalize the single packet pipeline only after route-owner release.
-    pub fn finish_packet_capture(&mut self, emitter: &mut Emitter) -> Option<PipelineReport> {
+    /// Return the final owner-unknown admission count alongside the report so
+    /// the managed manifest cannot mistake it for proven target traffic.
+    pub fn finish_packet_capture(
+        &mut self,
+        emitter: &mut Emitter,
+    ) -> Option<(PipelineReport, u64)> {
         #[cfg(all(feature = "etw", windows))]
         {
             let lease = self.packet_capture.take()?;
@@ -337,6 +348,8 @@ impl ProcessReleaseWatch {
                 .handle
                 .join()
                 .expect("the packet pipeline did not panic");
+            let mut filter_cursor = lease.filter_cursor;
+            FilterNarration::emit_filter_observations(&lease.live, &mut filter_cursor, emitter);
             self.release_timings.push(ReleasePhaseTiming {
                 phase: "packet-pipeline-join",
                 elapsed_us: elapsed_us(started),
@@ -351,13 +364,18 @@ impl ProcessReleaseWatch {
             }
             emit_stream_reports(&lease.stream_reports, emitter);
             emit_ring_report(&lease.ring_evicted, emitter);
+            emit_source_stats_unavailable(&report, &lease.live, emitter);
+            emit_pipeline_diagnostics(&lease.live, emitter);
+            emit_packet_trace(&lease.live, emitter);
+            emit_owner_trace(lease.owner_trace.as_deref(), emitter);
             emitter.summary(&build_summary(
                 lease.acquired,
                 &lease.session,
                 &report.stats,
                 Some(&lease.gate),
+                !report.sink_failures.is_empty(),
             ));
-            Some(report)
+            Some((report, lease.gate.scope_unresolved_admitted()))
         }
         #[cfg(not(all(feature = "etw", windows)))]
         {
@@ -687,7 +705,7 @@ fn capture_prerecorded(
                 ARMED_AT.as_nanos() + timeout.as_nanos() as i64,
             ));
         }
-        let summary = build_summary(false, &session, &CaptureStats::default(), None);
+        let summary = build_summary(false, &session, &CaptureStats::default(), None, false);
         emitter.summary(&summary);
         let mut outcome = CaptureOutcome::bare(Exit::FAILURE);
         outcome.stop_reason = session.stop_reason();
@@ -717,7 +735,7 @@ fn capture_prerecorded(
     // socket-table set the inner attributor holds. Offline this is the scripted
     // set unchanged (those endpoints carry no owner and are kept); live it is
     // the profiled subset.
-    let mut narration = FilterNarration::new(components.stamper.clone());
+    let mut narration = FilterNarration::new(components.stamper.clone(), None, None);
     narration.announce_watching(emitter);
     narration.poll(emitter);
 
@@ -804,7 +822,13 @@ fn capture_prerecorded(
     }
     session.finalize();
 
-    let summary = build_summary(true, &session, &report.stats, Some(&gate_handle));
+    let summary = build_summary(
+        true,
+        &session,
+        &report.stats,
+        Some(&gate_handle),
+        !report.sink_failures.is_empty(),
+    );
     emitter.summary(&summary);
 
     // An unrecoverable sink failure ended the run; the output may be partial
@@ -867,14 +891,23 @@ fn spawn_pipeline(
         .take()
         .expect("the stamper is taken exactly once");
 
-    // The managed writer may briefly hold one packet while ETW catches up.
-    // Npcap's 65,535-byte snap length, 511 queued packets, and one writer-held
-    // head bound pending payload storage below 32 MiB, with drop-oldest counts.
-    let pipeline_config = if config.shutdown_scope.is_empty() {
+    // Managed capture reserves 258 maximum-sized packet payloads for the
+    // deferred lane, ready head, and writer head. The shared queue may hold
+    // 33,423,618 more payload bytes, so all pending payload stays within
+    // 48 MiB at Npcap's 65,535-byte snap length, even at its 1,024-packet cap.
+    let ordinary_broad = config.scope == CaptureScope::Target && config.shutdown_scope.is_empty();
+    let pipeline_config = if ordinary_broad {
+        // Broad driver admission includes unrelated machine traffic until the
+        // process gate runs. Bound that queue independently of packet count.
+        PipelineConfig {
+            capacity: 4_096,
+            ..PipelineConfig::default()
+        }
+    } else if config.shutdown_scope.is_empty() {
         PipelineConfig::default()
     } else {
         PipelineConfig {
-            capacity: 511,
+            capacity: 1_024,
             ..PipelineConfig::default()
         }
     };
@@ -883,6 +916,22 @@ fn spawn_pipeline(
         Box::new(stamper),
         pipeline_config,
     )?;
+    // Internal, exact-port packet-path diagnosis is off in ordinary sessions.
+    // The bounded trace stores frame digests and decisions, never payloads.
+    if let Some(port) = std::env::var("FRAGCAP_PACKET_TRACE_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+    {
+        pipeline.enable_packet_trace(port);
+    }
+    if !config.shutdown_scope.is_empty() {
+        pipeline.set_pending_payload_budget(33_423_618);
+    }
+    if ordinary_broad {
+        pipeline.set_pending_payload_budget(67_108_864);
+        pipeline.set_filter_admission_mode(fragcap::FilterAdmissionMode::BroadIp);
+    }
     components.configure_pipeline_filters(&mut pipeline);
     #[cfg(all(windows, feature = "direct-route"))]
     if let Some(context) = components.inspection_context.clone() {
@@ -934,6 +983,130 @@ fn emit_stream_reports(reports: &[assemble::StreamReports], emitter: &mut Emitte
             ));
         }
     }
+}
+
+/// Report missing final source statistics against the selected source inventory.
+/// A missing row never means the driver measured zero loss.
+#[cfg(all(feature = "etw", windows))]
+fn emit_source_stats_unavailable(report: &PipelineReport, live: &LiveStats, emitter: &mut Emitter) {
+    let interfaces: Vec<String> = live
+        .selected_sources()
+        .into_iter()
+        .filter(|id| report.stats.source_for(*id).is_none())
+        .map(|id| id.to_string())
+        .collect();
+    if interfaces.is_empty() {
+        return;
+    }
+    let errors = live
+        .source_stats_failures()
+        .into_iter()
+        .map(|failure| (failure.interface.to_string(), failure.detail))
+        .collect();
+    emitter.event(&Event::SourceStatsUnavailable {
+        interfaces: interfaces.clone(),
+        errors,
+    });
+    emitter.warn(&format!(
+        "capture source packet-loss statistics unavailable for {}; zero driver loss cannot be inferred",
+        interfaces.join(", ")
+    ));
+}
+
+#[cfg(all(feature = "etw", windows))]
+fn emit_pipeline_diagnostics(live: &LiveStats, emitter: &mut Emitter) {
+    emitter.event(&Event::CapturePipelineDiagnostics {
+        queue: live.queue_snapshot(),
+        stages: live.stage_timing(),
+    });
+}
+
+#[cfg(all(feature = "etw", windows))]
+fn emit_packet_trace(live: &LiveStats, emitter: &mut Emitter) {
+    let Some(snapshot) = live.packet_trace() else {
+        return;
+    };
+    let retained = snapshot.records.len();
+    for record in snapshot.records {
+        emitter.event(&Event::CapturePacketTrace { record });
+    }
+    emitter.event(&Event::CapturePacketTraceSummary {
+        retained,
+        omitted: snapshot.omitted,
+    });
+}
+
+#[cfg(all(feature = "etw", windows))]
+fn emit_owner_trace(trace: Option<&fragcap::attr::OwnerTrace>, emitter: &mut Emitter) {
+    let Some(trace) = trace else {
+        return;
+    };
+    let read = trace.read();
+    for refresh in &read.refreshes {
+        emitter.event(&Event::CaptureOwnerRefresh {
+            port: read.port,
+            taken_at_ns: refresh.taken_at.as_nanos(),
+            live_rows: refresh.live_rows.len(),
+            retained_rows: refresh.retained_rows.len(),
+            live_omitted: refresh.live_omitted,
+            retained_omitted: refresh.retained_omitted,
+        });
+        for row in &refresh.live_rows {
+            emitter.event(&Event::CaptureOwnerRow {
+                taken_at_ns: refresh.taken_at.as_nanos(),
+                source: "live",
+                row: *row,
+            });
+        }
+        for row in &refresh.retained_rows {
+            emitter.event(&Event::CaptureOwnerRow {
+                taken_at_ns: refresh.taken_at.as_nanos(),
+                source: "retained",
+                row: *row,
+            });
+        }
+    }
+    for record in &read.tcp_states {
+        emitter.event(&Event::CaptureOwnerTcpState { record: *record });
+    }
+    for record in &read.resolutions {
+        emitter.event(&Event::CaptureOwnerResolution { record: *record });
+    }
+    emitter.event(&Event::CaptureOwnerTraceSummary {
+        port: read.port,
+        refreshes: read.refreshes.len(),
+        refresh_omitted: read.refresh_omitted,
+        resolutions: read.resolutions.len(),
+        resolution_omitted: read.resolution_omitted,
+        tcp_states: read.tcp_states.len(),
+        tcp_states_omitted: read.tcp_states_omitted,
+    });
+}
+
+/// Mark only the ordinary Capture shutdown boundaries. These events are
+/// sparse, so they remain useful when the product is stopped before its final
+/// summary and add no work to packet handling.
+#[cfg(all(feature = "etw", windows))]
+fn emit_capture_shutdown_phase(
+    emitter: &mut Emitter,
+    return_started: std::time::Instant,
+    phase: &'static str,
+) {
+    emit_capture_shutdown_control_phase(emitter, return_started, phase, None);
+}
+
+#[cfg(all(feature = "etw", windows))]
+fn emit_capture_shutdown_control_phase(
+    emitter: &mut Emitter,
+    return_started: std::time::Instant,
+    phase: &'static str,
+    code: Option<u32>,
+) {
+    emitter.event(&Event::CaptureShutdownPhase {
+        phase,
+        elapsed_us: u64::try_from(return_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        code,
+    });
 }
 
 /// Surface the ring sink's eviction count after the run, so a ring capture that
@@ -1143,6 +1316,11 @@ fn capture_live(
     let inspection_context = components.inspection_context.clone();
     if let Some(watcher) = components.watcher.as_ref() {
         process_evidence.watcher_report = Some(watcher.report());
+        if let Some(code) = watcher.network_enable_error_code() {
+            emitter.warn(&format!(
+                "network event owner proof unavailable (Windows error {code}); capture continues with counted unresolved ownership"
+            ));
+        }
     }
     if let Some(context) = &inspection_context {
         context.record_live_process_evidence(process_evidence);
@@ -1212,7 +1390,7 @@ fn capture_live(
     #[cfg(not(all(windows, feature = "direct-route")))]
     let direct_original_proof = false;
     let (gate, gate_handle) = if config.shutdown_scope.is_empty() {
-        SessionGate::new(&config.session_config(), tee_tx)
+        SessionGate::new_capture_with_pending(&config.session_config(), tee_tx)
     } else {
         SessionGate::new_managed_scoped_with_direct_original(
             &config.session_config(),
@@ -1223,6 +1401,8 @@ fn capture_live(
         )
     };
     let stamper_reader = components.stamper.clone();
+    let refresh_schedule = components.refresh_schedule.clone();
+    let owner_trace = components.owner_trace.clone();
     let (handle, stop, stream_reports, ring_evicted, live) =
         spawn_pipeline(config, &mut components, gate)?;
     let mut platform_dispatch = PlatformDispatchGate::default();
@@ -1394,13 +1574,25 @@ fn capture_live(
                 let _ = components.watcher.take();
                 let report: PipelineReport =
                     handle.join().expect("the pipeline thread did not panic");
+                let mut filter_cursor = 0;
+                FilterNarration::emit_filter_observations(&live, &mut filter_cursor, emitter);
                 emit_stream_reports(&stream_reports, emitter);
                 emit_ring_report(&ring_evicted, emitter);
+                emit_source_stats_unavailable(&report, &live, emitter);
+                emit_pipeline_diagnostics(&live, emitter);
+                emit_packet_trace(&live, emitter);
+                emit_owner_trace(owner_trace.as_deref(), emitter);
                 if matches!(request, fragcap::managed_launch::ManagedLaunch::Platform(_)) {
                     session.on_platform_start_failure();
                 }
                 session.finalize();
-                let summary = build_summary(false, &session, &report.stats, Some(&gate_handle));
+                let summary = build_summary(
+                    false,
+                    &session,
+                    &report.stats,
+                    Some(&gate_handle),
+                    !report.sink_failures.is_empty(),
+                );
                 emitter.summary(&summary);
                 if let Some(timing) = timing {
                     timing.acquisition_elapsed = Some(acquisition_elapsed);
@@ -1532,8 +1724,14 @@ fn capture_live(
                 .unwrap()
                 .join()
                 .expect("the pipeline thread did not panic");
+            let mut filter_cursor = 0;
+            FilterNarration::emit_filter_observations(&live, &mut filter_cursor, emitter);
             emit_stream_reports(&stream_reports, emitter);
             emit_ring_report(&ring_evicted, emitter);
+            emit_source_stats_unavailable(&report, &live, emitter);
+            emit_pipeline_diagnostics(&live, emitter);
+            emit_packet_trace(&live, emitter);
+            emit_owner_trace(owner_trace.as_deref(), emitter);
             Some(report)
         };
         // Fire the acquisition timeout, if set and the session is still watching,
@@ -1558,6 +1756,9 @@ fn capture_live(
                 .as_ref()
                 .map_or(&provisional_stats, |report| &report.stats),
             Some(&gate_handle),
+            report
+                .as_ref()
+                .is_some_and(|report| !report.sink_failures.is_empty()),
         );
         if !managed_route {
             emitter.summary(&summary);
@@ -1591,6 +1792,9 @@ fn capture_live(
                     publisher,
                     stream_reports,
                     ring_evicted,
+                    live: live.clone(),
+                    filter_cursor: 0,
+                    owner_trace: owner_trace.clone(),
                 });
                 if let Some(capture) = &watch.packet_capture {
                     publish_managed_bindings(
@@ -1656,7 +1860,9 @@ fn capture_live(
     // endpoints owned by profiled processes (slice 015), not the full
     // socket-table set the inner attributor holds. Read through the retained
     // reader, since the stamper itself is now inside the pipeline.
-    let mut narration = FilterNarration::new(stamper_reader.clone());
+    let mut narration =
+        FilterNarration::new(stamper_reader.clone(), Some(live.clone()), refresh_schedule);
+    narration.begin_refresh_trace(emitter);
     narration.announce_watching(emitter);
     narration.poll(emitter);
 
@@ -1697,6 +1903,7 @@ fn capture_live(
     // live status display, including the non-terminal heartbeat, is
     // suppressed entirely for it.
     let mut display = LiveStatusDisplay::new(std::time::Instant::now(), sink_failure_is_clean);
+    let mut network_pump = NetworkPumpState::new();
     drive_live(
         &merged_rx,
         &mut session,
@@ -1718,6 +1925,9 @@ fn capture_live(
         process_evidence,
         inspection_context.as_ref(),
         components.watcher.as_ref(),
+        components.network_events.as_ref(),
+        components.network_owner.as_ref(),
+        &mut network_pump,
         !config.shutdown_scope.is_empty(),
     );
     let observation_elapsed = observation_started.elapsed();
@@ -1737,13 +1947,46 @@ fn capture_live(
     let report = if managed_route {
         None
     } else {
+        // The output lane can still hold a closing packet for up to 250 ms
+        // after the session stops. Keep the independent ETW receiver and its
+        // fresh loss check moving until that lane finishes; joining the
+        // pipeline without pumping here strands exactly the final close tail.
+        if let (Some(events), Some(ledger), Some(watcher)) = (
+            components.network_events.as_ref(),
+            components.network_owner.as_ref(),
+            components.watcher.as_ref(),
+        ) {
+            while !handle.as_ref().expect("pipeline handle").is_finished() {
+                network_pump.poll(
+                    events,
+                    ledger,
+                    |loss| watcher.network_event_status(loss),
+                    || watcher.start_network_loss_query(),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            network_pump.poll(
+                events,
+                ledger,
+                |loss| watcher.network_event_status(loss),
+                || watcher.start_network_loss_query(),
+            );
+        }
+        emit_capture_shutdown_phase(emitter, return_started, "pipeline_join_start");
         let report: PipelineReport = handle
             .take()
             .unwrap()
             .join()
             .expect("the pipeline thread did not panic");
+        emit_capture_shutdown_phase(emitter, return_started, "pipeline_join_complete");
+        narration.poll(emitter);
+        narration.finish_refresh_trace(emitter);
         emit_stream_reports(&stream_reports, emitter);
         emit_ring_report(&ring_evicted, emitter);
+        emit_source_stats_unavailable(&report, &live, emitter);
+        emit_pipeline_diagnostics(&live, emitter);
+        emit_packet_trace(&live, emitter);
+        emit_owner_trace(owner_trace.as_deref(), emitter);
         Some(report)
     };
 
@@ -1752,7 +1995,9 @@ fn capture_live(
     // separate refresh thread to stop here.
 
     if !managed_route {
+        emit_capture_shutdown_phase(emitter, return_started, "packet_forward_join_start");
         let _ = packet_forward.take().unwrap().join();
+        emit_capture_shutdown_phase(emitter, return_started, "packet_forward_join_complete");
     }
     let process_release_watch = if !config.shutdown_scope.is_empty() {
         components.watcher.take().map(|watcher| {
@@ -1768,13 +2013,41 @@ fn capture_live(
         })
     } else {
         // Ordinary Capture ends its process watcher with the capture run.
+        emit_capture_shutdown_phase(emitter, return_started, "watcher_stop_start");
+        let mut final_network_status = None;
         if let Some(watcher) = components.watcher.take() {
-            process_evidence.unparseable_events = watcher.unparsed_events();
-            process_evidence.watcher_report = Some(watcher.report());
-            process_evidence.rundown_ignored = watcher.rundown_ignored();
+            let (report, timing, status) =
+                watcher.stop_with_network_control_phases(|phase, code| {
+                    emit_capture_shutdown_control_phase(emitter, return_started, phase, code);
+                });
+            final_network_status = status;
+            process_evidence.unparseable_events = timing.final_unparsed_events;
+            process_evidence.watcher_report = Some(report);
+            process_evidence.rundown_ignored = timing.final_rundown_ignored;
+            process_evidence.watcher_ended |= !timing.complete;
         }
+        emit_capture_shutdown_phase(emitter, return_started, "watcher_stop_complete");
+        emit_capture_shutdown_phase(emitter, return_started, "event_forward_join_start");
         let _ = event_forward.join();
+        emit_capture_shutdown_phase(emitter, return_started, "event_forward_join_complete");
         drain_queued_process_evidence(&merged_rx, process_evidence);
+        if let (Some(events), Some(ledger)) = (
+            components.network_events.as_ref(),
+            components.network_owner.as_ref(),
+        ) {
+            let mut owner = ledger.lock().expect("network owner ledger");
+            // STOP and consumer join have ended delivery. Drain the finite
+            // receiver before reporting its final network-event counts.
+            for event in events.try_iter() {
+                owner.observe(event);
+            }
+            let counts = owner.counts();
+            drop(owner);
+            emitter.event(&Event::CaptureNetworkOwnerSummary {
+                counts,
+                final_status: final_network_status,
+            });
+        }
         None
     };
 
@@ -1791,6 +2064,9 @@ fn capture_live(
             .as_ref()
             .map_or(&provisional_stats, |report| &report.stats),
         Some(&gate_handle),
+        report
+            .as_ref()
+            .is_some_and(|report| !report.sink_failures.is_empty()),
     );
     if !managed_route {
         emitter.summary(&summary);
@@ -1808,6 +2084,9 @@ fn capture_live(
                 publisher,
                 stream_reports,
                 ring_evicted,
+                live: live.clone(),
+                filter_cursor: narration.filter_cursor,
+                owner_trace,
             });
         } else {
             stop.stop();
@@ -1820,7 +2099,7 @@ fn capture_live(
     process_evidence.stop_reason = summary
         .stop_reason
         .map(|reason| format!("{reason:?}").to_ascii_lowercase());
-    process_evidence.watcher_ended = summary.stop_reason == Some(StopReason::ProcessWatcherLost);
+    process_evidence.watcher_ended |= summary.stop_reason == Some(StopReason::ProcessWatcherLost);
     let outcome = CaptureOutcome {
         exit: final_exit(
             report
@@ -1845,6 +2124,115 @@ fn capture_live(
         timing.record_outcome(&outcome);
     }
     Ok(outcome)
+}
+
+/// Finite ETW network-event diagnostics shared by the active driver and its
+/// packet drain. These events do not prove ownership of individual packets.
+#[cfg(all(feature = "etw", windows))]
+struct NetworkPumpState {
+    parse_seen: u64,
+    queue_seen: u64,
+    disconnect_verified: u64,
+    disconnect_pending: u64,
+    disconnect_seen_at: Instant,
+    query_at: Instant,
+    pending_query: Option<Receiver<Option<fragcap::attr::ProviderLossStatus>>>,
+    query_generation: u64,
+}
+
+#[cfg(all(feature = "etw", windows))]
+impl NetworkPumpState {
+    fn new() -> Self {
+        Self {
+            parse_seen: 0,
+            queue_seen: 0,
+            disconnect_verified: 0,
+            disconnect_pending: 0,
+            disconnect_seen_at: Instant::now(),
+            query_at: Instant::now() - Duration::from_millis(20),
+            pending_query: None,
+            query_generation: 0,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        events: &Receiver<NetworkEvent>,
+        ledger: &Arc<std::sync::Mutex<NetworkOwnerLedger>>,
+        status: impl FnOnce(
+            Option<fragcap::attr::ProviderLossStatus>,
+        ) -> Option<fragcap::attr::NetworkEventStatus>,
+        start_query: impl FnOnce() -> Option<Receiver<Option<fragcap::attr::ProviderLossStatus>>>,
+    ) {
+        let mut drained = false;
+        for _ in 0..512 {
+            match events.try_recv() {
+                Ok(event) => ledger.lock().expect("network owner ledger").observe(event),
+                Err(_) => {
+                    drained = true;
+                    break;
+                }
+            }
+        }
+        let disconnected = ledger
+            .lock()
+            .expect("network owner ledger")
+            .counts()
+            .disconnected;
+        if disconnected > self.disconnect_pending {
+            self.disconnect_pending = disconnected;
+            self.disconnect_seen_at = Instant::now();
+        }
+        let query_result =
+            self.pending_query
+                .as_ref()
+                .and_then(|pending| match pending.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                });
+        if query_result.is_some() {
+            self.pending_query = None;
+        }
+        // A query requested before a later disconnect cannot certify the
+        // later connection generation, even if Windows returns afterward.
+        let current_result = query_result.filter(|_| self.query_generation == disconnected);
+        if let Some(status) = status(current_result.flatten()) {
+            let mut owner = ledger.lock().expect("network owner ledger");
+            owner.report_decode_failures(status.parse_failed.saturating_sub(self.parse_seen));
+            owner.report_queue_omissions(status.queue_omitted.saturating_sub(self.queue_seen));
+            self.parse_seen = status.parse_failed;
+            self.queue_seen = status.queue_omitted;
+            if current_result.is_some() {
+                match status.provider_loss {
+                    Some(loss) => {
+                        owner.record_provider_counters(
+                            Some((loss.events_lost, loss.buffers_lost)),
+                            loss.as_of,
+                        );
+                        self.disconnect_verified = disconnected;
+                    }
+                    None => owner.record_provider_counters(None, Timestamp::from_nanos(0)),
+                }
+            }
+        }
+        if drained
+            && self.pending_query.is_none()
+            && disconnected > self.disconnect_verified
+            && self.disconnect_seen_at.elapsed() >= Duration::from_millis(5)
+            && self.query_at.elapsed() >= Duration::from_millis(20)
+        {
+            self.query_at = Instant::now();
+            self.query_generation = disconnected;
+            self.pending_query = start_query();
+            if self.pending_query.is_none() {
+                ledger
+                    .lock()
+                    .expect("network owner ledger")
+                    .record_provider_counters(None, Timestamp::from_nanos(0));
+            }
+        }
+    }
 }
 
 /// The live driver loop over the merged channel.
@@ -1876,8 +2264,18 @@ fn drive_live(
     process_evidence: &mut CaptureProcessEvidence,
     inspection_context: Option<&fragcap::deep_capture::NativeObservationContext>,
     watcher: Option<&fragcap::EtwWatcher>,
+    network_events: Option<&Receiver<NetworkEvent>>,
+    network_owner: Option<&Arc<std::sync::Mutex<NetworkOwnerLedger>>>,
+    network_pump: &mut NetworkPumpState,
     managed_route: bool,
 ) {
+    // Network events arrive on their own channel, not the merged packet and
+    // process channel. Keep diagnostics current without blocking capture.
+    let receive_tick = if network_events.is_some() {
+        tick.min(std::time::Duration::from_millis(10))
+    } else {
+        tick
+    };
     loop {
         let now = std::time::Instant::now();
         let progress_before = emitter.progress_written();
@@ -1887,7 +2285,7 @@ fn drive_live(
         // before it opens its first socket, and a narrator driven only by packet
         // arrivals would miss the transition it exists to report.
         narration.poll(emitter);
-        match rx.recv_timeout(tick) {
+        match rx.recv_timeout(receive_tick) {
             Ok(DriverMsg::Packet(len, _ts)) => {
                 session.on_packet(len);
             }
@@ -1921,6 +2319,18 @@ fn drive_live(
             // Both forwarders ended: the pipeline is done and the watcher is
             // gone. Nothing more can arrive.
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if let (Some(events), Some(ledger), Some(watcher)) =
+            (network_events, network_owner, watcher)
+        {
+            // Drain bounded diagnostic evidence. A provider query reports
+            // ETW loss, but cannot establish packet-level owner proof.
+            network_pump.poll(
+                events,
+                ledger,
+                |loss| watcher.network_event_status(loss),
+                || watcher.start_network_loss_query(),
+            );
         }
         if let Some(watcher) = watcher {
             let report = watcher.report();
@@ -2134,7 +2544,7 @@ impl LiveStatusDisplay {
                 } else if self.heartbeat.due(now) {
                     emitter.progress(&live_status::heartbeat::render_heartbeat(
                         snapshot.elapsed,
-                        snapshot.written_packets,
+                        snapshot.admitted_packets,
                     ));
                     self.heartbeat.note_progress(now);
                 }
@@ -2194,8 +2604,8 @@ fn build_live_snapshot(
     live_status::LiveStatusSnapshot {
         elapsed,
         process,
-        written_packets: gate_handle.admitted(),
-        written_bytes: gate_handle.admitted_bytes(),
+        admitted_packets: gate_handle.admitted(),
+        admitted_bytes: gate_handle.admitted_bytes(),
         byte_bound,
         packet_bound,
         active_endpoints,
@@ -2204,6 +2614,7 @@ fn build_live_snapshot(
         out_of_window_discarded: gate_handle.out_of_window_discarded(),
         scope_discarded: gate_handle.scope_discarded(),
         scope_unresolved_discarded: gate_handle.scope_unresolved_discarded(),
+        scope_unresolved_admitted: gate_handle.scope_unresolved_admitted(),
         direction_discarded: gate_handle.direction_discarded(),
         direction_unknown_discarded: gate_handle.direction_unknown_discarded(),
         buffer_dropped: live.buffer_dropped(),
@@ -2219,8 +2630,8 @@ fn build_live_snapshot(
 fn capture_progress_event(snapshot: &live_status::LiveStatusSnapshot) -> Event {
     Event::CaptureProgress {
         elapsed_secs: snapshot.elapsed.as_secs(),
-        packets: snapshot.written_packets,
-        bytes: snapshot.written_bytes,
+        admitted_packets: snapshot.admitted_packets,
+        admitted_bytes: snapshot.admitted_bytes,
         active_endpoints: snapshot.active_endpoints,
         watching_discarded: snapshot.watch_discarded,
         discarded_out_of_window: snapshot.out_of_window_discarded,
@@ -2228,6 +2639,7 @@ fn capture_progress_event(snapshot: &live_status::LiveStatusSnapshot) -> Event {
         sink_dropped: snapshot.sink_dropped,
         scope_discarded: snapshot.scope_discarded,
         scope_unresolved_discarded: snapshot.scope_unresolved_discarded,
+        scope_unresolved_admitted: snapshot.scope_unresolved_admitted,
         direction_discarded: snapshot.direction_discarded,
         direction_unknown_discarded: snapshot.direction_unknown_discarded,
     }
@@ -2485,31 +2897,32 @@ fn zero_volume_bound(config: &EffectiveConfig) -> bool {
     config.max_packets == Some(0) || config.max_bytes == Some(0)
 }
 
-/// Reports the kernel filter narrowing, from the transition rather than from a
-/// sample.
+/// Reports attribution endpoint-set changes separately from acknowledged driver
+/// filter installations. A set of known endpoints alone cannot prove that a
+/// driver filter narrowed; a newly opened short flow may never reach userspace.
 ///
-/// Both capture paths used to read `active_endpoints().len()` once, at
-/// acquisition, and print `filter narrowed to N endpoint(s)`. Three things were
-/// wrong with that and issue #185 records all three. The wording inverts the
-/// meaning: zero endpoints means *no* narrowing has happened and fragcap is
-/// still capturing everything, which reads as though the run gave up. The sample
-/// is taken at the one instant where zero is close to guaranteed, because on a
-/// `--launch` run acquisition happens when the process starts, many seconds
-/// before the title touches the network. And it is never updated, so the
-/// transition that actually matters, capture ceasing to be machine-wide, is
-/// invisible; on the run that prompted the issue the filter narrowed at t+22.5s
-/// and the terminal's last line described a moment sixteen minutes stale.
+/// The original count-based narration was sampled once at acquisition and could
+/// become stale. A later version sampled continuously but still called the
+/// attribution endpoint count `filter.narrowed`; that did not prove an install.
+/// S217 keeps the count as `filter.endpoint_set` and reports driver admission
+/// only from the source's confirmed initial program or an install acknowledgement.
 /// How often the narrator samples the endpoint set. Slow enough to cost nothing
 /// on the packet path, fast enough that the transition reads as immediate.
 const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct FilterNarration {
     stamper: Option<fragcap::RoleStampingAttributor>,
-    /// The last count reported, so only transitions are announced.
+    live: Option<LiveStats>,
+    refresh_schedule: Option<Arc<fragcap::attr::RefreshSchedule>>,
+    refresh_omitted: u64,
+    refresh_overflowed: u64,
+    refresh_contended: u64,
+    refresh_contention_recovered: u64,
+    refresh_duplicates_suppressed: u64,
+    filter_cursor: usize,
+    /// The last observed endpoint count, so only set transitions are announced.
     last: usize,
-    /// Whether the first narrowing has been announced in human output. Later
-    /// changes go to the structured stream only, so a busy target does not
-    /// produce a line per socket.
+    /// Whether the first endpoint observation has been announced in human output.
     announced: bool,
     /// When the endpoint set was last sampled.
     ///
@@ -2530,9 +2943,21 @@ struct FilterNarration {
 }
 
 impl FilterNarration {
-    fn new(stamper: Option<fragcap::RoleStampingAttributor>) -> Self {
+    fn new(
+        stamper: Option<fragcap::RoleStampingAttributor>,
+        live: Option<LiveStats>,
+        refresh_schedule: Option<Arc<fragcap::attr::RefreshSchedule>>,
+    ) -> Self {
         FilterNarration {
             stamper,
+            live,
+            refresh_schedule,
+            refresh_omitted: 0,
+            refresh_overflowed: 0,
+            refresh_contended: 0,
+            refresh_contention_recovered: 0,
+            refresh_duplicates_suppressed: 0,
+            filter_cursor: 0,
             last: 0,
             announced: false,
             target: None,
@@ -2552,6 +2977,120 @@ impl FilterNarration {
         ));
     }
 
+    fn emit_filter_observation(observation: &fragcap::FilterObservation, emitter: &mut Emitter) {
+        let interface = observation.interface.to_string();
+        if observation.installed {
+            emitter.event(&Event::FilterEffective {
+                interface: interface.clone(),
+                generation: observation.generation,
+                expression: observation.expression.clone(),
+                installed: true,
+                observed_unix_ns: observation.observed_unix_ns,
+            });
+            if observation.expression == "ip or ip6" {
+                emitter.progress(&format!(
+                    "driver admission on {interface}: all IP traffic (generation {})",
+                    observation.generation
+                ));
+            } else if !observation.expression.is_empty() {
+                // Every maintenance program is built from sorted endpoint
+                // clauses joined by ` or `. Use the actual installed
+                // expression, not a later socket-table sample.
+                let endpoints = observation.expression.split(" or ").count();
+                emitter.event(&Event::FilterNarrowed { endpoints });
+                emitter.progress(&format!(
+                    "driver admission on {interface}: {endpoints} installed endpoint clause(s) (generation {})",
+                    observation.generation
+                ));
+            }
+        } else {
+            emitter.event(&Event::FilterUpdateRejected {
+                interface: interface.clone(),
+                current_generation: observation.generation,
+                attempted_expression: observation.expression.clone(),
+                observed_unix_ns: observation.observed_unix_ns,
+            });
+            emitter.progress(&format!(
+                "driver filter update rejected on {interface}; generation {} remains effective",
+                observation.generation
+            ));
+        }
+    }
+
+    fn emit_filter_observations(live: &LiveStats, cursor: &mut usize, emitter: &mut Emitter) {
+        let (next, observations, omitted) = live.filter_observations_since(*cursor);
+        *cursor = next;
+        if omitted != 0 {
+            emitter.event(&Event::FilterObservationOmitted { count: omitted });
+            emitter.warn(&format!(
+                "{omitted} driver filter observation(s) were omitted from the bounded diagnostic history"
+            ));
+        }
+        for observation in observations {
+            Self::emit_filter_observation(&observation, emitter);
+        }
+    }
+
+    fn drain_refresh_trace(&mut self, emitter: &mut Emitter, final_read: bool) {
+        let Some(schedule) = self.refresh_schedule.as_ref() else {
+            return;
+        };
+        let trace = if final_read {
+            schedule.drain_trigger_trace()
+        } else {
+            schedule.drain_trigger_trace_live()
+        };
+        self.refresh_omitted = self.refresh_omitted.saturating_add(trace.omitted);
+        self.refresh_overflowed = self.refresh_overflowed.saturating_add(trace.overflowed);
+        self.refresh_contended = self.refresh_contended.saturating_add(trace.contended);
+        self.refresh_contention_recovered = self
+            .refresh_contention_recovered
+            .saturating_add(trace.contention_recovered);
+        self.refresh_duplicates_suppressed = self
+            .refresh_duplicates_suppressed
+            .saturating_add(trace.duplicates_suppressed);
+        for observation in trace.observations {
+            emitter.event(&Event::CaptureRefreshTrigger {
+                proto: match observation.flow.proto {
+                    fragcap::Proto::Tcp => "tcp",
+                    fragcap::Proto::Udp => "udp",
+                }
+                .to_string(),
+                local: observation.flow.local.to_string(),
+                remote: observation.flow.remote.to_string(),
+                request_unix_ns: observation.requested_at.as_nanos(),
+                accepted: observation.accepted,
+            });
+        }
+    }
+
+    fn begin_refresh_trace(&mut self, emitter: &mut Emitter) {
+        if self.refresh_schedule.is_some() {
+            // The trace was armed before packet threads started. Resetting it
+            // here would race their nonblocking diagnostic writes and make an
+            // otherwise complete native timing witness report contention.
+            self.refresh_omitted = 0;
+            self.refresh_overflowed = 0;
+            self.refresh_contended = 0;
+            self.refresh_contention_recovered = 0;
+            self.refresh_duplicates_suppressed = 0;
+            emitter.event(&Event::CaptureRefreshTraceReady);
+        }
+    }
+
+    fn finish_refresh_trace(&mut self, emitter: &mut Emitter) {
+        if self.refresh_schedule.is_some() {
+            self.drain_refresh_trace(emitter, true);
+            emitter.event(&Event::CaptureRefreshTriggerSummary {
+                omitted: self.refresh_omitted,
+                overflowed: self.refresh_overflowed,
+                contended: self.refresh_contended,
+                contention_recovered: self.refresh_contention_recovered,
+                duplicates_suppressed: self.refresh_duplicates_suppressed,
+            });
+        }
+    }
+
     /// Check for a transition and report one if it happened.
     ///
     /// Called from the driver loops on every packet and, on the live path, on
@@ -2560,11 +3099,13 @@ impl FilterNarration {
     /// socket, so a narrator driven only by packet arrivals would not notice the
     /// transition until traffic it was waiting for started flowing.
     fn poll(&mut self, emitter: &mut Emitter) {
-        let Some(stamper) = self.stamper.as_ref() else {
-            return;
-        };
+        if let Some(live) = self.live.as_ref() {
+            Self::emit_filter_observations(live, &mut self.filter_cursor, emitter);
+        }
         // Rate-limit the sample, not the transition. Reading the endpoint set is
-        // cheap but not free, and this runs on the packet path.
+        // cheap but not free. This control-loop poll also emits diagnostic
+        // refresh decisions while the run is active. Packet acquisition never
+        // waits on the trace reader: its writers use try_lock and fallback slots.
         let now = std::time::Instant::now();
         if let Some(last) = self.last_sampled {
             if now.duration_since(last) < SAMPLE_INTERVAL {
@@ -2572,19 +3113,24 @@ impl FilterNarration {
             }
         }
         self.last_sampled = Some(now);
-        let now = stamper.active_endpoints().len();
+        if self.refresh_schedule.is_some() {
+            self.drain_refresh_trace(emitter, false);
+        }
+        if self.stamper.is_none() {
+            return;
+        }
+        let now = self.stamper.as_ref().unwrap().active_endpoints().len();
         if now == self.last {
             return;
         }
         self.last = now;
-        // The structured stream gets every transition: a machine consumer wants
-        // the series, not one sample of zero (issue #185).
-        emitter.event(&Event::FilterNarrowed { endpoints: now });
+        // This is the observed attribution endpoint set, not driver admission.
+        emitter.event(&Event::FilterEndpointSet { endpoints: now });
         if now > 0 && !self.announced {
             self.announced = true;
             let what = self.target.as_deref().unwrap_or("the target");
             emitter.progress(&format!(
-                "now capturing {what} only ({now} connection(s) matched)"
+                "{now} {what} connection(s) observed; attribution controls retained output"
             ));
         }
     }
@@ -2595,14 +3141,11 @@ fn build_summary(
     session: &CaptureSession,
     stats: &CaptureStats,
     gate: Option<&GateHandle>,
+    sink_failed: bool,
 ) -> CompletionSummary {
-    // The gate is the authority for what was written and what was discarded by
-    // cause (slice 017): its admitted count is the packets on disk, and its
-    // watch-time and out-of-window tallies are the discards the summary reports.
-    // Sourcing these from the gate rather than the session is what makes the
-    // summary match the produced file. On the target-never-acquired path there is
-    // no gate (the pipeline never started), and the session's own counters, which
-    // are zero there, are used instead.
+    // The gate owns admission and discard causes. Its admission count is file
+    // retention only when every sink accepted the packets. The aggregate sink
+    // loss counter cannot identify which file missed a packet.
     let (
         retained,
         watching,
@@ -2648,7 +3191,7 @@ fn build_summary(
         acquired,
         stop_reason: session.stop_reason(),
         packets_captured: stats.packets_captured,
-        retained,
+        retained: (stats.sink_dropped == 0 && !sink_failed).then_some(retained),
         packets_attributed: stats.packets_attributed,
         packets_unattributed: stats.packets_unattributed,
         watching_discarded: watching,
@@ -2657,6 +3200,7 @@ fn build_summary(
         sink_dropped: stats.sink_dropped,
         scope_discarded: out_of_scope,
         scope_unresolved_discarded: scope_unresolved,
+        scope_unresolved_admitted: gate.map_or(0, |g| g.scope_unresolved_admitted()),
         direction_discarded,
         direction_unknown_discarded,
         written_by_image,
@@ -2666,8 +3210,8 @@ fn build_summary(
 #[cfg(test)]
 mod tests {
     use super::{
-        advance_live_deadline, final_exit, process_terminal_state, PlatformDispatchGate,
-        ReplayClock,
+        advance_live_deadline, build_summary, final_exit, process_terminal_state, FilterNarration,
+        PlatformDispatchGate, ReplayClock,
     };
     #[cfg(all(feature = "etw", windows))]
     use super::{drain_queued_process_evidence, forward_process_events, DriverMsg};
@@ -2677,6 +3221,275 @@ mod tests {
     use fragcap::ProcessEvent;
     use fragcap::{StageId, StopReason, Timestamp};
     use std::sync::Arc;
+
+    #[cfg(all(feature = "etw", windows))]
+    #[test]
+    fn network_pump_drains_queued_events_and_reports_provider_loss() {
+        use super::NetworkPumpState;
+        use fragcap::attr::network_owner::{EventKind, Ledger, LedgerBounds, NetworkEvent};
+        use fragcap::attr::{NetworkEventStatus, ProviderLossStatus};
+        use fragcap::core::{FlowKey, Proto};
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let target = FlowKey::new(
+            Proto::Tcp,
+            "127.0.0.1:42000".parse().unwrap(),
+            "127.0.0.1:65535".parse().unwrap(),
+        );
+        let ledger = Arc::new(Mutex::new(
+            Ledger::new(LedgerBounds {
+                max_epochs: 1024,
+                disconnect_window_nanos: 1_000_000,
+                history_nanos: 2_000_000_000,
+            })
+            .unwrap(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        for (kind, at) in [(EventKind::Connect, 21), (EventKind::Disconnect, 29)] {
+            tx.send(NetworkEvent {
+                kind,
+                flow: target,
+                pid: 7,
+                connection_id: None,
+                at: Timestamp::from_nanos(at),
+            })
+            .unwrap();
+        }
+        for port in 42001..=42511 {
+            tx.send(NetworkEvent {
+                kind: EventKind::Connect,
+                flow: FlowKey::new(
+                    Proto::Tcp,
+                    format!("127.0.0.1:{port}").parse().unwrap(),
+                    target.remote,
+                ),
+                pid: 8,
+                connection_id: None,
+                at: Timestamp::from_nanos(30),
+            })
+            .unwrap();
+        }
+        let mut pump = NetworkPumpState::new();
+        let status = |loss| {
+            Some(NetworkEventStatus {
+                provider_loss: loss,
+                parse_failed: 0,
+                queue_omitted: 0,
+                finalized: false,
+            })
+        };
+        pump.poll(&rx, &ledger, status, || {
+            panic!("a backlogged queue cannot start a loss query")
+        });
+        assert_eq!(ledger.lock().unwrap().counts().disconnected, 1);
+        assert_eq!(ledger.lock().unwrap().counts().observed, 512);
+        std::thread::sleep(Duration::from_millis(6));
+        let (query_tx, query_rx) = mpsc::sync_channel(1);
+        pump.poll(&rx, &ledger, status, || Some(query_rx));
+        assert_eq!(ledger.lock().unwrap().counts().observed, 513);
+        query_tx
+            .send(Some(ProviderLossStatus {
+                events_lost: 0,
+                buffers_lost: 0,
+                as_of: Timestamp::from_nanos(31),
+            }))
+            .unwrap();
+        pump.poll(&rx, &ledger, status, || {
+            panic!("completed query should be accepted before another starts")
+        });
+        let counts = ledger.lock().unwrap().counts();
+        assert_eq!(counts.provider_queries_verified, 1);
+        assert_eq!(counts.provider_lost, 0);
+        assert_eq!(counts.provider_buffers_lost, 0);
+    }
+
+    #[test]
+    fn final_summary_does_not_call_gate_admission_file_retention_after_sink_loss() {
+        use fragcap::core::{CapturedPacket, InterfaceId, Payload, RawPacket};
+        use fragcap::{
+            CaptureSession, CaptureStats, Profile, SessionConfig, SessionGate, WriteGate,
+        };
+
+        let profile = Profile::parse(r#"{"schema":1,"kind":"profile","fidelity":"verified","game":{"id":"synthetic","name":"Synthetic"},"stage":[{"role":"target","lifecycle":"session","terminal":true,"match":{"exe":"game.exe"}}]}"#).unwrap();
+        let session = CaptureSession::new(profile, SessionConfig::default());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (gate, handle) = SessionGate::new(&SessionConfig::default(), tx);
+        handle.open_from(Timestamp::from_nanos(0));
+        let packet = CapturedPacket::from_raw(
+            RawPacket::new(
+                Timestamp::from_nanos(10),
+                Payload::copy_from_slice(&[0; 64]),
+                64,
+            ),
+            InterfaceId::default(),
+        );
+        assert!(gate.admit(&packet));
+        let mut stats = CaptureStats {
+            packets_captured: 1,
+            sink_dropped: 1,
+            ..CaptureStats::default()
+        };
+        let lost = build_summary(true, &session, &stats, Some(&handle), false);
+        assert_eq!(lost.retained, None);
+        let mut text = String::new();
+        lost.render(&mut text);
+        assert!(text.lines().any(|line| {
+            line.trim_start().starts_with("retained") && line.ends_with("unavailable")
+        }));
+        assert_eq!(lost.sink_dropped, 1);
+
+        stats.sink_dropped = 0;
+        assert_eq!(
+            build_summary(true, &session, &stats, Some(&handle), false).retained,
+            Some(1)
+        );
+        assert_eq!(
+            build_summary(true, &session, &stats, Some(&handle), true).retained,
+            None,
+            "terminal sink failure can invalidate file retention without a counted packet drop"
+        );
+    }
+
+    #[test]
+    fn refresh_trace_ready_preserves_decisions_recorded_during_acquisition() {
+        use crate::emit::{Emitter, Format, Verbosity};
+        use fragcap::attr::RefreshSchedule;
+        use fragcap::core::{FlowKey, Proto};
+        use std::time::Duration;
+
+        let schedule = Arc::new(RefreshSchedule::new());
+        schedule.enable_trigger_trace();
+        let flow = FlowKey::new(
+            Proto::Tcp,
+            "127.0.0.1:40001".parse().unwrap(),
+            "127.0.0.1:5055".parse().unwrap(),
+        );
+        assert!(schedule.request_triggered_for(
+            Timestamp::from_nanos(42),
+            Duration::from_millis(200),
+            &flow,
+        ));
+
+        let mut output = Vec::new();
+        let mut emitter = Emitter::new(&mut output, Format::Json, Verbosity::Normal);
+        let mut narration = FilterNarration::new(None, None, Some(schedule));
+        narration.begin_refresh_trace(&mut emitter);
+        narration.finish_refresh_trace(&mut emitter);
+        drop(emitter);
+
+        let lines = String::from_utf8(output).unwrap();
+        assert_eq!(
+            lines
+                .matches("\"event\":\"capture.refresh_trigger\"")
+                .count(),
+            1
+        );
+        assert!(lines.contains("\"event\":\"capture.refresh_trace_ready\""));
+        assert!(lines.contains("\"contended\":0"));
+    }
+
+    #[test]
+    fn refresh_claim_is_emitted_during_capture_and_not_repeated_at_finish() {
+        use crate::emit::{Emitter, Format, Verbosity};
+        use fragcap::attr::RefreshSchedule;
+        use fragcap::core::{FlowKey, Proto};
+        use std::time::Duration;
+
+        let schedule = Arc::new(RefreshSchedule::new());
+        schedule.enable_trigger_trace();
+        let flow = FlowKey::new(
+            Proto::Tcp,
+            "127.0.0.1:40001".parse().unwrap(),
+            "127.0.0.1:5055".parse().unwrap(),
+        );
+        let mut narration = FilterNarration::new(None, None, Some(Arc::clone(&schedule)));
+        let mut live_output = Vec::new();
+        {
+            let mut emitter = Emitter::new(&mut live_output, Format::Json, Verbosity::Normal);
+            narration.begin_refresh_trace(&mut emitter);
+            narration.poll(&mut emitter);
+            assert!(schedule.request_triggered_for(
+                Timestamp::from_nanos(42),
+                Duration::from_millis(200),
+                &flow,
+            ));
+            narration.last_sampled = Some(std::time::Instant::now() - super::SAMPLE_INTERVAL);
+            narration.poll(&mut emitter);
+        }
+        let live = String::from_utf8(live_output).unwrap();
+        assert!(live.contains("\"event\":\"capture.refresh_trace_ready\""));
+        assert_eq!(
+            live.matches("\"event\":\"capture.refresh_trigger\"")
+                .count(),
+            1,
+            "an accepted claim must be visible before the session finishes"
+        );
+        assert!(!live.contains("\"event\":\"capture.refresh_trigger_summary\""));
+
+        let mut final_output = Vec::new();
+        let mut emitter = Emitter::new(&mut final_output, Format::Json, Verbosity::Normal);
+        narration.finish_refresh_trace(&mut emitter);
+        drop(emitter);
+        let final_events = String::from_utf8(final_output).unwrap();
+        assert!(!final_events.contains("\"event\":\"capture.refresh_trigger\""));
+        assert!(final_events.contains("\"event\":\"capture.refresh_trigger_summary\""));
+    }
+
+    #[test]
+    fn refresh_trace_events_are_absent_without_local_opt_in() {
+        use crate::emit::{Emitter, Format, Verbosity};
+
+        let mut output = Vec::new();
+        let mut emitter = Emitter::new(&mut output, Format::Json, Verbosity::Normal);
+        let mut narration = FilterNarration::new(None, None, None);
+        narration.begin_refresh_trace(&mut emitter);
+        narration.finish_refresh_trace(&mut emitter);
+        drop(emitter);
+
+        assert!(
+            output.is_empty(),
+            "ordinary runs must not emit diagnostic trace events"
+        );
+    }
+
+    #[test]
+    fn filter_narrowed_requires_confirmed_narrow_install() {
+        use crate::emit::{Emitter, Format, Verbosity};
+        use fragcap::{FilterObservation, InterfaceId};
+
+        let mut output = Vec::new();
+        let mut emitter = Emitter::new(&mut output, Format::Json, Verbosity::Normal);
+        for (generation, expression, installed) in [
+            (0, "ip or ip6", true),
+            (0, "(tcp and port 12345)", false),
+            (1, "(tcp and port 12345)", true),
+        ] {
+            FilterNarration::emit_filter_observation(
+                &FilterObservation {
+                    interface: InterfaceId::new(2),
+                    generation,
+                    expression: expression.to_string(),
+                    installed,
+                    observed_unix_ns: 42,
+                },
+                &mut emitter,
+            );
+        }
+        drop(emitter);
+        let lines = String::from_utf8(output).unwrap();
+        assert_eq!(lines.matches("\"event\":\"filter.effective\"").count(), 2);
+        assert_eq!(
+            lines
+                .matches("\"event\":\"filter.update_rejected\"")
+                .count(),
+            1
+        );
+        assert_eq!(lines.matches("\"event\":\"filter.narrowed\"").count(), 1);
+        assert!(lines.contains("\"attempted_expression\":\"(tcp and port 12345)\""));
+        assert!(lines.contains("\"observed_unix_ns\":42"));
+        assert!(lines.contains("\"interface\":\"if2\",\"generation\":1"));
+    }
 
     #[test]
     fn launch_packets_can_end_a_managed_session_before_client_acquisition() {
@@ -2785,6 +3598,9 @@ mod tests {
             publisher: fragcap::BindingPublisher::default(),
             stream_reports: Vec::new(),
             ring_evicted: None,
+            live: fragcap::LiveStats::default(),
+            filter_cursor: 0,
+            owner_trace: None,
         });
         assert!(!stop.is_stopped());
         drop(watch);
@@ -3541,8 +4357,8 @@ mod live_status_display_tests {
         LiveStatusSnapshot {
             elapsed: Duration::from_secs(1),
             process: None,
-            written_packets: 1,
-            written_bytes: 2,
+            admitted_packets: 1,
+            admitted_bytes: 2,
             byte_bound: None,
             packet_bound: None,
             active_endpoints: 0,
@@ -3551,6 +4367,7 @@ mod live_status_display_tests {
             out_of_window_discarded: 0,
             scope_discarded: 0,
             scope_unresolved_discarded: 0,
+            scope_unresolved_admitted: 0,
             direction_discarded: 0,
             direction_unknown_discarded: 0,
             buffer_dropped: 0,
@@ -3585,6 +4402,26 @@ mod live_status_display_tests {
             !text.contains("still capturing"),
             "no heartbeat in json mode"
         );
+    }
+
+    #[test]
+    fn live_progress_labels_gate_admission_when_a_sink_has_lost_a_packet() {
+        let mut live = snapshot();
+        live.admitted_packets = 5;
+        live.admitted_bytes = 500;
+        live.sink_dropped = 1;
+        let (human, _) = live_status::render_status(&live, false, None);
+        assert!(human.contains("admitted"));
+        assert!(human.contains("5 pkts, 500 bytes"));
+        assert!(!human.contains("written"));
+        let heartbeat =
+            live_status::heartbeat::render_heartbeat(live.elapsed, live.admitted_packets);
+        assert!(heartbeat.contains("5 packets admitted"));
+        let json = capture_progress_event(&live).render(std::time::UNIX_EPOCH);
+        assert!(json.contains("\"admitted_packets\":5"));
+        assert!(json.contains("\"admitted_bytes\":500"));
+        assert!(json.contains("\"sink_dropped\":1"));
+        assert!(!json.contains("\"packets\":5"));
     }
 
     #[test]
@@ -3650,7 +4487,7 @@ mod live_status_display_tests {
         // Ordinary progress lines interleave with ticks, exactly as
         // `drive_live`'s loop calls `emitter.progress` (via `apply_event` or
         // `narration.poll`) before each `display.tick` call.
-        emitter.progress("stage matched: target pid 44460 AngelLegion.exe");
+        emitter.progress("stage matched: target pid 44460 sample_client.exe");
         display.tick(&mut emitter, &snapshot(), start);
 
         // No further progress line for a long stretch: the heartbeat must

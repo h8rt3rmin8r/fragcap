@@ -46,8 +46,9 @@ const HOLDER_ROWS: usize = 5;
 pub struct LiveStatusSnapshot {
     pub elapsed: Duration,
     pub process: Option<BoundProcess>,
-    pub written_packets: u64,
-    pub written_bytes: u64,
+    /// Gate admissions, before sink writes. A live tick cannot prove file retention.
+    pub admitted_packets: u64,
+    pub admitted_bytes: u64,
     pub byte_bound: Option<u64>,
     pub packet_bound: Option<u64>,
     pub active_endpoints: usize,
@@ -56,6 +57,7 @@ pub struct LiveStatusSnapshot {
     pub out_of_window_discarded: u64,
     pub scope_discarded: u64,
     pub scope_unresolved_discarded: u64,
+    pub scope_unresolved_admitted: u64,
     pub direction_discarded: u64,
     pub direction_unknown_discarded: u64,
     pub buffer_dropped: u64,
@@ -101,17 +103,17 @@ pub fn render_status(
         secs % 60
     );
     let volume = match (snapshot.byte_bound, snapshot.packet_bound) {
-        (Some(bound), _) => format!("{} / {bound} bytes", snapshot.written_bytes),
-        (None, Some(bound)) => format!("{} / {bound} pkts", snapshot.written_packets),
+        (Some(bound), _) => format!("{} / {bound} bytes", snapshot.admitted_bytes),
+        (None, Some(bound)) => format!("{} / {bound} pkts", snapshot.admitted_packets),
         _ => format!(
             "{} pkts, {} bytes",
-            snapshot.written_packets, snapshot.written_bytes
+            snapshot.admitted_packets, snapshot.admitted_bytes
         ),
     };
     let fields = vec![
         ("fragcap".into(), process),
         ("elapsed".into(), elapsed),
-        ("written".into(), volume),
+        ("admitted".into(), volume),
         (
             "filter".into(),
             if snapshot.narrowed {
@@ -149,6 +151,12 @@ pub fn render_status(
     for row in rows {
         text.push_str(&layout.render_wrapped_row(&row, width));
         text.push('\n');
+    }
+    if snapshot.scope_unresolved_admitted != 0 {
+        text.push_str(&format!(
+            "  owner unknown admitted: {}\n",
+            snapshot.scope_unresolved_admitted
+        ));
     }
     let fields: Vec<(String, String)> = snapshot
         .holder_tally
@@ -207,8 +215,8 @@ mod tests {
         LiveStatusSnapshot {
             elapsed: Duration::from_secs(0),
             process: None,
-            written_packets: 0,
-            written_bytes: 0,
+            admitted_packets: 0,
+            admitted_bytes: 0,
             byte_bound: None,
             packet_bound: None,
             active_endpoints: 0,
@@ -217,6 +225,7 @@ mod tests {
             out_of_window_discarded: 0,
             scope_discarded: 0,
             scope_unresolved_discarded: 0,
+            scope_unresolved_admitted: 0,
             direction_discarded: 0,
             direction_unknown_discarded: 0,
             buffer_dropped: 0,
@@ -233,16 +242,16 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_bound_renders_written_against_it_and_an_unbounded_run_does_not() {
+    fn a_configured_bound_renders_admissions_against_it_and_an_unbounded_run_does_not() {
         let mut with_bound = base_snapshot();
-        with_bound.written_bytes = 100;
+        with_bound.admitted_bytes = 100;
         with_bound.byte_bound = Some(1000);
         let (text, _) = render_status(&with_bound, false, None);
         assert!(text.contains("100 / 1000 bytes"));
 
         let mut no_bound = base_snapshot();
-        no_bound.written_packets = 42;
-        no_bound.written_bytes = 999;
+        no_bound.admitted_packets = 42;
+        no_bound.admitted_bytes = 999;
         let (text, _) = render_status(&no_bound, false, None);
         assert!(text.contains("42 pkts, 999 bytes"));
         assert!(
@@ -302,6 +311,14 @@ mod tests {
             !zero_colored.contains(WARN),
             "a zero counter never colors, even with use_color true"
         );
+    }
+
+    #[test]
+    fn unknown_owner_admissions_are_shown_outside_discard_counters() {
+        let mut snapshot = base_snapshot();
+        snapshot.scope_unresolved_admitted = 3;
+        let (text, _) = render_status(&snapshot, false, None);
+        assert!(text.contains("owner unknown admitted: 3"));
     }
 
     #[test]
@@ -367,7 +384,7 @@ mod tests {
             role: "target".to_string(),
             stage: None,
         });
-        s.written_packets = 1000;
+        s.admitted_packets = 1000;
         s.holder_tally = vec![
             (Arc::from("com.docker.backend.exe"), 910),
             (Arc::from("AngelLegion.exe"), 90),

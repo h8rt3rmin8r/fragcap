@@ -315,6 +315,18 @@ pub fn render_via_pipeline_with(
     attributor: Box<dyn FlowAttributor>,
     gate: Option<Arc<dyn WriteGate>>,
 ) -> PipelineRun {
+    render_via_pipeline_with_extra_sink(name, capacity, attributor, gate, None)
+}
+
+/// Keep both file writers in the same run while exercising one additional
+/// sink's independent loss accounting.
+pub fn render_via_pipeline_with_extra_sink(
+    name: &str,
+    capacity: usize,
+    attributor: Box<dyn FlowAttributor>,
+    gate: Option<Arc<dyn WriteGate>>,
+    extra_sink: Option<Box<dyn Sink>>,
+) -> PipelineRun {
     let local = corpus_addrs(name);
     let dir = fixtures_dir();
     let source = ReplaySource::open(dir.join(format!("{name}.pcap")))
@@ -349,6 +361,9 @@ pub fn render_via_pipeline_with(
     }
     pipeline.add_sink(Box::new(pcapng));
     pipeline.add_sink(Box::new(jsonl));
+    if let Some(sink) = extra_sink {
+        pipeline.add_sink(sink);
+    }
 
     let report = pipeline.run();
     PipelineRun {

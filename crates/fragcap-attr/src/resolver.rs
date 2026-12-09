@@ -90,7 +90,7 @@ impl FlowAttributor for PublishedResolver {
         }
         if !index.carries(key) {
             self.schedule
-                .request_triggered(self.clock.now(), self.trigger_limit);
+                .request_triggered_for(self.clock.now(), self.trigger_limit, key);
         }
         None
     }
@@ -193,5 +193,36 @@ mod tests {
 
         // active_endpoints reads the same publication.
         assert_eq!(resolver.active_endpoints().len(), 1);
+    }
+
+    #[test]
+    fn cloned_resolver_records_the_same_exact_cooldown_decisions() {
+        let clock = Arc::new(TestClock::at(at(0)));
+        let attributor = SocketTableAttributor::new(
+            Box::new(DeclaredTable::once(SocketTable::empty(at(0)))),
+            Box::new(DeclaredNames::new()),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            AttributorConfig::short_flow_capture(),
+        );
+        // The per-flow trace is an explicit diagnostic opt-in. The short-flow
+        // refresh policy itself no longer enables it for every capture.
+        attributor.schedule().enable_trigger_trace();
+        let resolver = attributor.resolver();
+        let first = udp_key();
+        let second = FlowKey::new(
+            Proto::Udp,
+            addr("192.0.2.10:30001"),
+            addr("198.51.100.5:5055"),
+        );
+        assert_eq!(resolver.resolve(&first, at(0)), None);
+        clock.set(at(50_000_000));
+        assert_eq!(resolver.resolve(&second, at(50_000_000)), None);
+        let trace = attributor.schedule().drain_trigger_trace();
+        assert_eq!(trace.omitted, 0);
+        assert_eq!(trace.observations.len(), 2);
+        assert_eq!(trace.observations[0].flow, first);
+        assert!(trace.observations[0].accepted);
+        assert_eq!(trace.observations[1].flow, second);
+        assert!(!trace.observations[1].accepted);
     }
 }
