@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import struct
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from verify_s217_native_evidence import (InvalidEvidence, frame_fingerprint,
-                                         markers, pcapng, verify)
+                                         markers, pcapng, product_fields, verify)
 
 
 class FingerprintTests(unittest.TestCase):
@@ -38,7 +39,9 @@ def frame(record: dict) -> bytes:
     struct.pack_into("!HH", transport, 0, record["sport"], record["dport"])
     if protocol == "tcp":
         transport[12] = 0x50
-        struct.pack_into("!I", transport, 4, 100)
+        transport[13] = record.get("flags", 0)
+        struct.pack_into("!I", transport, 4, record.get("sequence", 100))
+        struct.pack_into("!I", transport, 8, record.get("acknowledgment", 0))
     else:
         struct.pack_into("!H", transport, 4, 8 + len(marker))
     if family == "ipv4":
@@ -74,7 +77,9 @@ def capture(application: str, rows: list[dict], product: bool,
                    if product else "")
         packet_options = (option(1, comment.encode("ascii")) +
                           struct.pack("<HH", 0, 0) if product else b"")
-        body = (struct.pack("<IIIII", 0, 0, 1_000_000 + n, len(wire), len(wire)) +
+        body = (struct.pack("<IIIII", 0, 0,
+                            row.get("timestamp_us", 1_000_000 + n), len(wire),
+                            row.get("original_len", len(wire))) +
                 wire + bytes((-len(wire)) % 4) + packet_options)
         packets += block(6, body)
     isb = block(5, struct.pack("<III", 0, 0, 1_000_000) +
@@ -82,6 +87,36 @@ def capture(application: str, rows: list[dict], product: bool,
                          for code, value in ((4, len(rows)), (5, dropped), (7, 0))) +
                 struct.pack("<HH", 0, 0))
     return shb + idb + packets + isb
+
+
+def packet_jsonl(rows: list[dict]) -> str:
+    records = [{"type": "header", "version": "fragcap/fixture",
+                "interfaces": ["Npcap Loopback"]}]
+    for number, record in enumerate(rows):
+        wire = frame(record)
+        fields = product_fields(record.get(
+            "comment", "fragcap:pid=100;proc=fixture.exe;dir=out;attr=live"))
+        packet = {"ts": "__timestamp__", "iface": "Npcap Loopback",
+                  "dir": fields["dir"], "attr": fields["attr"],
+                  "proto": record["protocol"],
+                  "src": f'{record["src"]}:{record["sport"]}',
+                  "dst": f'{record["dst"]}:{record["dport"]}',
+                  "len": len(wire),
+                  "orig_len": record.get("original_len", len(wire)),
+                  "data": wire.hex()}
+        for key in ("pid", "proc", "role", "stage", "flow_id"):
+            if key in fields:
+                packet[key] = (int(fields[key]) if key == "pid" else fields[key])
+        records.append((packet, record.get("timestamp_us", 1_000_000 + number)))
+    lines = [json.dumps(records[0], separators=(",", ":"))]
+    for packet, timestamp in records[1:]:
+        encoded = json.dumps(packet, separators=(",", ":"))
+        lines.append(encoded.replace('"__timestamp__"',
+                                     f"{timestamp // 1_000_000}.{timestamp % 1_000_000:06}"))
+    lines.append(json.dumps({"type": "trailer", "packets": len(rows),
+                             "buffer_dropped": 0, "sink_dropped": 0},
+                            separators=(",", ":")))
+    return "\n".join(lines) + "\n"
 
 
 def row(marker: int, family: str, protocol: str, sport: int,
@@ -100,6 +135,7 @@ class NativeEvidenceTests(unittest.TestCase):
         root = Path(self.tmp.name)
         self.raw = root / "raw.pcapng"
         self.product = root / "product.fcapng"
+        self.product_jsonl = root / "product.jsonl"
         self.sent = [
             row(1, "ipv4", "tcp", 40000, "target", "control", 0, 1_000_000),
             row(2, "ipv6", "udp", 40001, "target", "short", 300_000, 550_000),
@@ -109,6 +145,7 @@ class NativeEvidenceTests(unittest.TestCase):
             "schema": "fragcap-s217-native-v1", "case_id": "fixture-idle",
             "variant": "idle", "raw_capture": str(self.raw),
             "product_capture": str(self.product),
+            "product_jsonl": str(self.product_jsonl),
             "raw_driver_stats": {"received": 3, "interface_dropped": 0,
                                  "kernel_dropped": 0,
                                  "broad_observed_frames": 3,
@@ -128,14 +165,182 @@ class NativeEvidenceTests(unittest.TestCase):
 
     def write_files(self) -> None:
         self.raw.write_bytes(capture("dumpcap/fixture", self.sent, False))
-        self.product.write_bytes(capture(
-            "fragcap/fixture",
-            [record for record in self.sent if record["role"] == "target"],
-            True))
+        product_rows = [record for record in self.sent
+                        if record["role"] == "target"]
+        self.write_product_rows(product_rows)
+
+    def write_product_rows(self, rows: list[dict], dropped: int = 0) -> None:
+        self.product.write_bytes(capture("fragcap/fixture", rows, True,
+                                         dropped=dropped))
+        self.product_jsonl.write_text(packet_jsonl(rows), encoding="utf-8")
+
+    def tcp_origin_case(self) -> tuple[list[dict], list[dict]]:
+        """One witnessed opening, live owner, data, FIN, and final ACK."""
+        self.sent[1] = row(2, "ipv4", "tcp", 40001, "target", "short",
+                           300_000, 550_000)
+        self.manifest["etw"][1] = {
+            **{key: self.sent[1][key] for key in
+               ("family", "protocol", "src", "sport", "dst", "dport")},
+            "pid": 100, "generation": "fixture-gen-100"}
+        base = self.sent[1]
+        live = "fragcap:pid=100;proc=fixture.exe;dir=out;attr=live"
+        origin = "fragcap:pid=100;proc=fixture.exe;dir=out;attr=connection-origin"
+        short = [
+            {**base, "marker": "", "sequence": 1000, "flags": 0x02,
+             "comment": live},
+            {**base, "marker": "", "sequence": 1001, "flags": 0x10,
+             "acknowledgment": 2001, "comment": origin},
+            {**base, "sequence": 1001, "flags": 0x18,
+             "acknowledgment": 2001, "comment": origin},
+            {**base, "marker": "", "sequence": 1022, "flags": 0x11,
+             "acknowledgment": 2002, "comment": origin},
+            {**base, "marker": "", "sequence": 1023, "flags": 0x10,
+             "acknowledgment": 2002, "comment": origin},
+        ]
+        raw_rows = [self.sent[0], *short, self.sent[2]]
+        product_rows = [self.sent[0], *short]
+        self.write_origin_files(raw_rows, product_rows)
+        return raw_rows, product_rows
+
+    def write_origin_files(self, raw_rows: list[dict],
+                           product_rows: list[dict]) -> None:
+        self.manifest["raw_driver_stats"].update({
+            "received": len(raw_rows), "broad_observed_frames": len(raw_rows),
+            "fixture_retained_frames": len(raw_rows)})
+        self.raw.write_bytes(capture("dumpcap/fixture", raw_rows, False))
+        self.write_product_rows(product_rows)
 
     def test_exact_independent_parity(self) -> None:
-        self.assertEqual(verify(self.manifest)["verdict"], "packet_parity")
+        proof = verify(self.manifest)
+        self.assertEqual(proof["verdict"], "packet_parity")
+        self.assertEqual(proof["product_jsonl_packet_count"], 2)
         self.assertEqual(len(pcapng(self.raw)["packets"]), 3)
+
+    def test_jsonl_missing_or_modified_packet_refuses_native_parity(self) -> None:
+        self.product_jsonl.unlink()
+        with self.assertRaisesRegex(InvalidEvidence, "JSON Lines sink missing"):
+            verify(self.manifest)
+        self.write_files()
+        records = self.product_jsonl.read_text(encoding="utf-8").splitlines()
+        records.pop(1)
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(InvalidEvidence, "packet counts differ"):
+            verify(self.manifest)
+
+    def test_jsonl_wrong_attribution_or_frame_refuses_native_parity(self) -> None:
+        records = self.product_jsonl.read_text(encoding="utf-8").splitlines()
+        packet = json.loads(records[1])
+        packet["attr"] = "connection-origin"
+        records[1] = json.dumps(packet)
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(InvalidEvidence, "attr differs"):
+            verify(self.manifest)
+        self.write_files()
+        records = self.product_jsonl.read_text(encoding="utf-8").splitlines()
+        packet = json.loads(records[1])
+        packet["data"] = "ff" + packet["data"][2:]
+        records[1] = json.dumps(packet)
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(InvalidEvidence, "frame differs"):
+            verify(self.manifest)
+
+    def test_connection_origin_requires_witnessed_syn_and_continuous_close(self) -> None:
+        raw_rows, product_rows = self.tcp_origin_case()
+        proof = verify(self.manifest)
+        self.assertEqual(proof["connection_origin_frames"], 4)
+        self.assertEqual(len(proof["close_origin_receipts"]), 2)
+        self.assertEqual(proof["target_outbound_packets"], 6)
+
+        without_syn = [row for row in raw_rows if not
+                       (row.get("sport") == 40001 and row.get("flags") == 0x02)]
+        self.write_origin_files(without_syn, without_syn[:-1])
+        with self.assertRaisesRegex(InvalidEvidence, "opening SYN"):
+            verify(self.manifest)
+
+        bad_fin_raw = [dict(row) for row in raw_rows]
+        bad_fin_product = [dict(row) for row in product_rows]
+        bad_fin_raw[4]["sequence"] = 9000
+        bad_fin_product[4]["sequence"] = 9000
+        self.write_origin_files(bad_fin_raw, bad_fin_product)
+        with self.assertRaisesRegex(InvalidEvidence, "sequence continuity"):
+            verify(self.manifest)
+
+        without_fin = [row for row in raw_rows if not
+                       (row.get("sport") == 40001 and row.get("flags") == 0x11)]
+        self.write_origin_files(without_fin, without_fin[:-1])
+        with self.assertRaisesRegex(InvalidEvidence, "sequence continuity"):
+            verify(self.manifest)
+
+        truncated_raw = [dict(row) for row in raw_rows]
+        truncated_product = [dict(row) for row in product_rows]
+        truncated_raw[4]["original_len"] = 100
+        truncated_product[4]["original_len"] = 100
+        self.write_origin_files(truncated_raw, truncated_product)
+        with self.assertRaisesRegex(InvalidEvidence, "truncated frame"):
+            verify(self.manifest)
+
+    def test_same_isn_retransmission_cannot_certify_inherited_owner(self) -> None:
+        raw_rows, product_rows = self.tcp_origin_case()
+        repeat = dict(product_rows[1])
+        self.write_origin_files([*raw_rows[:2], repeat, *raw_rows[2:]],
+                                [*product_rows[:2], repeat, *product_rows[2:]])
+        with self.assertRaisesRegex(InvalidEvidence, "same-ISN SYN"):
+            verify(self.manifest)
+
+        # Reuse after FIN with the same ISN is equally ambiguous without a
+        # socket-creation witness, even if the new opening is labeled live.
+        reused_syn = dict(product_rows[1])
+        reused_tail = dict(product_rows[-1], sequence=1001)
+        raw_reuse = [*raw_rows[:5], reused_syn, reused_tail, raw_rows[-1]]
+        product_reuse = [*product_rows[:5], reused_syn, reused_tail]
+        self.write_origin_files(raw_reuse, product_reuse)
+        with self.assertRaisesRegex(InvalidEvidence, "same-ISN SYN"):
+            verify(self.manifest)
+
+    def test_close_receipt_identifies_one_retransmit_occurrence(self) -> None:
+        raw_rows, product_rows = self.tcp_origin_case()
+        repeat = dict(product_rows[4])
+        repeat["comment"] = product_rows[1]["comment"]  # fresh live proof
+        raw_with_repeat = [*raw_rows[:5], repeat, *raw_rows[5:]]
+        product_with_repeat = [*product_rows[:5], repeat, *product_rows[5:]]
+        self.write_origin_files(raw_with_repeat, product_with_repeat)
+        proof = verify(self.manifest)
+        close = proof["close_origin_receipts"]
+        self.assertEqual(len(close), 2)
+        self.assertNotIn(1_000_005, {receipt["raw_timestamp_us"]
+                                    for receipt in close})
+
+        equal_time_raw = [dict(record) for record in raw_with_repeat]
+        equal_time_product = [dict(record) for record in product_with_repeat]
+        equal_time_raw[5]["timestamp_us"] = 1_000_004
+        equal_time_product[5]["timestamp_us"] = 1_000_004
+        self.write_origin_files(equal_time_raw, equal_time_product)
+        with self.assertRaisesRegex(InvalidEvidence,
+                                    "indistinguishable retransmits"):
+            verify(self.manifest)
+
+    def test_connection_origin_rejects_missing_proof_and_peer_side(self) -> None:
+        raw_rows, product_rows = self.tcp_origin_case()
+        without_live = [dict(row) for row in product_rows]
+        without_live[1]["comment"] = without_live[2]["comment"]
+        self.write_origin_files(raw_rows, without_live)
+        with self.assertRaisesRegex(InvalidEvidence, "no live owner proof"):
+            verify(self.manifest)
+
+        later_live = [dict(row) for row in product_rows]
+        later_live[1]["comment"] = product_rows[2]["comment"]
+        later_live[2]["comment"] = product_rows[1]["comment"]
+        self.write_origin_files(raw_rows, later_live)
+        with self.assertRaisesRegex(InvalidEvidence, "before this packet"):
+            verify(self.manifest)
+
+        peer = {**self.sent[1], "src": "127.0.0.1", "sport": 5055,
+                "dst": "127.0.0.1", "dport": 40001, "marker": "",
+                "sequence": 2001, "flags": 0x11,
+                "comment": product_rows[-1]["comment"]}
+        self.write_origin_files([*raw_rows, peer], [*product_rows, peer])
+        with self.assertRaisesRegex(InvalidEvidence, "peer or unproved flow"):
+            verify(self.manifest)
 
     def test_tcp_marker_split_across_segments(self) -> None:
         flow = ("ipv4", "tcp", "127.0.0.1", 40000,
@@ -149,12 +354,12 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual(len(markers(pieces)[flow, "S217-0000000000000001"]), 1)
 
     def test_absent_target_packet_refuses_parity(self) -> None:
-        self.product.write_bytes(capture("fragcap/fixture", [self.sent[0]], True))
+        self.write_product_rows([self.sent[0]])
         with self.assertRaisesRegex(InvalidEvidence, "packet identity or count"):
             verify(self.manifest)
 
     def test_unrelated_packet_refuses_target_scope(self) -> None:
-        self.product.write_bytes(capture("fragcap/fixture", self.sent, True))
+        self.write_product_rows(self.sent)
         with self.assertRaisesRegex(InvalidEvidence, "known unrelated packet entered"):
             verify(self.manifest)
 
@@ -162,11 +367,11 @@ class NativeEvidenceTests(unittest.TestCase):
         rows = [dict(record, comment="fragcap:dir=out;attr=none")
                 if record["role"] == "unrelated" else record
                 for record in self.sent]
-        self.product.write_bytes(capture("fragcap/fixture", rows, True))
+        self.write_product_rows(rows)
         result = verify(self.manifest)
         self.assertEqual(result["unrelated_unresolved_retained"], 1)
         rows[-1]["comment"] = "fragcap:pid=100;dir=out;attr=none"
-        self.product.write_bytes(capture("fragcap/fixture", rows, True))
+        self.write_product_rows(rows)
         with self.assertRaisesRegex(InvalidEvidence, "fabricated process identity"):
             verify(self.manifest)
 
@@ -175,7 +380,7 @@ class NativeEvidenceTests(unittest.TestCase):
                 if record["role"] == "target" and
                 record["flow_role"] == "short" else record
                 for record in self.sent]
-        self.product.write_bytes(capture("fragcap/fixture", rows, True))
+        self.write_product_rows(rows)
         with self.assertRaisesRegex(InvalidEvidence,
                                     "without exact target ownership"):
             verify(self.manifest)
@@ -198,8 +403,7 @@ class NativeEvidenceTests(unittest.TestCase):
         self.manifest["raw_driver_stats"]["interface_dropped"] = 0
         self.raw.write_bytes(capture("s217-independent-npcap/1", self.sent,
                                      False))
-        self.product.write_bytes(capture("fragcap/fixture", self.sent[:2],
-                                         True, dropped=1))
+        self.write_product_rows(self.sent[:2], dropped=1)
         with self.assertRaisesRegex(InvalidEvidence, "reported loss"):
             verify(self.manifest)
 

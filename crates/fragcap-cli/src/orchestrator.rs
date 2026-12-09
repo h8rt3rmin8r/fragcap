@@ -911,6 +911,7 @@ fn spawn_pipeline(
             ..PipelineConfig::default()
         }
     };
+    let tcp_sender_stamper = ordinary_broad.then(|| stamper.clone());
     let mut pipeline = Pipeline::new(
         std::mem::take(&mut components.sources),
         Box::new(stamper),
@@ -931,6 +932,9 @@ fn spawn_pipeline(
     if ordinary_broad {
         pipeline.set_pending_payload_budget(67_108_864);
         pipeline.set_filter_admission_mode(fragcap::FilterAdmissionMode::BroadIp);
+        let sender = tcp_sender_stamper.expect("ordinary target has sender stamper");
+        pipeline
+            .set_tcp_sender_attributor(Arc::new(move |packet| sender.resolve_tcp_sender(packet)));
     }
     components.configure_pipeline_filters(&mut pipeline);
     #[cfg(all(windows, feature = "direct-route"))]

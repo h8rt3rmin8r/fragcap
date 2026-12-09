@@ -657,6 +657,24 @@ mod tests {
     }
 
     #[test]
+    fn connection_origin_packet_round_trips_through_json_lines() {
+        let mut p = packet(1_500_000_000, 8);
+        p.attribution = Some(Attribution::new(
+            7412,
+            "target.exe",
+            Fidelity::ConnectionOrigin,
+        ));
+        let output = render(&[p], PayloadMode::MetadataOnly);
+        let records = lines(&output);
+        assert_eq!(records.len(), 3, "header, packet, trailer");
+        let packet = &records[1];
+        assert_eq!(packet["pid"], 7412);
+        assert_eq!(packet["proc"], "target.exe");
+        assert_eq!(packet["attr"], "connection-origin");
+        assert_ne!(packet["attr"], "live");
+    }
+
+    #[test]
     fn an_unattributed_packet_is_written_with_no_identity_keys() {
         let v = &lines(&render(&[packet(1_000_000, 2)], PayloadMode::WithPayload))[1];
         assert_eq!(v["attr"], "none");

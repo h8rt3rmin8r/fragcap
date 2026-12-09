@@ -63,6 +63,10 @@ pub enum Fidelity {
     /// socket table attributor in slice S10. The variant exists here so that
     /// slice supplies a value rather than widening this type.
     Retained,
+    /// The process was proved on an earlier packet of this observed TCP
+    /// connection. Later packets inherit the connection's origin, not a fresh
+    /// socket-table answer for their own capture instant.
+    ConnectionOrigin,
     /// A complete packet from the capture source matched the selected
     /// direct-route datagram and its causally proven process generation. The
     /// datagram match may normalize only IP/transport checksum fields that

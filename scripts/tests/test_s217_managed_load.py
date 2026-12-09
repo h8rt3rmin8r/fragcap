@@ -659,7 +659,7 @@ class ControlledSenderTests(unittest.TestCase):
             product.write_bytes(capture(
                 b"fragcap/0.11.2", [(frame(b"T"),
                                      "fragcap:pid=123;proc=target.exe;dir=out;attr=live")]))
-            self.assertEqual(len(fixture.pcapng(raw)["packets"][0]), 7)
+            self.assertEqual(len(fixture.pcapng(raw)["packets"][0]), 10)
             result = fixture.inspect_packets(raw, product, 1, 123, strict=True)
             self.assertEqual(result["raw_target_markers"], 1)
             self.assertEqual(result["product_target_markers"], 1)

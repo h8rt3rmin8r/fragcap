@@ -4146,7 +4146,8 @@ fn correlate_native_observation(
             Fidelity::DirectRoute => 0,
             Fidelity::Retained => 1,
             Fidelity::Live => 2,
-            Fidelity::None => 3,
+            Fidelity::ConnectionOrigin => 3,
+            Fidelity::None => 4,
         };
         (
             owner.pid,
@@ -4206,6 +4207,7 @@ fn correlate_native_observation(
             match attribution.fidelity {
                 Fidelity::Live => "live",
                 Fidelity::Retained => "retained",
+                Fidelity::ConnectionOrigin => "connection-origin",
                 Fidelity::DirectRoute => "direct-route",
                 Fidelity::None => "none",
             }

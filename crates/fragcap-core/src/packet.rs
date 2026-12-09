@@ -159,6 +159,10 @@ pub struct CapturedPacket {
     pub direction: Option<Direction>,
     /// Observed TCP flags, when the captured header retained that byte.
     pub tcp_flags: Option<u8>,
+    /// Exact live owner of this TCP packet's wire source, when the capture
+    /// thread could prove it before the socket table changed. This is input
+    /// evidence for bounded connection-origin attribution, not an output claim.
+    pub tcp_sender: Option<Attribution>,
     /// Digest of the complete network datagram, excluding link-layer framing.
     pub packet_digest: Option<[u8; 32]>,
     /// Offset of the parsed network datagram in `data`, for bounded
@@ -185,6 +189,7 @@ impl CapturedPacket {
             flow_id: None,
             direction: None,
             tcp_flags: None,
+            tcp_sender: None,
             packet_digest: None,
             network_offset: None,
             attribution: None,

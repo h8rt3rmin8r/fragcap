@@ -291,7 +291,7 @@ pub mod profile {
 /// Output sinks.
 pub mod sink {
     pub use fragcap_sink::annotation::{
-        AnnotatedDirection, Annotation, AnnotationError, Fidelity, SENTINEL,
+        fidelity_str, AnnotatedDirection, Annotation, AnnotationError, Fidelity, SENTINEL,
     };
     pub use fragcap_sink::error::WriteError;
     pub use fragcap_sink::json::{

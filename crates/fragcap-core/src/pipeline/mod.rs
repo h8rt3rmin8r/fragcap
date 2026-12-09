@@ -72,12 +72,14 @@
 
 pub(crate) mod buffer;
 mod live_stats;
+mod tcp_owner;
 
 use live_stats::Stage;
 pub use live_stats::{
     FilterObservation, LiveStats, PacketTraceRecord, PacketTraceSnapshot, QueueSnapshot,
     SourceStatsFailure, StageTimingSnapshot,
 };
+use tcp_owner::TcpOwnerChain;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
@@ -359,6 +361,10 @@ impl Error for PipelineError {}
 /// Optional packet-specific owner proof consulted after flow attribution misses.
 pub type PacketAttributor = dyn Fn(&CapturedPacket) -> Option<Attribution> + Send + Sync;
 
+/// Optional exact live owner of a TCP frame's wire source. Kept separate from
+/// the canonical-flow answer because loopback has two local socket owners.
+pub type TcpSenderAttributor = dyn Fn(&CapturedPacket) -> Option<Attribution> + Send + Sync;
+
 /// Everything one run owns.
 ///
 /// Built from trait objects throughout, so a new source, attributor, or sink
@@ -371,6 +377,7 @@ pub struct Pipeline {
     /// Optional packet-specific owner proof. It takes precedence over a stale
     /// socket-table answer and must name its own fidelity.
     packet_attributor: Option<Arc<PacketAttributor>>,
+    tcp_sender_attributor: Option<Arc<TcpSenderAttributor>>,
     sinks: Vec<Box<dyn Sink>>,
     config: PipelineConfig,
     filter_config: FilterConfig,
@@ -492,6 +499,7 @@ impl Pipeline {
             sources,
             attributor,
             packet_attributor: None,
+            tcp_sender_attributor: None,
             sinks: Vec::new(),
             config,
             filter_config: FilterConfig::default(),
@@ -527,6 +535,12 @@ impl Pipeline {
     /// and the write gate, and must return a truthfully stamped fidelity.
     pub fn set_packet_attributor(&mut self, attributor: Arc<PacketAttributor>) {
         self.packet_attributor = Some(attributor);
+    }
+
+    /// Enable observed-SYN TCP connection-origin attribution. Only a uniquely
+    /// bound live sender socket may seed the bounded owner chain.
+    pub fn set_tcp_sender_attributor(&mut self, attributor: Arc<TcpSenderAttributor>) {
+        self.tcp_sender_attributor = Some(attributor);
     }
 
     /// Opt into a bounded, payload-free diagnostic for one exact fixture port.
@@ -618,6 +632,7 @@ impl Pipeline {
             sources,
             attributor,
             packet_attributor,
+            tcp_sender_attributor,
             sinks,
             config,
             filter_config,
@@ -639,6 +654,7 @@ impl Pipeline {
         let output_flow_registry = Arc::clone(&flow_registry);
         let output_attributor = Arc::clone(&attributor);
         let output_packet_attributor = packet_attributor.clone();
+        let output_tcp_sender_attributor = tcp_sender_attributor.clone();
         let handle = std::thread::spawn(move || {
             // Ends the acquisition loop however this thread terminates,
             // including an unwinding panic from a sink. Without it a panicking
@@ -657,6 +673,7 @@ impl Pipeline {
                 output_flow_registry,
                 output_attributor,
                 output_packet_attributor,
+                output_tcp_sender_attributor,
                 deferred_capacity,
             )
         });
@@ -717,6 +734,7 @@ impl Pipeline {
             filter_senders.push(filter_tx);
             let attributor = Arc::clone(&attributor);
             let packet_attributor = packet_attributor.clone();
+            let tcp_sender_attributor = tcp_sender_attributor.clone();
             let tx = Arc::clone(guard.producer());
             let stop = stop.clone();
             let read_timeout = config.read_timeout;
@@ -757,6 +775,7 @@ impl Pipeline {
                     &ack_tx,
                     &flow_registry,
                     packet_attributor.as_deref(),
+                    tcp_sender_attributor.as_deref(),
                     &source_live,
                 );
                 stats.parse = *parser.stats();
@@ -999,6 +1018,7 @@ fn acquire(
     ack_tx: &Sender<(usize, bool)>,
     flow_registry: &FlowRegistry,
     packet_attributor: Option<&PacketAttributor>,
+    tcp_sender_attributor: Option<&TcpSenderAttributor>,
     live: &LiveStats,
 ) -> EndReason {
     let mut installed_generation = 0_u64;
@@ -1073,6 +1093,9 @@ fn acquire(
             if let Some(proved) = attest(&packet) {
                 packet.attribution = Some(proved);
             }
+        }
+        if let Some(resolve_sender) = tcp_sender_attributor {
+            packet.tcp_sender = resolve_sender(&packet);
         }
         live.record_stage(Stage::Attribution, attribution_started.elapsed());
         live.record_packet_received(&packet);
@@ -1168,26 +1191,51 @@ struct DeferredPacket {
     next_retry: Instant,
 }
 
+#[derive(Default)]
+struct AttributionAdjustments {
+    gained: u64,
+    lost: u64,
+}
+
+impl AttributionAdjustments {
+    fn transition(before: bool, after: bool) -> Self {
+        Self {
+            gained: u64::from(!before && after),
+            lost: u64::from(before && !after),
+        }
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.gained = self.gained.saturating_add(other.gained);
+        self.lost = self.lost.saturating_add(other.lost);
+    }
+}
+
 /// Retry each due decision without waiting on a missing PID. A socket-table
 /// refresh may replace stale attribution, but must never erase an exact
 /// packet-specific direct-route proof. The returned decisions are final and
 /// must be accounted once by the output loop. Returns the number of packets
 /// that gained an owner after the acquisition thread counted them.
+// Keep the independent gate, owner, callback, and accounting authorities
+// explicit at this bounded retry boundary.
+#[allow(clippy::too_many_arguments)]
 fn retry_deferred(
     deferred: &mut VecDeque<DeferredPacket>,
     ready: &mut VecDeque<(Box<CapturedPacket>, GateDecision)>,
     gate: &dyn WriteGate,
     attributor: &dyn FlowAttributor,
     packet_attributor: Option<&PacketAttributor>,
+    tcp_sender_attributor: Option<&TcpSenderAttributor>,
+    tcp_owner: &mut Option<TcpOwnerChain>,
     next_due: &mut Option<Instant>,
     live: &LiveStats,
-) -> u64 {
+) -> AttributionAdjustments {
     let now = Instant::now();
     if next_due.is_none_or(|due| now < due) {
-        return 0;
+        return AttributionAdjustments::default();
     }
     let started = Instant::now();
-    let mut late_attributed = 0_u64;
+    let mut adjustments = AttributionAdjustments::default();
     *next_due = None;
     for _ in 0..deferred.len() {
         let mut entry = deferred.pop_front().expect("the counted deferred entry");
@@ -1198,8 +1246,7 @@ fn retry_deferred(
             deferred.push_back(entry);
             continue;
         }
-        let owner_unknown_on_entry =
-            entry.packet.flow.is_some() && entry.packet.attribution.is_none();
+        let owner_on_entry = entry.packet.attribution.is_some();
         if let Some(flow) = entry.packet.flow {
             if !entry
                 .packet
@@ -1221,12 +1268,18 @@ fn retry_deferred(
                 entry.packet.attribution = Some(proved);
             }
         }
-        if owner_unknown_on_entry && entry.packet.attribution.is_some() {
-            // The acquisition thread counted this packet as unattributed.
-            // Reclassify it once when the delayed owner proof arrives so the
-            // final counters agree with the packet handed to the sinks.
-            late_attributed = late_attributed.saturating_add(1);
+        if let Some(resolve_sender) = tcp_sender_attributor {
+            if let Some(proved) = resolve_sender(&entry.packet) {
+                entry.packet.tcp_sender = Some(proved);
+            }
         }
+        if let Some(chain) = tcp_owner.as_mut() {
+            chain.observe(&mut entry.packet);
+        }
+        adjustments.absorb(AttributionAdjustments::transition(
+            owner_on_entry,
+            entry.packet.attribution.is_some(),
+        ));
         let decision = if now >= entry.deadline {
             match gate.finish_pending(&entry.packet, Duration::ZERO) {
                 GateDecision::Pending => GateDecision::Reject(GateRejection::Unresolved),
@@ -1245,22 +1298,30 @@ fn retry_deferred(
         }
     }
     live.record_stage(Stage::Deferred, started.elapsed());
-    late_attributed
+    adjustments
 }
 
 fn finish_displaced(
-    packet: Box<CapturedPacket>,
+    mut packet: Box<CapturedPacket>,
     ready: &mut VecDeque<(Box<CapturedPacket>, GateDecision)>,
     gate: &dyn WriteGate,
-) {
+    tcp_owner: &mut Option<TcpOwnerChain>,
+) -> AttributionAdjustments {
     // The lane is full. Give the gate one nonblocking chance to recognize a
     // proof that arrived since the last retry, then account any rejection as a
     // gate drop and a flow-local omission. There is no hidden eviction.
+    let owner_on_entry = packet.attribution.is_some();
+    if let Some(chain) = tcp_owner.as_mut() {
+        chain.observe(&mut packet);
+    }
+    let adjustments =
+        AttributionAdjustments::transition(owner_on_entry, packet.attribution.is_some());
     let decision = match gate.finish_pending(&packet, Duration::ZERO) {
         GateDecision::Pending => GateDecision::Reject(GateRejection::Unresolved),
         final_decision => final_decision,
     };
     ready.push_back((packet, decision));
+    adjustments
 }
 
 /// The output loop: drain, gate, fan out, then flush and finish.
@@ -1282,6 +1343,7 @@ fn output_loop(
     flow_registry: Arc<FlowRegistry>,
     attributor: Arc<dyn FlowAttributor>,
     packet_attributor: Option<Arc<PacketAttributor>>,
+    tcp_sender_attributor: Option<Arc<TcpSenderAttributor>>,
     deferred_capacity: usize,
 ) -> OutputOutcome {
     let mut failures: Vec<SinkFailure> = Vec::new();
@@ -1306,7 +1368,10 @@ fn output_loop(
     let mut deferred: VecDeque<DeferredPacket> = VecDeque::new();
     let mut next_due: Option<Instant> = None;
     let mut ready: VecDeque<(Box<CapturedPacket>, GateDecision)> = VecDeque::new();
-    let mut late_attributed = 0_u64;
+    let mut attribution_adjustments = AttributionAdjustments::default();
+    let mut tcp_owner = tcp_sender_attributor
+        .as_ref()
+        .map(|_| TcpOwnerChain::default());
     let mut input_ended = false;
 
     loop {
@@ -1319,12 +1384,14 @@ fn output_loop(
             ready_packet
         } else if input_ended {
             let Some(gate) = gate.as_ref() else { break };
-            late_attributed = late_attributed.saturating_add(retry_deferred(
+            attribution_adjustments.absorb(retry_deferred(
                 &mut deferred,
                 &mut ready,
                 gate.as_ref(),
                 attributor.as_ref(),
                 packet_attributor.as_deref(),
+                tcp_sender_attributor.as_deref(),
+                &mut tcp_owner,
                 &mut next_due,
                 &live,
             ));
@@ -1353,7 +1420,7 @@ fn output_loop(
                 rx.next_and_evicted_timeout(wait)
             };
             live.set_buffer_dropped(evicted);
-            let packet = match next {
+            let mut packet = match next {
                 buffer::TimedItem::Item(Item::Packet(packet)) => packet,
                 buffer::TimedItem::Item(Item::End(final_stats)) => {
                     stats = *final_stats;
@@ -1362,12 +1429,14 @@ fn output_loop(
                 }
                 buffer::TimedItem::Timeout => {
                     if let Some(gate) = gate.as_ref() {
-                        late_attributed = late_attributed.saturating_add(retry_deferred(
+                        attribution_adjustments.absorb(retry_deferred(
                             &mut deferred,
                             &mut ready,
                             gate.as_ref(),
                             attributor.as_ref(),
                             packet_attributor.as_deref(),
+                            tcp_sender_attributor.as_deref(),
+                            &mut tcp_owner,
                             &mut next_due,
                             &live,
                         ));
@@ -1379,6 +1448,14 @@ fn output_loop(
                     continue;
                 }
             };
+            if let Some(chain) = tcp_owner.as_mut() {
+                let owner_before = packet.attribution.is_some();
+                chain.observe(&mut packet);
+                attribution_adjustments.absorb(AttributionAdjustments::transition(
+                    owner_before,
+                    packet.attribution.is_some(),
+                ));
+            }
             let gate_started = Instant::now();
             let decision = gate
                 .as_ref()
@@ -1405,15 +1482,27 @@ fn output_loop(
                             })
                             .unwrap_or(0);
                         let displaced = deferred.remove(displaced).expect("full deferred lane");
-                        finish_displaced(displaced.packet, &mut ready, gate.as_ref());
+                        attribution_adjustments.absorb(finish_displaced(
+                            displaced.packet,
+                            &mut ready,
+                            gate.as_ref(),
+                            &mut tcp_owner,
+                        ));
                     } else {
-                        finish_displaced(packet, &mut ready, gate.as_ref());
-                        late_attributed = late_attributed.saturating_add(retry_deferred(
+                        attribution_adjustments.absorb(finish_displaced(
+                            packet,
+                            &mut ready,
+                            gate.as_ref(),
+                            &mut tcp_owner,
+                        ));
+                        attribution_adjustments.absorb(retry_deferred(
                             &mut deferred,
                             &mut ready,
                             gate.as_ref(),
                             attributor.as_ref(),
                             packet_attributor.as_deref(),
+                            tcp_sender_attributor.as_deref(),
+                            &mut tcp_owner,
                             &mut next_due,
                             &live,
                         ));
@@ -1428,12 +1517,14 @@ fn output_loop(
                 });
                 let due = now + PENDING_RETRY_INTERVAL;
                 next_due = Some(next_due.map_or(due, |current| current.min(due)));
-                late_attributed = late_attributed.saturating_add(retry_deferred(
+                attribution_adjustments.absorb(retry_deferred(
                     &mut deferred,
                     &mut ready,
                     gate.as_ref(),
                     attributor.as_ref(),
                     packet_attributor.as_deref(),
+                    tcp_sender_attributor.as_deref(),
+                    &mut tcp_owner,
                     &mut next_due,
                     &live,
                 ));
@@ -1475,12 +1566,14 @@ fn output_loop(
             }
             gate_dropped = gate_dropped.saturating_add(1);
             if let Some(gate) = gate.as_ref() {
-                late_attributed = late_attributed.saturating_add(retry_deferred(
+                attribution_adjustments.absorb(retry_deferred(
                     &mut deferred,
                     &mut ready,
                     gate.as_ref(),
                     attributor.as_ref(),
                     packet_attributor.as_deref(),
+                    tcp_sender_attributor.as_deref(),
+                    &mut tcp_owner,
                     &mut next_due,
                     &live,
                 ));
@@ -1539,12 +1632,14 @@ fn output_loop(
             stop.stop();
         }
         if let Some(gate) = gate.as_ref() {
-            late_attributed = late_attributed.saturating_add(retry_deferred(
+            attribution_adjustments.absorb(retry_deferred(
                 &mut deferred,
                 &mut ready,
                 gate.as_ref(),
                 attributor.as_ref(),
                 packet_attributor.as_deref(),
+                tcp_sender_attributor.as_deref(),
+                &mut tcp_owner,
                 &mut next_due,
                 &live,
             ));
@@ -1553,12 +1648,20 @@ fn output_loop(
 
     let queue = rx.metrics();
     stats.buffer_dropped = queue.dropped;
-    // The source counts the first lookup before bounded proof retry. Shift
-    // only those packets whose attribution changed on that lane; the total
-    // captured count remains authoritative even on abnormal termination.
-    let reclassified = late_attributed.min(stats.packets_unattributed);
-    stats.packets_unattributed -= reclassified;
-    stats.packets_attributed = stats.packets_attributed.saturating_add(reclassified);
+    // The source counts the first lookup. Apply the net output-side changes:
+    // a later proof can add an owner, while an observed reused connection can
+    // disprove a stale socket-table owner before the target gate sees it.
+    if attribution_adjustments.gained >= attribution_adjustments.lost {
+        let gained = (attribution_adjustments.gained - attribution_adjustments.lost)
+            .min(stats.packets_unattributed);
+        stats.packets_unattributed -= gained;
+        stats.packets_attributed = stats.packets_attributed.saturating_add(gained);
+    } else {
+        let lost = (attribution_adjustments.lost - attribution_adjustments.gained)
+            .min(stats.packets_attributed);
+        stats.packets_attributed -= lost;
+        stats.packets_unattributed = stats.packets_unattributed.saturating_add(lost);
+    }
     live.set_queue_snapshot(QueueSnapshot {
         high_water_packets: queue.high_water_packets,
         high_water_payload_bytes: queue.high_water_payload_bytes,
@@ -3227,6 +3330,7 @@ mod tests {
                     registry,
                     Arc::new(StubAttributor::empty()),
                     None,
+                    None,
                     1,
                 )
             })
@@ -3254,6 +3358,229 @@ mod tests {
             written(&log).len() as u64 + outcome.stats.buffer_dropped + outcome.stats.gate_dropped,
             outcome.stats.packets_captured
         );
+    }
+
+    #[test]
+    fn connection_origin_corrects_peer_biased_client_close_before_target_gate() {
+        struct TargetGate;
+        impl WriteGate for TargetGate {
+            fn admit(&self, packet: &CapturedPacket) -> bool {
+                packet
+                    .attribution
+                    .as_ref()
+                    .is_some_and(|owner| owner.pid == 42)
+            }
+            fn decide(&self, packet: &CapturedPacket) -> GateDecision {
+                if self.admit(packet) {
+                    GateDecision::Admit
+                } else {
+                    GateDecision::Reject(GateRejection::OutOfScope)
+                }
+            }
+        }
+
+        let packet = |at: i64, source_port: u16, flags: u8, sequence: u32| {
+            let destination_port: u16 = if source_port == 40_000 {
+                50_000
+            } else {
+                40_000
+            };
+            let mut bytes = [0_u8; 40];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&40_u16.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 6;
+            bytes[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+            bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+            bytes[22..24].copy_from_slice(&destination_port.to_be_bytes());
+            bytes[24..28].copy_from_slice(&sequence.to_be_bytes());
+            bytes[32] = 5 << 4;
+            bytes[33] = flags;
+            let raw = RawPacket::new(
+                Timestamp::from_nanos(at),
+                Payload::copy_from_slice(&bytes),
+                40,
+            );
+            let mut packet = CapturedPacket::from_raw(raw, InterfaceId::default());
+            packet.flow = Some(FlowKey::new(
+                Proto::Tcp,
+                "127.0.0.1:40000".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ));
+            packet.network_offset = Some(0);
+            packet.tcp_flags = Some(flags);
+            packet
+        };
+        let owner = Attribution::new(42, "target.exe", Fidelity::Live)
+            .with_socket_created_at(Timestamp::from_nanos(900));
+        let peer = Attribution::new(99, "peer.exe", Fidelity::Live)
+            .with_socket_created_at(Timestamp::from_nanos(900));
+        let mut syn = packet(1_000, 40_000, 0x02, 1_000);
+        syn.attribution = Some(owner.clone());
+        syn.tcp_sender = Some(owner);
+        let mut client_fin = packet(1_010, 40_000, 0x11, 1_001);
+        client_fin.attribution = Some(peer.clone());
+        let mut peer_fin = packet(1_020, 50_000, 0x11, 5_000);
+        peer_fin.attribution = Some(peer);
+        let mut stale_new_syn = packet(1_030, 40_000, 0x02, 1_000);
+        stale_new_syn.attribution = Some(
+            Attribution::new(42, "target.exe", Fidelity::Live)
+                .with_socket_created_at(Timestamp::from_nanos(900)),
+        );
+        stale_new_syn.tcp_sender = stale_new_syn.attribution.clone();
+
+        let (tx, rx) = buffer::channel(8);
+        let log = log();
+        tx.push(Item::Packet(Box::new(syn)));
+        tx.push(Item::Packet(Box::new(client_fin)));
+        tx.push(Item::Packet(Box::new(peer_fin)));
+        tx.push(Item::Packet(Box::new(stale_new_syn)));
+        tx.push(Item::End(Box::new(CaptureStats {
+            packets_captured: 4,
+            packets_attributed: 4,
+            ..CaptureStats::default()
+        })));
+        drop(tx);
+        let outcome = output_loop(
+            rx,
+            vec![StubSink::recording(&log)],
+            StopHandle::default(),
+            Some(Arc::new(TargetGate)),
+            LiveStats::new(),
+            Arc::new(FlowRegistry::default()),
+            Arc::new(StubAttributor::empty()),
+            None,
+            Some(Arc::new(|_| None)),
+            8,
+        );
+        let written = &log.lock().unwrap().written;
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1].attribution.as_ref().unwrap().pid, 42);
+        assert_eq!(
+            written[1].attribution.as_ref().unwrap().fidelity,
+            Fidelity::ConnectionOrigin
+        );
+        assert_eq!(outcome.stats.gate_dropped, 2);
+        assert_eq!(outcome.stats.packets_captured, 4);
+        assert_eq!(outcome.stats.packets_attributed, 2);
+        assert_eq!(outcome.stats.packets_unattributed, 2);
+    }
+
+    #[test]
+    fn deferred_sender_proof_carries_attempt_sequence_through_close() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TargetGate {
+            pending: Sender<()>,
+            admitted: Sender<()>,
+        }
+        impl WriteGate for TargetGate {
+            fn admit(&self, packet: &CapturedPacket) -> bool {
+                packet
+                    .attribution
+                    .as_ref()
+                    .is_some_and(|owner| owner.pid == 42)
+            }
+            fn decide(&self, packet: &CapturedPacket) -> GateDecision {
+                if self.admit(packet) {
+                    let _ = self.admitted.send(());
+                    GateDecision::Admit
+                } else {
+                    let _ = self.pending.send(());
+                    GateDecision::Pending
+                }
+            }
+        }
+
+        let packet = |at: i64, flags: u8, sequence: u32, payload_len: usize| {
+            let mut bytes = vec![0_u8; 40 + payload_len];
+            bytes[0] = 0x45;
+            let network_len = u16::try_from(bytes.len()).unwrap();
+            bytes[2..4].copy_from_slice(&network_len.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 6;
+            bytes[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+            bytes[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+            bytes[22..24].copy_from_slice(&50_000_u16.to_be_bytes());
+            bytes[24..28].copy_from_slice(&sequence.to_be_bytes());
+            bytes[32] = 5 << 4;
+            bytes[33] = flags;
+            let raw = RawPacket::new(
+                Timestamp::from_nanos(at),
+                Payload::from(bytes),
+                u32::try_from(40 + payload_len).unwrap(),
+            );
+            let mut packet = CapturedPacket::from_raw(raw, InterfaceId::default());
+            packet.flow = Some(FlowKey::new(
+                Proto::Tcp,
+                "127.0.0.1:40000".parse().unwrap(),
+                "127.0.0.1:50000".parse().unwrap(),
+            ));
+            packet.network_offset = Some(0);
+            packet.tcp_flags = Some(flags);
+            Box::new(packet)
+        };
+        let first_sequence = 3_472_721_651_u32;
+        let (tx, rx) = buffer::channel(8);
+        let (pending_tx, pending_rx) = mpsc::channel();
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        let sender_ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::clone(&sender_ready);
+        let log = log();
+        let log_for_output = Arc::clone(&log);
+        let output = std::thread::spawn(move || {
+            output_loop(
+                rx,
+                vec![StubSink::recording(&log_for_output)],
+                StopHandle::default(),
+                Some(Arc::new(TargetGate {
+                    pending: pending_tx,
+                    admitted: admitted_tx,
+                })),
+                LiveStats::new(),
+                Arc::new(FlowRegistry::default()),
+                Arc::new(StubAttributor::empty()),
+                None,
+                Some(Arc::new(move |packet| {
+                    (ready.load(Ordering::Acquire) && packet.tcp_flags == Some(0x02)).then(|| {
+                        Attribution::new(42, "target.exe", Fidelity::Live)
+                            .with_socket_created_at(Timestamp::from_nanos(900))
+                    })
+                })),
+                8,
+            )
+        });
+        tx.push(Item::Packet(packet(1_000, 0x02, first_sequence, 0)));
+        pending_rx.recv_timeout(Duration::from_millis(100)).unwrap();
+        sender_ready.store(true, Ordering::Release);
+        admitted_rx
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap();
+        tx.push(Item::Packet(packet(1_010, 0x10, first_sequence + 1, 0)));
+        tx.push(Item::Packet(packet(1_020, 0x18, first_sequence + 1, 21)));
+        tx.push(Item::Packet(packet(1_030, 0x11, first_sequence + 22, 0)));
+        tx.push(Item::Packet(packet(1_040, 0x10, first_sequence + 23, 0)));
+        tx.push(Item::End(Box::new(CaptureStats {
+            packets_captured: 5,
+            packets_unattributed: 5,
+            ..CaptureStats::default()
+        })));
+        drop(tx);
+        let outcome = output.join().unwrap();
+        let recorded = &log.lock().unwrap().written;
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(
+            recorded[0].attribution.as_ref().unwrap().fidelity,
+            Fidelity::Live
+        );
+        assert!(recorded[1..].iter().all(|packet| {
+            packet.attribution.as_ref().is_some_and(|owner| {
+                owner.pid == 42 && owner.fidelity == Fidelity::ConnectionOrigin
+            })
+        }));
+        assert_eq!(outcome.stats.packets_attributed, 5);
+        assert_eq!(outcome.stats.packets_unattributed, 0);
+        assert_eq!(outcome.stats.gate_dropped, 0);
     }
 
     // T036. FR-021. The parser's own counters reach the run.

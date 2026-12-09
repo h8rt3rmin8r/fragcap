@@ -677,7 +677,8 @@ def failure_diagnostic(case_dir: Path, case_id: str, error: Exception | None,
                           "size": (case_dir / name).stat().st_size if
                           (case_dir / name).is_file() else None}
                   for name in ("network.etl", "etw.json", "raw.pcapng",
-                               "product.fcapng", "packet-trace-readback.json")},
+                               "product.fcapng", "product.jsonl",
+                               "packet-trace-readback.json")},
     }
     temporary = path.with_name(path.name + ".part")
     require(not temporary.exists(), "case diagnostic temporary path occupied")
@@ -845,9 +846,12 @@ def packet_trace_readback(raw_packets: list[tuple], target_flows: set[tuple],
                 type(instant) is int and
                 abs(instant - packet[3] * 1000) <= 10_000_000)
     rows = []
+    occurrences = Counter()
     for packet in raw_packets:
         if packet[0] not in target_flows:
             continue
+        occurrence_key = packet[0], packet[5], packet[3]
+        occurrences[occurrence_key] += 1
         fingerprint = packet[6]
         candidates = by_hash[fingerprint]
         positions = [position for position, row in enumerate(candidates)
@@ -857,8 +861,13 @@ def packet_trace_readback(raw_packets: list[tuple], target_flows: set[tuple],
                            packet[3] * 1000)) if positions else None
         hit = candidates.pop(position) if position is not None else None
         rows.append({"frame_fingerprint": fingerprint,
+                     "frame_sha256": packet[5],
                      "raw_timestamp_us": packet[3],
+                     "occurrence": occurrences[occurrence_key],
                      "flow": list(packet[0]),
+                     "tcp_sequence": packet[2],
+                     "tcp_flags": packet[7],
+                     "tcp_acknowledgment": packet[8],
                      "source_received": hit is not None,
                      "acquisition_owner_pid": (hit.get("acquisition_owner_pid")
                                                 if hit else None),
@@ -927,12 +936,13 @@ def owner_trace_readback(events: list[dict], path: Path, port: int) -> dict:
 def verify_network_owner_readback(events: list[dict], owner_trace: dict,
                                   packet_trace: dict, sent: list[dict],
                                   target_pid: int, protocol: str,
-                                  variant: str) -> dict:
+                                  variant: str, parity: dict) -> dict:
     """Read back bounded network diagnostics without treating them as owner proof.
 
     Connect/disconnect events and a zero-loss provider query cannot identify
     the sender of an individual close packet. The separate parity verifier
-    still requires a proven target PID on every required target frame.
+    establishes the raw opening and sequence continuity before this diagnostic
+    accepts a distinct, inferred `connection-origin` output label.
     """
     require(owner_trace.get("complete") is True,
             "bounded product owner trace was incomplete")
@@ -974,8 +984,9 @@ def verify_network_owner_readback(events: list[dict], owner_trace: dict,
               "network_provider_enabled": True,
               "network_owner_counts": {name: summary[name] for name in count_names},
               "ambiguous_close_tail_frames": 0,
-              "unattributed_close_tail_frames": 0}
-    if protocol != "tcp" or variant != "idle":
+              "unattributed_close_tail_frames": 0,
+              "inherited_close_tail_frames": 0}
+    if protocol != "tcp":
         return result
     short = [row for row in sent if row.get("role") == "target" and
              row.get("flow_role") == "short"]
@@ -1011,9 +1022,29 @@ def verify_network_owner_readback(events: list[dict], owner_trace: dict,
     result["ambiguous_close_tail_frames"] = len(tail)
     result["unattributed_close_tail_frames"] = sum(
         row.get("output_owner_pid") is None for row in tail)
-    require(all(row.get("output_owner_pid") != target_pid for row in tail),
-            "ambiguous TCP close tail gained target ownership without "
-            "packet-specific proof")
+    verified = {
+        (tuple(receipt["flow"]), receipt["frame_sha256"],
+         receipt["raw_timestamp_us"], receipt["occurrence"])
+        for receipt in parity.get("close_origin_receipts", [])}
+    def is_verified(row: dict) -> bool:
+        return (tuple(row.get("flow", [])), row.get("frame_sha256"),
+                row.get("raw_timestamp_us"), row.get("occurrence")) in verified
+    result["inherited_close_tail_frames"] = sum(
+        row.get("output_owner_pid") == target_pid and
+        row.get("output_fidelity") == "connection-origin" and
+        is_verified(row) for row in tail)
+    if variant == "idle":
+        require(tail, "native TCP close-tail fixture did not exercise ambiguous ownership")
+    require(all(row.get("source_received") is True and
+                row.get("final_decision") == "Admit" and
+                row.get("output_owner_pid") == target_pid and
+                row.get("output_fidelity") == "connection-origin" and
+                is_verified(row) and
+                type(row.get("tcp_sequence")) is int and
+                type(row.get("tcp_flags")) is int and
+                row["tcp_flags"] & 0x11 for row in tail),
+            "ambiguous TCP close tail lacks verified connection-origin "
+            "continuity and distinct inferred fidelity")
     return result
 
 
@@ -1037,6 +1068,7 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
     witness = NpcapWitness(plan["adapter"], case_dir / "raw.pcapng",
                            retain_port=peer.address[1])
     product_path = case_dir / "product.fcapng"
+    product_jsonl = case_dir / "product.jsonl"
     product: subprocess.Popen | None = None
     owner_proc: subprocess.Popen | None = None
     target: subprocess.Popen | None = None
@@ -1083,6 +1115,8 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
                    "--catalog-db", str(run_dir / "catalog.db"),
                    "--interface", plan["adapter"], "--loopback",
                    "--out", str(product_path), "--wait", "8s",
+                   "--sink", "jsonl:" + str(product_jsonl).replace(",", ",,") +
+                   ",payload=true",
                    "--duration", "6s"]
         product_env = os.environ.copy()
         product_env["FRAGCAP_REFRESH_TRACE"] = "1"
@@ -1243,6 +1277,7 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
                         "pid": target.pid, "generation": target_generation},
                     "raw_capture": str(witness.path),
                     "product_capture": str(product_path),
+                    "product_jsonl": str(product_jsonl),
                     "raw_driver_stats": stats, "sent": sent,
                     "etw": etw_rows,
                     "filter_events": [x for x in event_lines
@@ -1260,15 +1295,15 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
         packet_readback = packet_trace_readback(
             raw_readback["packets"], target_flows, event_lines,
             case_dir / "packet-trace-readback.json")
-        network_owner_diagnostics = verify_network_owner_readback(
-            event_lines, owner_readback, packet_readback, sent, target.pid,
-            protocol, variant)
-        (case_dir / "network-owner-diagnostics.json").write_text(
-            json.dumps(network_owner_diagnostics, sort_keys=True, indent=2) + "\n",
-            encoding="utf-8")
         verdict, refresh_proof = verify_parity_then_refresh(
             manifest, event_lines, sent, variant, target_created_us,
             case_dir / "parity-readback.json")
+        network_owner_diagnostics = verify_network_owner_readback(
+            event_lines, owner_readback, packet_readback, sent, target.pid,
+            protocol, variant, verdict)
+        (case_dir / "network-owner-diagnostics.json").write_text(
+            json.dumps(network_owner_diagnostics, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8")
         terminals = [event for event in event_lines
                      if event.get("event") == "session.complete"]
         require(len(terminals) == 1 and

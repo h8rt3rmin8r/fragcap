@@ -14,6 +14,33 @@ joining packets against a separately maintained record of open sockets.
 
 **See also:** [Socket table](process-and-attribution.md#socket-table), [5-tuple](capture-and-networking.md#5-tuple)
 
+## Connection-origin
+
+An attribution label that carries a previously proven TCP sender's process
+identity to later packets from the same side of one observed connection.
+
+TCP sequence and acknowledgment numbers help distinguish packets within a
+connection, while a socket-owner table can identify the process behind a
+sender's socket. Neither fact by itself identifies the process that sent every
+later packet after the socket row disappears.
+
+{: .matters }
+> In the unreleased S217 ordinary target-Capture candidate, `connection-origin`
+> means the sender of a payload-free opening SYN was proved on an earlier packet
+> in the same TCP connection epoch. The label is an inference, not a fresh
+> operating-system PID observation or Deep Capture route authority.
+
+**See also:** [TCP connection epoch](capture-and-networking.md#tcp-connection-epoch),
+[Attribution fidelity](file-and-wire-formats.md#attribution-fidelity),
+[Socket table entry](process-and-attribution.md#socket-table-entry)
+
+**References:**
+
+- [RFC 9293, Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc9293.html).
+  Defines SYN, sequence and acknowledgment state, and connection closing.
+- [Microsoft, MIB_TCPROW_OWNER_MODULE](https://learn.microsoft.com/en-us/windows/win32/api/tcpmib/ns-tcpmib-mib_tcprow_owner_module).
+  Documents the Windows TCP row's process identifier and creation timestamp.
+
 ## Socket table
 
 The operating system's record of open network endpoints and the process

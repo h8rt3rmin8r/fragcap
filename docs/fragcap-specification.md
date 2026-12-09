@@ -1,7 +1,7 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.142-draft \
+**Version:** 0.1.143-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
@@ -232,6 +232,7 @@ enforcement.
 | 0.1.140-draft | 2026-12-04 | Codex | S214 adds a generic external plugin host lifecycle with local package installation, doctor, run, exact-run stop, and truthful terminal status. Updates sections 8.7 and 28; the first supported runtime uses a separately installed local wheel and does not change the published v0.11.2 installer. |
 | 0.1.141-draft | 2026-12-06 | Codex | S216 updates sections 10.3, 17.2, 20.3, 24.3, 26.3, and 27.3 for effective packet-API readiness, passive candidate path proof, ETW handle cleanup, honest Doctor history and direct-route timing, the maintained field-test workflow, and the patched Rust graph. Source and installed evidence remain separate. |
 | 0.1.142-draft | 2026-12-08 | Codex | S217 revises sections 6.2, 11.1-11.4, 12.2-12.4, 25.6, 28, and 29 after a short-flow counterexample and managed-buffer loss. Ordinary target Capture's broad admission, finite owner retry, owner-directed unknown-packet admission across target-scoped packet outputs, cross-owner ambiguity handling, byte-bounded managed queue, and truthful source-stat availability are unreleased candidate behavior; source tests and native qualification retain separate evidence. |
+| 0.1.143-draft | 2026-12-08 | Codex | S217 adds an unreleased TCP-only connection-origin attribution contract to sections 7.3, 11, 13, and 28. An observed payload-free initial SYN and exact same-epoch proof of its sender's process generation may carry that owner to later continuous packets from the same side, including its close frames, with distinct fidelity. Peer-side packets remain independent. New SYN, conflict, incompatible continuity, completed close, and expiry reset the authority. Missing proof remains unattributed; UDP and Deep Capture route selection are unchanged. Native acceptance remains open. |
 
 ## 2. Purpose and Problem Statement
 
@@ -968,10 +969,19 @@ lack of attribution.
 
 **FR-14. Late resolution.** Attribution data for closed flows is retained
 for a bounded grace period. A retained TCP row may resolve a closing packet
-when no competing owner exists; a PID 0 closing row needs packet-specific owner
-evidence not supplied by current ETW connect/disconnect events. A retained UDP row alone cannot establish ownership of
-a later datagram, because another process can reuse its local endpoint between
-snapshots. Such packets remain visible as unattributed under FR-13.
+when no competing owner exists. In S217's unreleased TCP connection-origin
+candidate, an observed payload-free initial SYN and exact proof of its sender
+socket's process generation on a packet sent by that side may carry the owner to later
+same-side frames, including its close sequence. Peer-side packets retain
+their independent attribution outcome.
+This is not a new operating-system PID observation on every frame. A new SYN,
+conflicting owner, incompatible continuity, completed close, or expiry ends
+the inherited authority. Without observed opener or origin proof, the packet
+remains unattributed unless another independent method resolves it. A
+retained UDP row alone cannot establish ownership of a later datagram,
+because another process can reuse its local endpoint between snapshots.
+Such packets remain visible as unattributed under FR-13. Deep Capture route
+selection does not inherit the packet-output connection-origin rule.
 
 ### 7.4 Output
 
@@ -1647,7 +1657,37 @@ S217's controlled TCP close-tail trace placed process-owned connection events
 near two packets but supplied no PID-tagged event for either frame. A zero-loss
 ETW counter query is not a callback-delivery watermark or per-packet owner
 proof. These events remain bounded diagnostics; they cannot override a
-conflicting PID 0 `TIME_WAIT` row to assign the target PID.
+conflicting PID 0 `TIME_WAIT` row on their own. The owner-directed, unreleased
+connection-origin candidate instead tracks an observed TCP epoch starting at
+its payload-free initial SYN. A SYN carrying application data (TCP Fast Open)
+does not seed inherited ownership; its packets remain captured and may still
+receive independent attribution. An exact packet-time socket-table/process-generation match
+on a packet sent by the opening-SYN side establishes that sender's owner.
+Only later packets from that side can inherit it, and only while wire
+direction and TCP sequence and acknowledgment progression support the same
+epoch. Peer-side packets require independent attribution evidence. A
+positive different owner for the sender socket is a conflict. One-sided FIN
+does not immediately erase the epoch: a continuous sender-side final
+acknowledgment can inherit within the finite 30-second close bound. After that
+bound, the packet remains captured but unattributed unless another independent
+method proves its owner. RST ends the epoch after that packet is handled. The
+inherited owner is marked `connection-origin`, distinct
+from a current socket-table hit or a
+retained row; it does not claim a fresh OS PID for each later packet. A new
+initial SYN, incompatible progression, conflicting positive owner, terminal
+close, or finite expiry prevents a reused tuple from inheriting stale state.
+A retransmitted SYN preserves the epoch only when the exact live sender socket
+still proves the same creation instant; otherwise it cannot carry the old
+owner. A SYN carrying application data (TCP Fast Open) does not seed inherited
+ownership. A packet before the origin-proving frame requires its own exact
+sender proof. Only later same-side packets still in the finite deferred lane
+may inherit uncontradicted same-epoch proof; emitted records cannot be
+relabeled. Missing SYN,
+missing proof, or unresolved conflict keeps a frame unattributed unless a
+different independent method proves it. The state has a finite entry and
+memory bound and reuses parsed packet metadata on the output path. UDP and
+Deep Capture route ownership do not change. Controlled native evidence must
+qualify this candidate before a short-flow or close-tail success claim.
 The native IPv6 UDP reuse fixture exposed a second case: the old target socket
 had disappeared, an unrelated short-lived socket reused its exact local and
 remote tuple between snapshots, and the sole retained target row incorrectly
@@ -1730,8 +1770,11 @@ index for a grace period, defaulting to thirty seconds.
 Retention exists because capture and socket table observation are not
 synchronized. A TCP connection closing produces final packets that may be
 processed after the socket has left the table. Retained TCP evidence can
-preserve those tails when ownership is not contradicted; a PID 0 closing row
-needs packet-specific owner proof that current connection events do not provide.
+preserve those tails when ownership is not contradicted. Under the unreleased
+S217 connection-origin candidate, a verified payload-free opening-SYN sender origin may also
+label its continuous same-side closing frames despite a conflicting PID 0
+`TIME_WAIT` row, with its distinct fidelity; connection events alone cannot
+establish that origin.
 
 An attribution established from a retained endpoint carries a flag that is
 preserved into output, so analysis can distinguish live from retained
@@ -2072,7 +2115,7 @@ a percent sign.
 | `role` | When stage-bound | Profile role name |
 | `stage` | When stage-bound | Profile stage identifier |
 | `dir` | Always | `in`, `out`, or `local` |
-| `attr` | Always | `live`, `retained`, `direct-route`, or `none` |
+| `attr` | Always | `live`, `retained`, `connection-origin`, `direct-route`, or `none` (the `connection-origin` value is unreleased S217 candidate behavior) |
 | `iface` | When multi-interface | Capture interface name |
 | `flow_id` | When packet has a flow key | Stable session-local flow identifier |
 
@@ -2095,6 +2138,11 @@ regardless of packet direction, and packets with no flow key omit the
 field. Application sidecars use the identical id when proxy observations
 can be joined to the packet flow, which makes `flow_id` the packet-side
 mapping for Deep Capture correlation rather than a sidecar-only token.
+Because a TCP tuple can be reused, `flow_id` alone does not identify a
+connection epoch or prove its owner. The unreleased S217 origin handoff uses
+separately bounded epoch state founded on the observed payload-free initial
+SYN and exact same-epoch process-generation proof. It never treats a cached `flow_id`
+attribution as proof for a later connection using the same tuple.
 Assignment occurs on the pipeline's single output thread after the packet
 passes the bounded write gate. Acquisition threads remain lock-free. The
 session registry also retains the latest already-computed attribution for
@@ -2117,6 +2165,18 @@ time of resolution. `retained` indicates resolution from the grace
 period map described in section 11.4. `none` indicates the packet could
 not be attributed, in which case `pid`, `proc`, `role`, and `stage` are
 absent.
+
+The unreleased S217 value `connection-origin` indicates that a packet
+sent by the opening-SYN side inherits that sender socket's proven process
+generation from an earlier packet in the same observed TCP connection epoch.
+Peer-side packets do not inherit this value from the opener and require
+independent attribution evidence. The payload-free initial SYN, sender
+direction, and TCP sequence/acknowledgment continuity bound the epoch. A new SYN, contradictory
+proof for the sender socket, incompatible continuity, completed close, or
+expiry ends the inference.
+The process fields name the proven origin, not a fresh operating-system
+PID observation on this individual packet. Missing opener or owner proof
+cannot produce this value. It never grants Deep Capture route authority.
 
 `direct-route` indicates that a complete datagram independently acquired by
 the capture source matched one selected direct-route first packet by full or
@@ -5923,9 +5983,10 @@ strategy from section 9.4, which provides exact attribution without a
 socket table join.
 
 **Event-driven attribution.** Investigate an event source that can prove an
-individual packet's process owner across connection close and port reuse.
-Connection-level events alone do not establish that proof. Scheduled only if
-measurement against A-2 shows polling insufficient.
+individual packet's process owner where socket snapshots and the bounded
+TCP connection-origin handoff cannot. Connection-level events alone do not
+establish packet-specific OS PID evidence. Scheduled only if measurement
+against A-2 shows the existing authorities insufficient.
 
 The original 2026-08-06 measurement observed 12,249 opening and closing
 connections across two sessions, none shorter than its 250 millisecond
@@ -5935,9 +5996,13 @@ target-owned connections of 231-275 milliseconds absent from output. That is
 evidence to revisit the polling and admission assumptions, though it does not
 by itself prove that event-driven ownership is required: the installed
 filter expression was not retained. S217 qualifies a faster bounded snapshot
-path against an independent packet and owner witness. A future event-driven
-owner path must identify the packet itself and establish a sound delivery
-boundary before it can resolve the native close-tail case.
+path against an independent packet and owner witness. S217's unreleased
+TCP-only candidate may carry exact same-epoch proof of a payload-free opening SYN sender's
+process generation to its continuous same-side closing frames with distinct
+`connection-origin` fidelity; peer-side packets remain independent and the
+native close-tail case remains unqualified.
+An event-driven path claiming a fresh OS PID on each packet must independently
+identify that packet and establish a sound delivery boundary.
 
 **Binary annotation options.** pcapng custom options carrying
 attribution in binary form alongside the text comment, reducing size
@@ -5979,7 +6044,7 @@ to section 6.2.
 | Q-14 | What is the first functional Deep Capture command path? | Build a narrow MVP over one stored target, known scoped proxy compatibility, explicit trust confirmation, a replaceable `mitmdump` backend boundary, session bundle output, compatibility fact updates, and controlled local verification | #219, #254 | **Resolved 2026-08-30.** `fragcap deep-capture` supports fact-backed cold Steam protocol and cold direct-executable launches. Warm Steam and warm direct cases are preflight refusals. It validates and retains the effective Capture launch before proxy or trust side effects, applies child-only proxy variables to a direct launch, refuses unknown compatibility and system-wide proxy fallback, writes the session bundle and local facts, and verifies with a controlled target path rather than game accounts. |
 | Q-15 | How are supported traffic types and target compatibility presented without guessing? | Publish an exact traffic-family reference and project the selected target's local facts through a read-only detail view | #220 | **Resolved 2026-08-26.** The public reference distinguishes Capture and Deep Capture outcomes for HTTP, HTTPS, WebSocket, non-HTTP TLS, QUIC, UDP, and plaintext traffic. `targets show` renders every local fact with launch case, source, and freshness, preserves conflicts, and reports unknown rather than inferring a title verdict. |
 | Q-16 | How can an unknown target produce the first Deep Capture compatibility evidence without weakening the ordinary safety gate? | Add an explicit, confirmed, bounded measurement workflow with separate reachability and TLS phases | #251 | **Resolved 2026-08-28.** `deep-capture --calibrate` measures one declared launch case, keeps reachability trust-free, gates TLS on current final-client routing, appends only direct observations to the existing store, and records phase and cleanup outcomes in the local bundle. Routing is no longer treated as proof of environment propagation. |
-| Q-17 | Does broad admission plus a 75 ms snapshot and finite owner wait retain independently witnessed 200-300 ms target flows, including a consumed 200 ms trigger cooldown? | S217 raw Npcap packet witness, exact ETW process-generation/tuple witness, and Fragcap output under idle and unrelated load | #638 | Open until same-source native parity and available zero-drop reports. |
+| Q-17 | Does broad admission, finite owner resolution, and bounded opening-sender TCP handoff retain independently witnessed 200-300 ms target-originated packets, including a consumed 200 ms trigger cooldown and sender-side closing frames? | S217 raw Npcap packet witness, exact ETW process-generation/tuple witness, observed TCP SYN/close continuity, and Fragcap fidelity readback under idle and unrelated load | #638 | Open until same-source native parity, connection-epoch countercases, and available zero-drop reports. |
 | Q-18 | Which stage saturates in a controlled managed workload and how much does the bounded queue correction reduce its losses? | Three identical managed gate-and-pipeline pairs with exact process-scope sentinels, plus candidate native managed load, stage timing, queue high water, driver availability, and manifest readback | #620 | Open until paired controlled improvement and native candidate accounting both pass. Preserve the historical live run's exact saturated stage as unknown unless separate native evidence identifies it. |
 
 Q-1 through Q-6 were answered by one reconnaissance session per focal

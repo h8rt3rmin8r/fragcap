@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check an S217 native short-flow case against two pcapng files and ETW facts.
+"""Check an S217 native short-flow case against packet sinks and ETW facts.
 
 The controlled runner supplies a sent marker ledger and exact process-generation
-ETW rows. This reader checks the actual raw Npcap and Fragcap packet files. It
-does not launch a capture or infer packet ownership from ETW alone.
+ETW rows. This reader checks the raw Npcap, Fragcap pcapng, and Fragcap packet
+JSON Lines files. It does not launch capture or infer ownership from ETW alone.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import re
 import struct
 import sys
 from collections import Counter, defaultdict
+from decimal import Decimal
 from pathlib import Path
 
 MARKER = re.compile(rb"S217-[0-9a-f]{16}")
@@ -60,7 +61,8 @@ def opts(data: bytes, endian: str) -> dict[int, bytes]:
     return values
 
 
-def flow_payload(frame: bytes, link: int) -> tuple[tuple, bytes, int | None]:
+def flow_payload(frame: bytes, link: int) -> tuple[tuple, bytes, int | None,
+                                                  int | None, int | None]:
     if link == 1:
         need(len(frame) >= 14, "short Ethernet frame")
         at = 14
@@ -106,19 +108,23 @@ def flow_payload(frame: bytes, link: int) -> tuple[tuple, bytes, int | None]:
         at += 40
         family = "ipv6"
     else:
-        return (), b"", None
+        return (), b"", None, None, None
     if proto == 6:
         need(at + 20 <= end, "short TCP header")
         sport, dport, sequence = struct.unpack_from("!HHI", frame, at)
+        acknowledgment = struct.unpack_from("!I", frame, at + 8)[0]
+        flags = frame[at + 13]
         size = (frame[at + 12] >> 4) * 4
         need(size >= 20 and at + size <= end, "invalid TCP header size")
-        return (family, "tcp", src, sport, dst, dport), frame[at + size:end], sequence
+        return ((family, "tcp", src, sport, dst, dport),
+                frame[at + size:end], sequence, flags, acknowledgment)
     if proto == 17:
         need(at + 8 <= end, "short UDP header")
         sport, dport, size = struct.unpack_from("!HHH", frame, at)
         need(size >= 8 and at + size <= end, "invalid UDP size")
-        return (family, "udp", src, sport, dst, dport), frame[at + 8:at + size], None
-    return (), b"", None
+        return ((family, "udp", src, sport, dst, dport),
+                frame[at + 8:at + size], None, None, None)
+    return (), b"", None, None, None
 
 
 def pcapng(path: Path) -> dict:
@@ -166,13 +172,14 @@ def pcapng(path: Path) -> dict:
             packet_opts = opts(body[20 + ((length + 3) & ~3):], endian)
             comment = packet_opts.get(1, b"").decode("utf-8")
             frame = body[20:20 + length]
-            flow, payload, sequence = flow_payload(
+            flow, payload, sequence, flags, acknowledgment = flow_payload(
                 frame, interfaces[iface][0])
             if flow:
                 packets.append((flow, payload, sequence, (high << 32) | low,
                                 comment,
                                 hashlib.sha256(frame).hexdigest(),
-                                frame_fingerprint(frame)))
+                                frame_fingerprint(frame), flags, acknowledgment,
+                                length == original))
         elif kind == 5:
             need(len(body) >= 12, "short interface statistics")
             iface = struct.unpack_from(endian + "I", body)[0]
@@ -190,6 +197,73 @@ def pcapng(path: Path) -> dict:
     need(application is not None and interfaces, "missing pcapng provenance")
     return {"application": application, "interfaces": interfaces,
             "packets": packets, "statistics": statistics}
+
+
+def verify_jsonl_packet_sink(path: Path, product: dict) -> int:
+    """Read the independent output format and pair each actual packet record."""
+    need(path.is_file(), "product packet JSON Lines sink missing")
+    rows = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            row = json.loads(line, parse_float=Decimal)
+        except (ValueError, TypeError) as exc:
+            raise InvalidEvidence(
+                f"invalid product packet JSON Lines record {number}") from exc
+        need(isinstance(row, dict), "product packet JSON Lines row is not an object")
+        rows.append(row)
+    need(len(rows) >= 2 and rows[0].get("type") == "header" and
+         rows[-1].get("type") == "trailer",
+         "product packet JSON Lines header or trailer missing")
+    need(rows[0].get("version", "").startswith("fragcap/") and
+         rows[0].get("interfaces") ==
+         [name for _, name in product["interfaces"]],
+         "product packet JSON Lines provenance or interface mismatch")
+    trailer = rows[-1]
+    need(type(trailer.get("packets")) is int and
+         trailer["packets"] >= len(rows) - 2 and
+         trailer.get("buffer_dropped") == 0 and
+         trailer.get("sink_dropped") == 0,
+         "product packet JSON Lines trailer reports missing packets or loss")
+    need(len(product["interfaces"]) == 1,
+         "native fixture needs one exact product interface")
+    link = product["interfaces"][0][0]
+    packets = product["packets"]
+    need(len(rows) - 2 == len(packets),
+         "product pcapng and JSON Lines packet counts differ")
+    for number, (row, packet) in enumerate(zip(rows[1:-1], packets), 1):
+        need("type" not in row and type(row.get("ts")) is Decimal and
+             row["ts"] >= 0 and row["ts"] * 1_000_000 == packet[3],
+             f"product JSON Lines packet {number} timestamp differs")
+        data = row.get("data")
+        need(isinstance(data, str) and
+             re.fullmatch(r"[0-9a-f]*", data) is not None and
+             type(row.get("len")) is int and len(data) == row["len"] * 2 and
+             type(row.get("orig_len")) is int and
+             row["orig_len"] >= row["len"],
+             f"product JSON Lines packet {number} lacks complete frame hex")
+        frame = bytes.fromhex(data)
+        flow, payload, sequence, flags, acknowledgment = flow_payload(frame, link)
+        need((flow, payload, sequence, hashlib.sha256(frame).hexdigest(),
+              frame_fingerprint(frame), flags, acknowledgment,
+              row["len"] == row["orig_len"]) ==
+             (packet[0], packet[1], packet[2], packet[5], packet[6],
+              packet[7], packet[8], packet[9]),
+             f"product JSON Lines packet {number} frame differs from pcapng")
+        fields = product_fields(packet[4])
+        for json_key, annotation_key in (("pid", "pid"), ("proc", "proc"),
+                                         ("role", "role"), ("stage", "stage"),
+                                         ("dir", "dir"), ("attr", "attr"),
+                                         ("flow_id", "flow_id")):
+            value = row.get(json_key)
+            if json_key == "pid" and value is not None:
+                need(type(value) is int, "JSON Lines packet PID is not an integer")
+                value = str(value)
+            need(value == fields.get(annotation_key),
+                 f"product JSON Lines packet {number} {json_key} differs")
+        need(row.get("iface") == rows[0]["interfaces"][0] and
+             row.get("proto") == flow[1],
+             f"product JSON Lines packet {number} interface or protocol differs")
+    return len(packets)
 
 
 def markers(packets: list[tuple]) -> dict[tuple, list[set[str]]]:
@@ -238,8 +312,7 @@ def tuple_key(row: dict) -> tuple:
     return family, protocol, src, ports[0], dst, ports[1]
 
 
-def product_owner(comment: str, target_pid: int) -> str:
-    """Classify a product packet without inventing an owner from its tuple."""
+def product_fields(comment: str) -> dict[str, str]:
     need(comment.startswith("fragcap:"), "product packet lacks attribution annotation")
     fields = {}
     for item in comment[len("fragcap:"):].split(";"):
@@ -248,8 +321,16 @@ def product_owner(comment: str, target_pid: int) -> str:
         need(key and key not in fields, "duplicate product annotation key")
         fields[key] = value
     fidelity = fields.get("attr")
-    need(fidelity in ("none", "live", "retained", "direct-route"),
+    need(fidelity in ("none", "live", "retained", "connection-origin",
+                      "direct-route"),
          "product attribution fidelity missing or invalid")
+    return fields
+
+
+def product_owner(comment: str, target_pid: int) -> str:
+    """Classify a product packet without inventing an owner from its tuple."""
+    fields = product_fields(comment)
+    fidelity = fields["attr"]
     if fidelity == "none":
         need(not any(key in fields for key in ("pid", "proc", "role", "stage")),
              "unresolved packet carries a fabricated process identity")
@@ -259,15 +340,170 @@ def product_owner(comment: str, target_pid: int) -> str:
     return "target" if fields["pid"] == str(target_pid) else "other"
 
 
+def verify_connection_origins(packets: list[tuple], target_flows: set[tuple],
+                              target_pid: int) -> tuple[list[tuple], list[tuple]]:
+    """Independently check the wire continuity behind inherited TCP labels.
+
+    The product annotation is an inference. The raw witness and ETW tuple proof
+    are checked separately by `verify`; a PID on this later frame is not a new
+    operating-system observation of its sender.
+    """
+    origins = []
+    close_origins = []
+    for packet in packets:
+        if product_fields(packet[4])["attr"] == "connection-origin":
+            need(packet[0] in target_flows and packet[0][1] == "tcp",
+                 "connection-origin labeled a peer or unproved flow")
+    for flow in sorted(target_flows):
+        if flow[1] != "tcp":
+            continue
+        epoch = None
+        last_syn_sequence = None
+        for packet in sorted((packet for packet in packets if packet[0] == flow),
+                             key=lambda packet: packet[3]):
+            payload, sequence, at, flags, ack = (packet[1], packet[2], packet[3],
+                                                  packet[7], packet[8])
+            fidelity = product_fields(packet[4])["attr"]
+            need(sequence is not None and flags is not None and ack is not None,
+                 "TCP frame lacks sequence or flag evidence")
+            if epoch is not None and (at < epoch["syn_at"] or
+                                      at - epoch["last_at"] > 30_000_000 or
+                                      (epoch["first_fin_at"] is not None and
+                                       at - epoch["first_fin_at"] > 30_000_000)):
+                epoch = None
+            initial_syn = bool(flags & 0x02 and not flags & 0x10)
+            if initial_syn:
+                need(not payload or fidelity != "connection-origin",
+                     "connection-origin used a SYN with application data")
+                same_isn_without_socket_proof = sequence == last_syn_sequence
+                last_syn_sequence = sequence
+                repeated = (epoch is not None and not payload and
+                            sequence == epoch["syn_sequence"] and
+                            epoch["first_fin_at"] is None)
+                if not repeated:
+                    epoch = None if payload else {
+                        "syn_at": at, "syn_sequence": sequence,
+                        "next_sequence": (sequence + 1) & 0xffffffff,
+                        "last_ack": None, "last_payload": None,
+                        "last_fin": None, "first_fin_at": None,
+                        "last_at": at, "live_proof": False,
+                        "same_isn_unproved": same_isn_without_socket_proof}
+                else:
+                    # The verifier has no socket-creation evidence to tell an
+                    # exact retransmission from tuple reuse with the same ISN.
+                    epoch["same_isn_unproved"] = True
+            if epoch is None:
+                need(fidelity != "connection-origin",
+                     "connection-origin lacks a raw payload-free opening SYN")
+                continue
+            continuous = True
+            if not initial_syn:
+                repeated_payload = (epoch["last_payload"] is not None and
+                                    (sequence, payload) == epoch["last_payload"])
+                repeated_fin = bool(flags & 0x01 and
+                                    epoch["last_fin"] == sequence)
+                in_sequence = sequence == epoch["next_sequence"]
+                continuous = in_sequence or repeated_payload or repeated_fin
+                need(fidelity != "connection-origin" or continuous,
+                     "connection-origin broke TCP sequence continuity")
+                if continuous:
+                    if flags & 0x10 and not repeated_payload and not repeated_fin:
+                        if (epoch["last_ack"] is not None and
+                            (ack - epoch["last_ack"]) & 0xffffffff >= 0x80000000):
+                            need(fidelity != "connection-origin",
+                                 "connection-origin acknowledgment regressed")
+                            continuous = False
+                        else:
+                            epoch["last_ack"] = ack
+                    if continuous and in_sequence:
+                        epoch["next_sequence"] = (sequence + len(payload) +
+                                                  bool(flags & 0x01)) & 0xffffffff
+                        if payload:
+                            epoch["last_payload"] = (sequence, payload)
+                        if flags & 0x01:
+                            epoch["last_fin"] = sequence
+                elif fidelity == "live":
+                    # A fresh socket answer is independent, but a sequence gap
+                    # cannot establish this observed epoch's origin.
+                    continue
+            if (continuous and fidelity == "live" and
+                    product_owner(packet[4], target_pid) == "target"):
+                epoch["live_proof"] = True
+            if fidelity == "connection-origin":
+                need(epoch["live_proof"],
+                     "connection-origin has no live owner proof before this packet")
+                need(not epoch["same_isn_unproved"],
+                     "connection-origin crossed a same-ISN SYN without socket proof")
+                origins.append(packet)
+                if flags & 0x01 or epoch["first_fin_at"] is not None:
+                    close_origins.append(packet)
+            epoch["last_at"] = max(epoch["last_at"], at)
+            if continuous and flags & 0x01 and epoch["first_fin_at"] is None:
+                epoch["first_fin_at"] = at
+            if flags & 0x04:
+                epoch = None
+    return origins, close_origins
+
+
+def match_target_occurrences(raw_packets: list[tuple], product_packets: list[tuple],
+                             target_flows: set[tuple]) -> dict[int, dict]:
+    """Pair each product packet with one exact raw occurrence, not just a hash."""
+    raw_groups = defaultdict(list)
+    product_groups = defaultdict(list)
+    for position, packet in enumerate(raw_packets):
+        if packet[0] in target_flows:
+            raw_groups[packet[0], packet[5]].append((position, packet))
+    for position, packet in enumerate(product_packets):
+        if packet[0] in target_flows:
+            product_groups[packet[0], packet[5]].append((position, packet))
+    need(raw_groups.keys() == product_groups.keys(),
+         "target packet flow and identity differ from Npcap witness")
+    occurrences = {}
+    raw_ordinals = Counter()
+    for packet in raw_packets:
+        if packet[0] not in target_flows:
+            continue
+        key = packet[0], packet[5], packet[3]
+        raw_ordinals[key] += 1
+        occurrences[id(packet)] = raw_ordinals[key]
+    paired = {}
+    for key, raw_group in raw_groups.items():
+        product_group = product_groups[key]
+        need(len(raw_group) == len(product_group),
+             "target packet occurrence count differs from Npcap witness")
+        raw_group.sort(key=lambda item: (item[1][3], item[0]))
+        product_group.sort(key=lambda item: (item[1][3], item[0]))
+        for (_, raw), (_, product) in zip(raw_group, product_group):
+            need(abs(raw[3] - product[3]) <= 10_000,
+                 "target packet timestamps differ by more than 10 ms")
+            paired[id(product)] = {
+                "flow": list(raw[0]), "frame_sha256": raw[5],
+                "raw_timestamp_us": raw[3],
+                "occurrence": occurrences[id(raw)]}
+        # Equal bytes and timestamps carry no identity with which to separate
+        # two copies. Mixed annotations could be paired in either order.
+        by_raw_instant = defaultdict(set)
+        for (_, raw), (_, product) in zip(raw_group, product_group):
+            by_raw_instant[raw[3]].add(product[4])
+        need(all(len(annotations) == 1 for annotations in by_raw_instant.values()),
+             "indistinguishable retransmits have conflicting annotations")
+    return paired
+
+
 def verify(manifest: dict) -> dict:
     need(manifest.get("schema") == "fragcap-s217-native-v1",
          "unknown evidence schema")
     raw_path = Path(manifest["raw_capture"])
     product_path = Path(manifest["product_capture"])
+    jsonl_path = Path(manifest["product_jsonl"])
     need(raw_path.resolve() != product_path.resolve(),
          "independent witness and product capture share one file")
+    need(jsonl_path.resolve() not in (raw_path.resolve(),
+                                      product_path.resolve()),
+         "product JSON Lines path collides with a pcapng witness")
     raw = pcapng(raw_path)
     product = pcapng(product_path)
+    jsonl_packet_count = verify_jsonl_packet_sink(jsonl_path, product)
     need(not raw["application"].startswith("fragcap/") and
          product["application"].startswith("fragcap/"),
          "recorder provenance does not establish independence")
@@ -332,24 +568,21 @@ def verify(manifest: dict) -> dict:
                                      if packet[0] in target_flows)
     need(raw_target_packets == product_target_packets,
          "target outbound packet identity or count differs from Npcap witness")
+    need(all(packet[9] for capture in (raw, product)
+             for packet in capture["packets"] if packet[0] in target_flows),
+         "target packet continuity cannot be proved from a truncated frame")
     need(all(product_owner(packet[4], target["pid"]) == "target"
              for packet in product["packets"] if packet[0] in target_flows),
          "target outbound packet was retained without exact target ownership")
+    paired = match_target_occurrences(
+        raw["packets"], product["packets"], target_flows)
+    origin_packets, close_origin_packets = verify_connection_origins(
+        product["packets"], target_flows, target["pid"])
     unrelated_flows = {tuple_key(row) for row in sent
                        if row["role"] == "unrelated"}
     need(all(product_owner(packet[4], target["pid"]) == "unresolved"
              for packet in product["packets"] if packet[0] in unrelated_flows),
          "known unrelated packet entered target output")
-    for fingerprint in raw_target_packets:
-        raw_times = sorted(packet[3] for packet in raw["packets"]
-                           if packet[0] in target_flows and
-                           packet[5] == fingerprint)
-        product_times = sorted(packet[3] for packet in product["packets"]
-                               if packet[0] in target_flows and
-                               packet[5] == fingerprint)
-        need(all(abs(left - right) <= 10_000 for left, right in
-                 zip(raw_times, product_times)),
-             "target packet timestamps differ by more than 10 ms")
     control = short = cooldown = None
     for row in sent:
         flow = tuple_key(row)
@@ -410,7 +643,11 @@ def verify(manifest: dict) -> dict:
              "short flow did not follow cooldown-pressure flow within 200 ms")
     result = {"schema": SCHEMA, "case_id": manifest["case_id"],
               "verdict": "packet_parity",
+              "product_jsonl_packet_count": jsonl_packet_count,
               "target_outbound_packets": sum(raw_target_packets.values()),
+              "connection_origin_frames": len(origin_packets),
+              "close_origin_receipts": [paired[id(packet)]
+                                        for packet in close_origin_packets],
               "target_markers": sum(row["role"] == "target" for row in sent),
               "unrelated_markers": sum(row["role"] == "unrelated" for row in sent),
               "unrelated_unresolved_retained": sum(

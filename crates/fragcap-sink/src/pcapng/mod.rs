@@ -591,6 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn connection_origin_packet_round_trips_through_pcapng_comment() {
+        let mut buf = Vec::new();
+        let mut writer = PcapngWriter::new(&mut buf).unwrap();
+        writer.declare_interface(&decl("eth0")).unwrap();
+        let mut packet = packet(1_500_000_000, 8);
+        packet.attribution = Some(Attribution::new(
+            7412,
+            "target.exe",
+            Fidelity::ConnectionOrigin,
+        ));
+        writer.write_packet(0, &packet).unwrap();
+
+        let epb = find_block(&buf, block_type::ENHANCED_PACKET).expect("packet block");
+        let body = &epb[8..epb.len() - 4];
+        let comment =
+            String::from_utf8(find_option(body, 20 + 8, opt::COMMENT).expect("packet annotation"))
+                .unwrap();
+        assert_eq!(
+            comment,
+            "fragcap:pid=7412;proc=target.exe;dir=unknown;attr=connection-origin"
+        );
+        let decoded = crate::annotation::Annotation::decode(&comment).unwrap();
+        assert_eq!(decoded.pid, Some(7412));
+        assert_eq!(decoded.fidelity, Fidelity::ConnectionOrigin);
+        assert_ne!(decoded.fidelity, Fidelity::Live);
+    }
+
+    #[test]
     fn packet_data_is_padded_without_inflating_the_declared_length() {
         for len in [1usize, 3, 4, 5, 60] {
             let mut buf = Vec::new();

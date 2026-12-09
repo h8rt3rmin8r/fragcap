@@ -877,7 +877,7 @@ impl Event {
                 }
                 if let Some(fidelity) = record.acquisition_fidelity {
                     line.push_str(",\"acquisition_fidelity\":");
-                    write_json_string(&format!("{fidelity:?}").to_ascii_lowercase(), &mut line);
+                    write_json_string(fragcap::sink::fidelity_str(fidelity), &mut line);
                 }
                 if let Some(pid) = record.output_owner_pid {
                     line.push_str(",\"output_owner_pid\":");
@@ -885,7 +885,7 @@ impl Event {
                 }
                 if let Some(fidelity) = record.output_fidelity {
                     line.push_str(",\"output_fidelity\":");
-                    write_json_string(&format!("{fidelity:?}").to_ascii_lowercase(), &mut line);
+                    write_json_string(fragcap::sink::fidelity_str(fidelity), &mut line);
                 }
                 if let Some(decision) = record.final_decision {
                     line.push_str(",\"final_decision\":");
@@ -2692,6 +2692,28 @@ mod tests {
         .render(UNIX_EPOCH);
         assert!(summary.contains("\"event\":\"capture.packet_trace_summary\""));
         assert!(summary.contains("\"retained\":1,\"omitted\":0"));
+    }
+
+    #[test]
+    fn packet_trace_uses_the_same_connection_origin_spelling_as_packet_outputs() {
+        let line = Event::CapturePacketTrace {
+            record: fragcap::PacketTraceRecord {
+                interface: fragcap::InterfaceId::new(0),
+                observed_unix_ns: 42,
+                frame_fingerprint: "ab".repeat(16),
+                flow: None,
+                tcp_flags: Some(0x11),
+                acquisition_owner_pid: Some(42),
+                acquisition_fidelity: Some(fragcap::Fidelity::Live),
+                output_owner_pid: Some(42),
+                output_fidelity: Some(fragcap::Fidelity::ConnectionOrigin),
+                final_decision: Some(fragcap::GateDecision::Admit),
+            },
+        }
+        .render(UNIX_EPOCH);
+        assert!(line.contains("\"acquisition_fidelity\":\"live\""));
+        assert!(line.contains("\"output_fidelity\":\"connection-origin\""));
+        assert!(!line.contains("connectionorigin"));
     }
 
     #[test]

@@ -39,7 +39,7 @@ from verify_s217_native_evidence import pcapng
 
 
 class NativeRunnerFixtureTests(unittest.TestCase):
-    def test_network_owner_readback_reports_ambiguous_tail_without_promoting_pid(self) -> None:
+    def test_network_owner_readback_requires_verified_inherited_close_tail(self) -> None:
         sent = [{"role": "target", "flow_role": "short", "family": "ipv4",
                  "protocol": "tcp",
                  "src": "127.0.0.1", "sport": 40000, "dst": "127.0.0.1",
@@ -73,41 +73,82 @@ class NativeRunnerFixtureTests(unittest.TestCase):
         packet = {"target_frame_decisions": [
             {"flow": ["ipv4", "tcp", "127.0.0.1", 40000,
                       "127.0.0.1", 65535],
-             "raw_timestamp_us": 5000, "output_owner_pid": None,
+             "frame_fingerprint": "a" * 32,
+             "frame_sha256": "b" * 64,
+             "raw_timestamp_us": 5000,
+             "occurrence": 1,
+             "tcp_sequence": 123, "tcp_flags": 0x11,
+             "source_received": True,
+             "output_owner_pid": 42,
+             "output_fidelity": "connection-origin",
              "final_decision": "Admit"},
         ]}
+        parity = {"close_origin_receipts": [{
+            "flow": ["ipv4", "tcp", "127.0.0.1", 40000,
+                     "127.0.0.1", 65535],
+            "frame_sha256": "b" * 64, "raw_timestamp_us": 5000,
+            "occurrence": 1}]}
         proof = verify_network_owner_readback(
-            events, owner, packet, sent, 42, "tcp", "idle")
+            events, owner, packet, sent, 42, "tcp", "idle", parity)
         self.assertEqual(proof["ambiguous_close_tail_frames"], 1)
-        self.assertEqual(proof["unattributed_close_tail_frames"], 1)
+        self.assertEqual(proof["unattributed_close_tail_frames"], 0)
+        self.assertEqual(proof["inherited_close_tail_frames"], 1)
         self.assertEqual(proof["network_owner_counts"]["disconnected"], 1)
+        saturated = verify_network_owner_readback(
+            events, owner, packet, sent, 42, "tcp", "saturated", parity)
+        self.assertEqual(saturated["inherited_close_tail_frames"], 1)
+        saturated_clean = verify_network_owner_readback(
+            events, {**owner, "observations": []}, packet, sent, 42,
+            "tcp", "saturated", parity)
+        self.assertEqual(saturated_clean["ambiguous_close_tail_frames"], 0)
         with self.assertRaisesRegex(NativeError, "owner trace was incomplete"):
             verify_network_owner_readback(
                 events, {**owner, "complete": False}, packet, sent, 42,
-                "tcp", "idle")
+                "tcp", "idle", parity)
         with self.assertRaisesRegex(NativeError, "provider .* not observed"):
             verify_network_owner_readback(
-                events[:2], owner, packet, sent, 42, "tcp", "idle")
+                events[:2], owner, packet, sent, 42, "tcp", "idle", parity)
         with self.assertRaisesRegex(NativeError, "summary was absent"):
             verify_network_owner_readback(
-                events[1:], owner, packet, sent, 42, "tcp", "idle")
+                events[1:], owner, packet, sent, 42, "tcp", "idle", parity)
         with self.assertRaisesRegex(NativeError, "reported loss"):
             verify_network_owner_readback(
                 [{**events[0], "queue_omitted": 1}, *events[1:]],
-                owner, packet, sent, 42, "tcp", "idle")
-        with self.assertRaisesRegex(NativeError, "without packet-specific proof"):
+                owner, packet, sent, 42, "tcp", "idle", parity)
+        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
             verify_network_owner_readback(
                 events, owner, {"target_frame_decisions": [
                     {**packet["target_frame_decisions"][0],
-                     "output_owner_pid": 42}]},
-                sent, 42, "tcp", "idle")
-        clean = verify_network_owner_readback(
-            events, {**owner, "observations": [
-                *owner["observations"],
-                {**owner["observations"][0], "reason": "resolved_retained",
-                 "snapshot_unix_ns": 5_000_200}]},
-            packet, sent, 42, "tcp", "idle")
-        self.assertEqual(clean["ambiguous_close_tail_frames"], 0)
+                     "output_owner_pid": None}]},
+                sent, 42, "tcp", "idle", parity)
+        for changed in ({"output_fidelity": "live"},
+                        {"source_received": False},
+                        {"tcp_flags": 0x02}):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(NativeError,
+                                            "lacks verified connection-origin"):
+                    verify_network_owner_readback(
+                        events, owner, {"target_frame_decisions": [
+                            {**packet["target_frame_decisions"][0], **changed}]},
+                        sent, 42, "tcp", "idle", parity)
+        with self.assertRaisesRegex(NativeError, "did not exercise ambiguous"):
+            verify_network_owner_readback(
+                events, {**owner, "observations": [
+                    *owner["observations"],
+                    {**owner["observations"][0], "reason": "resolved_retained",
+                     "snapshot_unix_ns": 5_000_200}]},
+                packet, sent, 42, "tcp", "idle", parity)
+        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
+            verify_network_owner_readback(
+                events, owner, packet, sent, 42, "tcp", "idle",
+                {"close_origin_receipts": []})
+        # The same frame can be retransmitted. A fingerprint from its other
+        # occurrence must not certify this particular close-tail decision.
+        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
+            verify_network_owner_readback(
+                events, owner, packet, sent, 42, "tcp", "idle",
+                {"close_origin_receipts": [{**parity["close_origin_receipts"][0],
+                                            "raw_timestamp_us": 5001}]})
 
     def test_owner_trace_keeps_all_candidate_rows_and_flags_omission(self) -> None:
         observations = [
@@ -175,8 +216,8 @@ class NativeRunnerFixtureTests(unittest.TestCase):
     def test_packet_trace_locates_an_exact_missing_frame_without_weakening_parity(self) -> None:
         flow = ("ipv4", "tcp", "127.0.0.1", 42000,
                 "127.0.0.1", 65535)
-        raw = [(flow, b"", 1, 100, "", "x" * 64, "a" * 32),
-               (flow, b"", 2, 101, "", "y" * 64, "b" * 32)]
+        raw = [(flow, b"", 1, 100, "", "x" * 64, "a" * 32, 0x10, 1),
+               (flow, b"", 2, 101, "", "y" * 64, "b" * 32, 0x11, 1)]
         events = [{"event": "capture.packet_trace", "frame_fingerprint": "a" * 32,
                    "proto": "tcp", "local": "127.0.0.1:42000",
                    "remote": "127.0.0.1:65535",
@@ -204,8 +245,8 @@ class NativeRunnerFixtureTests(unittest.TestCase):
     def test_packet_trace_does_not_match_retransmit_at_another_instant(self) -> None:
         flow = ("ipv4", "tcp", "127.0.0.1", 42000,
                 "127.0.0.1", 65535)
-        raw = [(flow, b"", 1, 100, "", "x" * 64, "a" * 32),
-               (flow, b"", 1, 1_000_000, "", "x" * 64, "a" * 32)]
+        raw = [(flow, b"", 1, 100, "", "x" * 64, "a" * 32, 0x10, 1),
+               (flow, b"", 1, 1_000_000, "", "x" * 64, "a" * 32, 0x10, 1)]
         events = [{"event": "capture.packet_trace", "frame_fingerprint": "a" * 32,
                    "proto": "tcp", "local": "127.0.0.1:42000",
                    "remote": "127.0.0.1:65535",

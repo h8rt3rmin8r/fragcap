@@ -1287,6 +1287,43 @@ impl RoleStampingAttributor {
     pub fn publisher(&self) -> BindingPublisher {
         self.publisher.clone()
     }
+
+    /// Resolve the socket that sent this exact TCP packet, rather than the
+    /// canonical loopback conversation's preferred profiled endpoint. Only a
+    /// live socket row in the bound process generation can seed a connection
+    /// origin; a retained row or PID 0 cannot.
+    pub fn resolve_tcp_sender(&self, packet: &CapturedPacket) -> Option<Attribution> {
+        let flow = packet.flow?;
+        if flow.proto != fragcap_core::flow::Proto::Tcp || packet.tcp_flags.is_none() {
+            return None;
+        }
+        let bytes = packet.data.get(packet.network_offset?..)?;
+        let head = fragcap_core::parse::raw_transport_head(bytes).ok()?;
+        if head.transport != flow.proto
+            || !((head.source == flow.local && head.destination == flow.remote)
+                || (head.source == flow.remote && head.destination == flow.local))
+        {
+            return None;
+        }
+        let oriented = FlowKey::new(flow.proto, head.source, head.destination);
+        let mut owner = self.inner.resolve(&oriented, packet.ts)?;
+        if owner.pid == 0 || owner.fidelity != Fidelity::Live || owner.socket_created_at.is_none() {
+            return None;
+        }
+        let snapshot = self.publisher.snapshot();
+        let binding = bound_at(&snapshot, owner.pid, packet.ts)?;
+        let started = binding.started?;
+        if owner.socket_created_at? < started {
+            return None;
+        }
+        if let Some(role) = &binding.role {
+            owner = owner.with_role(role);
+        }
+        if let Some(stage) = &binding.stage {
+            owner = owner.with_stage(stage.clone());
+        }
+        Some(owner)
+    }
 }
 
 impl FlowAttributor for RoleStampingAttributor {
@@ -3112,6 +3149,63 @@ mod stamping_tests {
                 .collect(),
         );
         stamper
+    }
+
+    #[test]
+    fn tcp_sender_proof_requires_a_known_process_generation() {
+        let client = addr("127.0.0.1:42000");
+        let peer = addr("127.0.0.1:41000");
+        let socket = crate::SocketTableEntry {
+            created: Some(Timestamp::from_nanos(12)),
+            ..crate::SocketTableEntry::tcp(client, peer, 7)
+        };
+        let inner = crate::SocketTableAttributor::new(
+            Box::new(crate::DeclaredTable::once(crate::SocketTable::new(
+                Timestamp::from_nanos(20),
+                vec![socket],
+            ))),
+            Box::new(crate::DeclaredNames::from([(7, "client.exe")])),
+            Arc::new(crate::TestClock::at(Timestamp::from_nanos(20))),
+            crate::AttributorConfig::default(),
+        );
+        inner.refresh().unwrap();
+        let stamper = RoleStampingAttributor::new(Arc::new(inner));
+        let mut bytes = [0_u8; 40];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = 6;
+        bytes[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+        bytes[20..22].copy_from_slice(&client.port().to_be_bytes());
+        bytes[22..24].copy_from_slice(&peer.port().to_be_bytes());
+        bytes[32] = 5 << 4;
+        bytes[33] = 0x10;
+        let raw = fragcap_core::packet::RawPacket::new(
+            Timestamp::from_nanos(20),
+            fragcap_core::packet::Payload::copy_from_slice(&bytes),
+            40,
+        );
+        let mut packet =
+            CapturedPacket::from_raw(raw, fragcap_core::interface::InterfaceId::new(0));
+        packet.flow = Some(FlowKey::new(Proto::Tcp, client, peer));
+        packet.network_offset = Some(0);
+        packet.tcp_flags = Some(0x10);
+
+        let publish = |started| {
+            stamper.publisher().publish_exact(vec![RoleBindingInterval {
+                pid: 7,
+                started,
+                exited: None,
+                role: Some(Arc::from("client")),
+                stage: None,
+            }]);
+        };
+        publish(None);
+        assert!(stamper.resolve_tcp_sender(&packet).is_none());
+        publish(Some(Timestamp::from_nanos(15)));
+        assert!(stamper.resolve_tcp_sender(&packet).is_none());
+        publish(Some(Timestamp::from_nanos(10)));
+        assert_eq!(stamper.resolve_tcp_sender(&packet).unwrap().pid, 7);
     }
 
     #[test]

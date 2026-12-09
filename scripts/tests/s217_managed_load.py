@@ -764,7 +764,8 @@ class UdpPeer:
 
 def marker_counts(capture: dict, role: bytes) -> Counter:
     found: Counter = Counter()
-    for flow, payload, _sequence, _time, _comment, _hash, _fingerprint in capture["packets"]:
+    for packet in capture["packets"]:
+        flow, payload, _sequence, _time, _comment, _hash, _fingerprint = packet[:7]
         if flow[1] != "udp" or not payload.startswith(PREFIX + role):
             continue
         require(len(payload) == 64 and not any(payload[13:]),
@@ -872,7 +873,8 @@ def inspect_packets(raw: Path, product: Path, sent: int, target_pid: int,
         require(set(raw_ids) == expected and set(raw_unrelated) == expected,
                 "independent Npcap witness missed target or unrelated load")
     unresolved_target_packets = 0
-    for _flow, payload, _sequence, _time, comment, _hash, _fingerprint in retained["packets"]:
+    for packet in retained["packets"]:
+        _flow, payload, _sequence, _time, comment, _hash, _fingerprint = packet[:7]
         if payload.startswith(PREFIX + b"T"):
             owner = product_owner(comment, target_pid)
             if allow_unresolved_target:
