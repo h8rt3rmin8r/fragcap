@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import ctypes
 import hashlib
 import json
@@ -187,6 +188,184 @@ def cleanup_exact(run_dir: Path) -> None:
     if run_dir.exists():
         shutil.rmtree(run_dir)
     require(not run_dir.exists(), "owned scratch remained after cleanup")
+
+
+def exact_driver_path(driver: Path) -> Path:
+    """Constrain service cleanup to this test's certified, direct scratch file."""
+    run_dir = driver.parent
+    root = ROOT / "target" / "s217-managed-window"
+    direct = run_dir == root
+    nested = (run_dir.name == "s217-managed-window" and
+              run_dir.parent.name.startswith("attempt-") and
+              len(run_dir.parent.name) == 10 and
+              run_dir.parent.name[8:].isdigit() and
+              run_dir.parent.parent == root)
+    require(driver.name == "WinDivert64.sys" and (direct or nested) and
+            driver.is_absolute() and driver.is_file() and
+            digest(driver) == HASHES["WinDivert64.sys"],
+            "driver cleanup requires an exact certified test-owned file")
+    for part in (driver, *driver.parents):
+        require(part.resolve(strict=False) == part.absolute() and
+                not part.is_symlink(),
+                "driver cleanup refuses a linked path")
+        if part == ROOT / "target":
+            break
+    return run_dir
+
+
+def prior_driver_binding(driver: Path, current_run: Path) -> Path:
+    """A prior attempt may be recovered only by a later matching attempt."""
+    exact_driver_path(driver)
+    require(current_run.name == "s217-managed-window" and
+            current_run.parent.parent == ROOT / "target" /
+            "s217-managed-window" and
+            current_run.parent.name.startswith("attempt-") and
+            len(current_run.parent.name) == 10 and
+            current_run.parent.name[8:].isdigit() and
+            driver.parent.parent.name.startswith("attempt-") and
+            int(driver.parent.parent.name[8:]) <
+            int(current_run.parent.name[8:]),
+            "driver recovery requires an earlier exact managed attempt")
+    return driver
+
+
+def _windows_command(arguments: list[str], timeout: float = 8) -> subprocess.CompletedProcess:
+    return subprocess.run(arguments, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=timeout,
+                          creationflags=CREATE_NO_WINDOW, check=False)
+
+
+def _service_state() -> str:
+    sc = str(Path(os.environ["SystemRoot"]) / "System32" / "sc.exe")
+    result = _windows_command([sc, "query", "WinDivert"])
+    if result.returncode != 0:
+        if "1060" in result.stdout + result.stderr:
+            return "absent"
+        if "1072" in result.stdout + result.stderr:
+            return "transition"
+        raise LoadError("WinDivert service state could not be read: " +
+                        (result.stderr or result.stdout)[-300:])
+    match = re.search(r"(?m)^\s*STATE\s*:\s*(\d+)\b", result.stdout)
+    require(match is not None, "WinDivert service returned no numeric state")
+    return {"1": "stopped", "4": "running"}.get(match.group(1), "transition")
+
+
+def _service_image() -> str | None:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Services\WinDivert") as key:
+            image, _ = winreg.QueryValueEx(key, "ImagePath")
+            service_type, _ = winreg.QueryValueEx(key, "Type")
+    except FileNotFoundError:
+        return None
+    require(service_type == 1 and isinstance(image, str),
+            "WinDivert is not the expected kernel service")
+    if image.startswith('"') and image.endswith('"'):
+        image = image[1:-1]
+    for prefix in ("\\??\\", "\\\\??\\"):
+        if image.startswith(prefix):
+            image = image[len(prefix):]
+            break
+    require(Path(image).is_absolute(),
+            "WinDivert service ImagePath is not an absolute file")
+    return str(Path(image).absolute())
+
+
+def _no_windivert_users() -> None:
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    tasks = _windows_command([str(system / "tasklist.exe"), "/fo", "csv", "/nh"])
+    require(tasks.returncode == 0,
+            "cannot enumerate test processes before driver cleanup")
+    forbidden = {"fragcap.exe", "s217-load-target.exe",
+                 "s217-load-unrelated.exe"}
+    running = {row[0].lower() for row in csv.reader(tasks.stdout.splitlines())
+               if row and len(row) >= 2}
+    require(not (running & forbidden),
+            "test process still runs; WinDivert service must remain loaded")
+    users = _windows_command([str(system / "tasklist.exe"), "/m",
+                              "WinDivert.dll", "/fo", "csv", "/nh"])
+    output = users.stdout.strip()
+    require((users.returncode == 0 or "INFO:" in output) and
+            (not output or output.startswith("INFO:")),
+            "WinDivert.dll user is present or cannot be excluded")
+
+
+def _exclusive_driver_file(driver: Path) -> bool:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = (ctypes.c_wchar_p, ctypes.c_uint32,
+                                   ctypes.c_uint32, ctypes.c_void_p,
+                                   ctypes.c_uint32, ctypes.c_uint32,
+                                   ctypes.c_void_p)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(driver), 0x80000000, 0, None, 3, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return False
+    kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel.CloseHandle(handle)
+    return True
+
+
+def release_owned_driver(driver: Path) -> dict:
+    """Unload only the certified test-owned service, with bounded readback."""
+    exact_driver_path(driver)
+    require(os.name == "nt" and
+            bool(ctypes.windll.shell32.IsUserAnAdmin()),
+            "driver cleanup requires the existing elevated test worker")
+    image = _service_image()
+    state = _service_state()
+    require((image is None and state == "absent") or
+            (image is not None and image.casefold() ==
+             str(driver.absolute()).casefold() and state != "absent"),
+            "WinDivert service ImagePath or state differs from test-owned driver")
+    was_present = state != "absent"
+    _no_windivert_users()
+    sc = str(Path(os.environ["SystemRoot"]) / "System32" / "sc.exe")
+    if state == "running":
+        fresh_image = _service_image()
+        require(fresh_image is not None and
+                fresh_image.casefold() == str(driver.absolute()).casefold()
+                and _service_state() == "running",
+                "WinDivert service changed before guarded stop")
+        _no_windivert_users()
+        stopped = _windows_command([sc, "stop", "WinDivert"])
+        require(stopped.returncode == 0,
+                "WinDivert service stop refused: " +
+                (stopped.stderr or stopped.stdout)[-300:])
+        deadline = time.monotonic() + 10
+        state = _service_state()
+        while state not in ("stopped", "absent") and time.monotonic() < deadline:
+            time.sleep(0.1)
+            state = _service_state()
+        require(state in ("stopped", "absent"),
+                "WinDivert service did not stop or disappear within ten seconds")
+    elif state != "absent":
+        require(state == "stopped",
+                "WinDivert service is transitioning; refusing cleanup")
+    if state != "absent":
+        fresh_image = _service_image()
+        delete_state = _service_state()
+        if delete_state == "absent" and fresh_image is None:
+            state = "absent"
+        else:
+            require(fresh_image is not None and
+                    fresh_image.casefold() == str(driver.absolute()).casefold()
+                    and delete_state == "stopped",
+                    "WinDivert service changed before guarded delete")
+            deleted = _windows_command([sc, "delete", "WinDivert"])
+            require(deleted.returncode == 0,
+                    "WinDivert service delete refused: " +
+                    (deleted.stderr or deleted.stdout)[-300:])
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if (_service_state() == "absent" and _service_image() is None and
+                _exclusive_driver_file(driver)):
+            return {"status": "released" if was_present else
+                    "not_found", "driver_path": str(driver),
+                    "service_absent": True, "driver_unlocked": True}
+        time.sleep(0.1)
+    raise LoadError("WinDivert service or test-owned driver remains after cleanup")
 
 
 def prepare(candidate: Path, run_dir: Path, report: Path,
@@ -1591,12 +1770,44 @@ def run_window(run_dir: Path) -> dict:
             raise LoadError(f"{exc}; managed recovery unverified, preserve "
                             f"{run_dir / 'managed' / 'bundle'}") from exc
         try:
+            if (run_dir / "WinDivert64.sys").is_file():
+                release_owned_driver(run_dir / "WinDivert64.sys")
             cleanup_exact(run_dir)
         except Exception as cleanup_error:
             raise LoadError(f"{exc}; cleanup failed: {cleanup_error}") from exc
         raise
+    checkpoint = None
     if passed:
-        cleanup_exact(run_dir)
+        # Keep the completed case measurements outside the removable run dir
+        # before touching a loaded driver file. A crash or Windows file lock
+        # must not erase the evidence or turn cleanup into a false pass.
+        checkpoint = run_dir.parent / "s217-managed-precleanup.json"
+        pending = {**result, "verdict": "pending_cleanup",
+                   "scratch_retained_for_diagnosis": True}
+        try:
+            write_report(checkpoint, pending)
+        except (LoadError, OSError) as exc:
+            return {**result, "verdict": "inconclusive",
+                    "reason": f"precleanup evidence write failed: {exc}",
+                    "scratch_retained_for_diagnosis": True}
+    if (run_dir / "managed" / "UNRESOLVED.txt").exists():
+        return {**result, "verdict": "inconclusive",
+                "reason": "managed session cleanup is unresolved; driver remains for recovery",
+                "cleanup_unverified": True}
+    try:
+        driver_cleanup = release_owned_driver(run_dir / "WinDivert64.sys")
+        result["driver_cleanup"] = driver_cleanup
+        if passed:
+            cleanup_exact(run_dir)
+    except Exception as exc:
+        return {**result, "verdict": "inconclusive",
+                "reason": f"owned driver or scratch cleanup failed: {exc}",
+                "scratch_retained_for_diagnosis": True,
+                "cleanup_unverified": True,
+                **({"precleanup_report": str(checkpoint)}
+                   if checkpoint is not None else {})}
+    if checkpoint is not None:
+        result["precleanup_report"] = str(checkpoint)
     return result
 
 

@@ -260,9 +260,20 @@ def verify_jsonl_packet_sink(path: Path, product: dict) -> int:
                 value = str(value)
             need(value == fields.get(annotation_key),
                  f"product JSON Lines packet {number} {json_key} differs")
-        need(row.get("iface") == rows[0]["interfaces"][0] and
-             row.get("proto") == flow[1],
-             f"product JSON Lines packet {number} interface or protocol differs")
+        need(row.get("iface") == rows[0]["interfaces"][0],
+             f"product JSON Lines packet {number} interface differs")
+        if "proto" not in row:
+            # The product omits protocol and endpoints when its own parser
+            # cannot form a flow key. Our independent raw-frame reader may
+            # still decode that frame. It must remain unattributed here.
+            need(fields.get("attr") == "none" and not any(
+                key in row for key in ("pid", "proc", "role", "stage",
+                                       "flow_id", "src", "dst", "local",
+                                       "remote")),
+                f"product JSON Lines packet {number} has owner without protocol")
+        else:
+            need(flow is not None and row["proto"] == flow[1],
+                 f"product JSON Lines packet {number} protocol differs")
     return len(packets)
 
 
@@ -639,8 +650,12 @@ def verify(manifest: dict) -> dict:
          control[0] + 250_000 <= short < control[1],
          "control flow did not span a short opening after trigger floor")
     if variant == "saturated":
-        need(cooldown is not None and 0 <= short - cooldown < 200_000,
-             "short flow did not follow cooldown-pressure flow within 200 ms")
+        # This proves sender order only. Waiting for Fragcap's accepted claim
+        # and preparing the short socket can exceed 200 ms after the cooldown
+        # send. The runner separately proves the actual accepted claim was
+        # within 200 ms before the short opening.
+        need(cooldown is not None and 0 <= short - cooldown,
+             "short flow did not follow cooldown-pressure flow")
     result = {"schema": SCHEMA, "case_id": manifest["case_id"],
               "verdict": "packet_parity",
               "product_jsonl_packet_count": jsonl_packet_count,

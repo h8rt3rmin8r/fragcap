@@ -21,9 +21,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Diagnostics::Etw::{
     ControlTraceW, EnableTraceEx2, StartTraceW, ENABLE_TRACE_PARAMETERS,
     EVENT_CONTROL_CODE_DISABLE_PROVIDER, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, TRACE_LEVEL_INFORMATION,
-    WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID,
 };
 
 use super::WatcherError;
@@ -115,10 +114,8 @@ pub struct Session {
     /// A session handle. Plain `u64` on this binding line.
     handle: u64,
     name: Vec<u16>,
-    /// The last loss counts a successful query returned. Held so that a later
-    /// query which fails does not make an incomplete trace look lossless: the
-    /// last known figures are returned instead of zero. Zero before any
-    /// successful read means "none observed yet", not "known lossless".
+    /// Final loss counts returned by the owned session STOP. Zero before STOP
+    /// means "none observed yet", not "known lossless".
     last_events: AtomicU64,
     last_buffers: AtomicU64,
     network_enabled: bool,
@@ -305,44 +302,13 @@ impl Session {
         &self.name
     }
 
-    /// Query the owned session by its exact name from a disposable worker.
-    /// The caller never waits for this Windows control call on a capture or
-    /// shutdown thread. A missing/stopped session returns no counters.
-    pub(super) fn query_lost_by_name(name: &[u16]) -> Option<(u64, u64)> {
-        let mut props = TraceProps::boxed();
-        // SAFETY: `name` is an owned, NUL-terminated session name copied from
-        // the live session; `props` is aligned and sized for ControlTraceW.
-        let rc = unsafe {
-            ControlTraceW(
-                0,
-                name.as_ptr(),
-                TraceProps::as_ptr(&mut props),
-                EVENT_TRACE_CONTROL_QUERY,
-            )
-        };
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        Some((
-            props.props.EventsLost as u64,
-            (props.props.LogBuffersLost as u64)
-                .saturating_add(props.props.RealTimeBuffersLost as u64),
-        ))
-    }
-
-    /// The last successful QUERY or STOP counts, without another ETW control
-    /// call. Shutdown must not issue a redundant QUERY before the owned STOP:
-    /// a blocking query would prevent the session from being stopped at all.
+    /// The final STOP counts, without another ETW control call. A concurrent
+    /// QUERY could delay or prevent the owned STOP from completing.
     pub(super) fn cached_lost(&self) -> (u64, u64) {
         (
             self.last_events.load(Ordering::Relaxed),
             self.last_buffers.load(Ordering::Relaxed),
         )
-    }
-
-    pub(super) fn cache_lost(&self, events: u64, buffers: u64) {
-        self.last_events.fetch_max(events, Ordering::Relaxed);
-        self.last_buffers.fetch_max(buffers, Ordering::Relaxed);
     }
 
     /// Stop only this session while its name and real-time consumer remain owned.

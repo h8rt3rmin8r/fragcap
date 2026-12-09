@@ -20,7 +20,8 @@ from launch_s217_combined_window import (ADMISSION, MANAGED, PWSH, RELAY,
                                          exact_paths,
                                          check_recovery_record,
                                          managed_suite_allowed,
-                                         recovery_binding, report_atomic,
+                                         recovery_binding, driver_recovery_binding,
+                                         report_atomic,
                                          run_suite)
 from s217_managed_load import PASS_VERDICT
 
@@ -212,6 +213,53 @@ class CombinedWindowTests(unittest.TestCase):
                 later.write_bytes(b"fixture")
                 with self.assertRaisesRegex(CombinedError, "prior-attempt"):
                     recovery_binding(later, admission, managed)
+
+    def test_driver_recovery_binding_rejects_wrong_or_newer_scratch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            prior = (root / "target" / "s217-managed-window" /
+                     "attempt-16" / "s217-managed-window" /
+                     "WinDivert64.sys")
+            prior.parent.mkdir(parents=True)
+            prior.write_bytes(b"fixture")
+            current = (root / "target" / "s217-managed-window" /
+                       "attempt-17" / "s217-managed-window")
+            with (patch.object(combined_module, "ROOT", root),
+                  patch.object(combined_module,
+                               "prior_driver_binding") as binding):
+                args = driver_recovery_binding(prior, current)
+                binding.assert_called_once_with(prior, current)
+                self.assertEqual(args, ["-RecoveryDriver", str(prior),
+                                        "-ExpectedRecoveryDriver",
+                                        digest(prior)])
+            self.assertEqual(driver_recovery_binding(None, current), [])
+
+    def test_driver_recovery_dry_run_binds_without_service_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            managed = base / "s217-managed-window"
+            managed.mkdir()
+            combined = base / "s217-combined-report.json"
+            previous = base / "previous" / "WinDivert64.sys"
+            with (patch.object(combined_module, "prepared",
+                               return_value={"candidate_sha256": "fixture"}),
+                  patch.object(combined_module,
+                               "prior_driver_binding") as binding,
+                  patch.object(combined_module, "release_owned_driver") as release,
+                  patch.object(combined_module, "run_suite") as suite,
+                  patch.object(combined_module.ctypes, "windll",
+                               create=True) as api):
+                api.shell32.IsUserAnAdmin.return_value = False
+                result = combined_module.worker(
+                    base / "s217-native-window", managed, combined,
+                    digest(Path(combined_module.__file__)),
+                    digest(ADMISSION), digest(MANAGED), True,
+                    recover_driver=previous)
+            self.assertEqual(result["status"], "dry_run_verified")
+            self.assertTrue(result["driver_recovery_bound"])
+            binding.assert_called_once_with(previous, managed)
+            release.assert_not_called()
+            suite.assert_not_called()
 
     def test_required_recovery_sidecar_cannot_disappear_before_suites(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

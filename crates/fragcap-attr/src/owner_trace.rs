@@ -22,11 +22,15 @@ use crate::table::SocketTableEntry;
 
 const REFRESH_LIMIT: usize = 512;
 const ROWS_PER_SOURCE_LIMIT: usize = 32;
-// Native short-flow fixtures can resolve the selected port more than 128 times
-// before the close tail. Keep the diagnostic bounded while retaining the full
-// observed fixture sequence for its independent readback gate.
-const SUCCESS_LIMIT: usize = 512;
-const MISS_LIMIT: usize = 1_024;
+// Pending packets can be resolved repeatedly while their gate waits. A native
+// saturated fixture made 917 successful lookup calls for only 62 captured
+// packets. Retain each exact call, including snapshot changes, with a bounded
+// margin; report any excess rather than silently dropping diagnostic evidence.
+const SUCCESS_LIMIT: usize = 4_096;
+// A saturated native short-flow fixture retried 1,066 unresolved decisions
+// before its close tail. Keep the diagnostic bounded with room for timing
+// variation while retaining the full sequence for independent readback.
+const MISS_LIMIT: usize = 4_096;
 
 /// One socket row as observed at a refresh. A retained row's `last_seen` is
 /// when it last appeared live, not when it disappeared.
@@ -223,9 +227,8 @@ impl OwnerTrace {
     }
 
     /// Called only for the selected port, after one immutable index was loaded.
-    /// Keep the first successful answers for context and the most recent
-    /// misses for close-path diagnosis. A burst cannot consume every slot
-    /// before the connection tail arrives.
+    /// Keep the first successful answers and the most recent misses for
+    /// close-path diagnosis. An overflow is always counted in readback.
     pub(crate) fn record_resolution(
         &self,
         index: &AttributionIndex,
@@ -326,6 +329,7 @@ mod tests {
     use super::*;
     use crate::index::RetentionMap;
     use crate::table::SocketTable;
+    use fragcap_core::attribution::Fidelity;
     use fragcap_core::flow::Proto;
     use std::collections::HashMap;
 
@@ -384,6 +388,83 @@ mod tests {
         assert_eq!(
             read.resolutions.last().unwrap().packet_at,
             at((MISS_LIMIT + 2) as i64)
+        );
+    }
+
+    #[test]
+    fn saturated_native_fixture_lookup_load_remains_complete() {
+        let trace = OwnerTrace::new(443);
+        let index = AttributionIndex::new(
+            SocketTable::empty(at(10)),
+            HashMap::new(),
+            RetentionMap::new(),
+            30,
+        );
+        let flow = FlowKey::new(
+            Proto::Tcp,
+            "[::1]:50000".parse().unwrap(),
+            "[::1]:443".parse().unwrap(),
+        );
+        for n in 0..1_066 {
+            trace.record_resolution(&index, &flow, at(n), None);
+        }
+        let read = trace.read();
+        assert_eq!(read.resolutions.len(), 1_066);
+        assert_eq!(read.resolution_omitted, 0);
+        assert_eq!(read.resolutions.first().unwrap().packet_at, at(0));
+        assert_eq!(read.resolutions.last().unwrap().packet_at, at(1_065));
+    }
+
+    #[test]
+    fn repeated_successes_above_the_native_fixture_load_remain_complete() {
+        let trace = OwnerTrace::new(443);
+        let index = AttributionIndex::new(
+            SocketTable::empty(at(10)),
+            HashMap::new(),
+            RetentionMap::new(),
+            30,
+        );
+        let flow = FlowKey::new(
+            Proto::Tcp,
+            "[::1]:50000".parse().unwrap(),
+            "[::1]:443".parse().unwrap(),
+        );
+        let owner = Attribution::new(42, "fixture.exe", Fidelity::Live);
+        for n in 0..1_200 {
+            trace.record_resolution(&index, &flow, at(n), Some(&owner));
+        }
+        let read = trace.read();
+        assert_eq!(read.resolutions.len(), 1_200);
+        assert_eq!(read.resolution_omitted, 0);
+        assert_eq!(read.resolutions.first().unwrap().packet_at, at(0));
+        assert_eq!(read.resolutions.last().unwrap().packet_at, at(1_199));
+    }
+
+    #[test]
+    fn successful_resolution_overflow_is_explicit() {
+        let trace = OwnerTrace::new(443);
+        let index = AttributionIndex::new(
+            SocketTable::empty(at(10)),
+            HashMap::new(),
+            RetentionMap::new(),
+            30,
+        );
+        let flow = FlowKey::new(
+            Proto::Tcp,
+            "127.0.0.1:50000".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        );
+        let owner = Attribution::new(42, "fixture.exe", Fidelity::Live);
+        for n in 0..SUCCESS_LIMIT + 3 {
+            trace.record_resolution(&index, &flow, at(n as i64), Some(&owner));
+        }
+        let read = trace.read();
+        assert_eq!(read.resolutions.len(), SUCCESS_LIMIT);
+        assert_eq!(read.resolution_omitted, 3);
+        assert_eq!(read.resolutions.first().unwrap().packet_at, at(0));
+        assert_eq!(
+            read.resolutions.last().unwrap().packet_at,
+            at((SUCCESS_LIMIT - 1) as i64)
         );
     }
 

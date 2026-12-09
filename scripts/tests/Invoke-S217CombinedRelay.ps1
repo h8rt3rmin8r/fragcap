@@ -19,6 +19,8 @@ param(
     [string]$ExpectedRecoveryHelper,
     [string]$ExpectedTraceStatusHelper,
     [string]$ExpectedTraceRecoveryModule,
+    [string]$RecoveryDriver,
+    [string]$ExpectedRecoveryDriver,
     [switch]$Worker,
     [switch]$DryRun,
     [string]$ProbePath,
@@ -115,6 +117,46 @@ function Assert-RecoveryBinding {
     return $true
 }
 
+function Assert-DriverRecoveryBinding {
+    if (-not $RecoveryDriver -and -not $ExpectedRecoveryDriver) { return $false }
+    if (-not $RecoveryDriver -or
+        $ExpectedRecoveryDriver -cnotmatch '^[0-9a-fA-F]{64}$' -or
+        -not [IO.Path]::IsPathFullyQualified($RecoveryDriver)) {
+        throw 'driver recovery requires exact path and SHA-256'
+    }
+    $target = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\target'))
+    $root = Join-Path $target 's217-managed-window'
+    $current = [IO.Path]::GetFullPath($ManagedRunDir)
+    $currentAttempt = [IO.Path]::GetFileName(
+        [IO.Path]::GetDirectoryName($current))
+    $prior = [IO.Path]::GetFullPath($RecoveryDriver)
+    $priorRun = [IO.Path]::GetDirectoryName($prior)
+    $priorAttemptDir = [IO.Path]::GetDirectoryName($priorRun)
+    $priorAttempt = [IO.Path]::GetFileName($priorAttemptDir)
+    if ([IO.Path]::GetFileName($current) -ine 's217-managed-window' -or
+        $currentAttempt -notmatch '^attempt-[0-9]{2}$' -or
+        [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($current)) -ine $root -or
+        $priorAttempt -notmatch '^attempt-[0-9]{2}$' -or
+        [int]$priorAttempt.Substring(8) -ge [int]$currentAttempt.Substring(8) -or
+        $prior -ine (Join-Path (Join-Path $priorAttemptDir `
+            's217-managed-window') 'WinDivert64.sys') -or
+        [IO.Path]::GetDirectoryName($priorAttemptDir) -ine $root) {
+        throw 'driver recovery requires an earlier exact managed attempt'
+    }
+    foreach ($path in @($target, $root, $priorAttemptDir, $priorRun, $prior,
+            (Split-Path -Parent $ManagedRunDir), $ManagedRunDir)) {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'driver recovery refuses a reparse point'
+        }
+    }
+    if ((Get-FileHash -LiteralPath $prior -Algorithm SHA256).Hash -ine
+            $ExpectedRecoveryDriver) {
+        throw 'driver recovery file changed after preparation'
+    }
+    return $true
+}
+
 function Invoke-HiddenJsonHelper([string]$Helper, [string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new($pwsh)
     $info.UseShellExecute = $false
@@ -201,6 +243,7 @@ try {
         throw 'S217 relay nonce is invalid'
     }
     $recoveryBound = Assert-RecoveryBinding
+    $driverRecoveryBound = Assert-DriverRecoveryBinding
     $readyPath = Join-Path $ManagedRunDir "relay-$RelayNonce.ready"
     $goPath = Join-Path $ManagedRunDir "relay-$RelayNonce.go"
     $startedPath = Join-Path $ManagedRunDir "relay-$RelayNonce.started"
@@ -233,6 +276,14 @@ try {
                 '-ExpectedRecoveryHelper', $ExpectedRecoveryHelper,
                 '-ExpectedTraceStatusHelper', $ExpectedTraceStatusHelper,
                 '-ExpectedTraceRecoveryModule', $ExpectedTraceRecoveryModule
+            )) {
+                [void]$info.ArgumentList.Add($argument)
+            }
+        }
+        if ($driverRecoveryBound) {
+            foreach ($argument in @(
+                '-RecoveryDriver', $RecoveryDriver,
+                '-ExpectedRecoveryDriver', $ExpectedRecoveryDriver
             )) {
                 [void]$info.ArgumentList.Add($argument)
             }
@@ -322,6 +373,10 @@ try {
         }
     }
 
+    if ($driverRecoveryBound -and -not (Assert-DriverRecoveryBinding)) {
+        throw 'driver recovery binding changed after parent GO'
+    }
+
     $info = [System.Diagnostics.ProcessStartInfo]::new($PythonExe)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -347,6 +402,9 @@ try {
     }
     if ($recoveryBound -and -not $DryRun -and -not $ProbePath) {
         $arguments += '--expect-trace-recovery'
+    }
+    if ($driverRecoveryBound -and -not $ProbePath) {
+        $arguments += @('--recover-driver', $RecoveryDriver)
     }
     foreach ($argument in $arguments) {
         [void]$info.ArgumentList.Add($argument)

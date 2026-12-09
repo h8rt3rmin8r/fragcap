@@ -400,6 +400,248 @@ class PlanRelayTests(unittest.TestCase):
 
 
 class OwnedCleanupTests(unittest.TestCase):
+    def test_passed_cases_survive_driver_file_cleanup_failure_without_false_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "s217-managed-window"
+            directory.mkdir()
+            with (mock.patch.object(fixture, "check_prepared", return_value={}),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "pre_effect_probe",
+                                    return_value={"authorization_closed": True}),
+                  mock.patch.object(fixture, "case",
+                                    side_effect=lambda _plan, _dir, kind, *_args:
+                                        {"case": kind}),
+                  mock.patch.object(fixture, "classify_case_status",
+                                    return_value="passed"),
+                  mock.patch.object(fixture, "native_gate_pass",
+                                    return_value=True),
+                  mock.patch.object(fixture, "release_owned_driver",
+                                    return_value={"status": "released"}),
+                  mock.patch.object(fixture, "cleanup_exact",
+                                    side_effect=PermissionError("driver in use"))):
+                api.shell32.IsUserAnAdmin.return_value = True
+                result = fixture.run_window(directory)
+            self.assertEqual(result["verdict"], "inconclusive")
+            self.assertEqual(result["case_count"], 3)
+            self.assertTrue(result["cleanup_unverified"])
+            self.assertIn("driver in use", result["reason"])
+            checkpoint = directory.parent / "s217-managed-precleanup.json"
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            self.assertEqual(saved["verdict"], "pending_cleanup")
+            self.assertEqual(saved["case_count"], 3)
+            self.assertEqual(len(saved["cases"]), 3)
+
+    def test_driver_cleanup_refusal_keeps_case_results_and_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "s217-managed-window"
+            directory.mkdir()
+            with (mock.patch.object(fixture, "check_prepared", return_value={}),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "pre_effect_probe", return_value={}),
+                  mock.patch.object(fixture, "case",
+                                    side_effect=lambda _plan, _dir, kind, *_args:
+                                        {"case": kind}),
+                  mock.patch.object(fixture, "classify_case_status",
+                                    return_value="passed"),
+                  mock.patch.object(fixture, "native_gate_pass",
+                                    return_value=True),
+                  mock.patch.object(fixture, "release_owned_driver",
+                                    side_effect=fixture.LoadError(
+                                        "service path mismatch"))):
+                api.shell32.IsUserAnAdmin.return_value = True
+                result = fixture.run_window(directory)
+            self.assertEqual(result["verdict"], "inconclusive")
+            self.assertEqual(result["case_count"], 3)
+            self.assertTrue(result["cleanup_unverified"])
+            self.assertTrue(directory.exists())
+            self.assertIn("service path mismatch", result["reason"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows driver cleanup contract")
+    def test_driver_release_requires_matching_image_before_service_effect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            later = (root / "target" / "s217-managed-window" /
+                     "attempt-17" / "s217-managed-window")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"]),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "_service_state",
+                                    return_value="running"),
+                  mock.patch.object(fixture, "_service_image",
+                                    return_value=str(root / "unrelated.sys")),
+                  mock.patch.object(fixture, "_windows_command") as command):
+                api.shell32.IsUserAnAdmin.return_value = True
+                self.assertEqual(fixture.prior_driver_binding(driver, later),
+                                 driver)
+                with self.assertRaisesRegex(fixture.LoadError, "ImagePath"):
+                    fixture.release_owned_driver(driver)
+                command.assert_not_called()
+
+    def test_prior_driver_binding_refuses_same_or_newer_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"])):
+                older = (root / "target" / "s217-managed-window" /
+                         "attempt-15" / "s217-managed-window")
+                same = driver.parent
+                newer = (root / "target" / "s217-managed-window" /
+                         "attempt-17" / "s217-managed-window")
+                with self.assertRaisesRegex(fixture.LoadError,
+                                            "earlier exact managed"):
+                    fixture.prior_driver_binding(driver, older)
+                with self.assertRaisesRegex(fixture.LoadError,
+                                            "earlier exact managed"):
+                    fixture.prior_driver_binding(driver, same)
+                self.assertEqual(fixture.prior_driver_binding(driver, newer),
+                                 driver)
+
+    @unittest.skipUnless(os.name == "nt", "Windows driver cleanup contract")
+    def test_driver_release_refuses_active_fixture_before_service_effect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"]),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "_service_state",
+                                    return_value="running"),
+                  mock.patch.object(fixture, "_service_image",
+                                    return_value=str(driver)),
+                  mock.patch.object(fixture, "_no_windivert_users",
+                                    side_effect=fixture.LoadError(
+                                        "fixture still running")),
+                  mock.patch.object(fixture, "_windows_command") as command):
+                api.shell32.IsUserAnAdmin.return_value = True
+                with self.assertRaisesRegex(fixture.LoadError,
+                                            "fixture still running"):
+                    fixture.release_owned_driver(driver)
+                command.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows driver cleanup contract")
+    def test_driver_release_stops_deletes_and_proves_file_unlocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"]),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "_service_state",
+                                    side_effect=["running", "running",
+                                                 "stopped", "stopped",
+                                                 "stopped", "absent"]),
+                  mock.patch.object(fixture, "_service_image",
+                                    side_effect=[str(driver), str(driver),
+                                                 str(driver), None]),
+                  mock.patch.object(fixture, "_no_windivert_users"),
+                  mock.patch.object(fixture, "_exclusive_driver_file",
+                                    return_value=True),
+                  mock.patch.object(fixture, "_windows_command",
+                                    return_value=subprocess.CompletedProcess(
+                                        [], 0, "", "")) as command):
+                api.shell32.IsUserAnAdmin.return_value = True
+                result = fixture.release_owned_driver(driver)
+            self.assertEqual(result["status"], "released")
+            self.assertEqual(command.call_count, 2)
+            self.assertEqual(command.call_args_list[0].args[0][-2:],
+                             ["stop", "WinDivert"])
+            self.assertEqual(command.call_args_list[1].args[0][-2:],
+                             ["delete", "WinDivert"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows driver cleanup contract")
+    def test_driver_release_accepts_service_auto_removal_after_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"]),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "_service_state",
+                                    side_effect=["running", "running",
+                                                 "absent", "absent"]),
+                  mock.patch.object(fixture, "_service_image",
+                                    side_effect=[str(driver), str(driver), None]),
+                  mock.patch.object(fixture, "_no_windivert_users"),
+                  mock.patch.object(fixture, "_exclusive_driver_file",
+                                    return_value=True),
+                  mock.patch.object(fixture, "_windows_command",
+                                    return_value=subprocess.CompletedProcess(
+                                        [], 0, "", "")) as command):
+                api.shell32.IsUserAnAdmin.return_value = True
+                result = fixture.release_owned_driver(driver)
+            self.assertEqual(result["status"], "released")
+            self.assertEqual(command.call_count, 1)
+            self.assertEqual(command.call_args.args[0][-2:],
+                             ["stop", "WinDivert"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows driver cleanup contract")
+    def test_driver_replacement_before_stop_or_delete_has_no_effect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = (root / "target" / "s217-managed-window" /
+                      "attempt-16" / "s217-managed-window" /
+                      "WinDivert64.sys")
+            driver.parent.mkdir(parents=True)
+            driver.write_bytes(b"certified fixture")
+            with (mock.patch.object(fixture, "ROOT", root),
+                  mock.patch.object(fixture, "digest",
+                                    return_value=fixture.HASHES[
+                                        "WinDivert64.sys"]),
+                  mock.patch.object(fixture.ctypes, "windll", create=True) as api,
+                  mock.patch.object(fixture, "_no_windivert_users"),
+                  mock.patch.object(fixture, "_windows_command") as command):
+                api.shell32.IsUserAnAdmin.return_value = True
+                with (mock.patch.object(fixture, "_service_state",
+                                        return_value="running"),
+                      mock.patch.object(fixture, "_service_image",
+                                        side_effect=[str(driver),
+                                                     str(root / "replaced.sys")])):
+                    with self.assertRaisesRegex(fixture.LoadError,
+                                                "before guarded stop"):
+                        fixture.release_owned_driver(driver)
+                command.assert_not_called()
+                with (mock.patch.object(fixture, "_service_state",
+                                        return_value="stopped"),
+                      mock.patch.object(fixture, "_service_image",
+                                        side_effect=[str(driver),
+                                                     str(root / "replaced.sys")])):
+                    with self.assertRaisesRegex(fixture.LoadError,
+                                                "before guarded delete"):
+                        fixture.release_owned_driver(driver)
+                command.assert_not_called()
+
     def test_prepared_validation_failure_removes_exact_agent_scratch(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "s217-managed-window"

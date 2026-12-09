@@ -25,16 +25,13 @@
 //! interleaved with the tee's packets by timestamp. A live capture reaches the
 //! same driver with events arriving on a channel instead of pre-collected.
 
+#[cfg(all(feature = "etw", windows))]
+use fragcap::attr::network_owner::{Ledger as NetworkOwnerLedger, NetworkEvent};
+use fragcap::core::CaptureStats;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Once};
-#[cfg(all(feature = "etw", windows))]
-use std::time::{Duration, Instant};
-
-#[cfg(all(feature = "etw", windows))]
-use fragcap::attr::network_owner::{Ledger as NetworkOwnerLedger, NetworkEvent};
-use fragcap::core::CaptureStats;
 // The stamper's active_endpoints (profiled-filtered, slice 015) is read for the
 // filter-narrowed event; the trait brings the method into scope.
 use fragcap::core::FlowAttributor;
@@ -1953,7 +1950,7 @@ fn capture_live(
     } else {
         // The output lane can still hold a closing packet for up to 250 ms
         // after the session stops. Keep the independent ETW receiver and its
-        // fresh loss check moving until that lane finishes; joining the
+        // callback diagnostics moving until that lane finishes; joining the
         // pipeline without pumping here strands exactly the final close tail.
         if let (Some(events), Some(ledger), Some(watcher)) = (
             components.network_events.as_ref(),
@@ -1961,20 +1958,10 @@ fn capture_live(
             components.watcher.as_ref(),
         ) {
             while !handle.as_ref().expect("pipeline handle").is_finished() {
-                network_pump.poll(
-                    events,
-                    ledger,
-                    |loss| watcher.network_event_status(loss),
-                    || watcher.start_network_loss_query(),
-                );
+                network_pump.poll(events, ledger, || watcher.network_event_status());
                 std::thread::sleep(Duration::from_millis(5));
             }
-            network_pump.poll(
-                events,
-                ledger,
-                |loss| watcher.network_event_status(loss),
-                || watcher.start_network_loss_query(),
-            );
+            network_pump.poll(events, ledger, || watcher.network_event_status());
         }
         emit_capture_shutdown_phase(emitter, return_started, "pipeline_join_start");
         let report: PipelineReport = handle
@@ -2136,12 +2123,6 @@ fn capture_live(
 struct NetworkPumpState {
     parse_seen: u64,
     queue_seen: u64,
-    disconnect_verified: u64,
-    disconnect_pending: u64,
-    disconnect_seen_at: Instant,
-    query_at: Instant,
-    pending_query: Option<Receiver<Option<fragcap::attr::ProviderLossStatus>>>,
-    query_generation: u64,
 }
 
 #[cfg(all(feature = "etw", windows))]
@@ -2150,12 +2131,6 @@ impl NetworkPumpState {
         Self {
             parse_seen: 0,
             queue_seen: 0,
-            disconnect_verified: 0,
-            disconnect_pending: 0,
-            disconnect_seen_at: Instant::now(),
-            query_at: Instant::now() - Duration::from_millis(20),
-            pending_query: None,
-            query_generation: 0,
         }
     }
 
@@ -2163,78 +2138,20 @@ impl NetworkPumpState {
         &mut self,
         events: &Receiver<NetworkEvent>,
         ledger: &Arc<std::sync::Mutex<NetworkOwnerLedger>>,
-        status: impl FnOnce(
-            Option<fragcap::attr::ProviderLossStatus>,
-        ) -> Option<fragcap::attr::NetworkEventStatus>,
-        start_query: impl FnOnce() -> Option<Receiver<Option<fragcap::attr::ProviderLossStatus>>>,
+        status: impl FnOnce() -> Option<fragcap::attr::NetworkEventStatus>,
     ) {
-        let mut drained = false;
         for _ in 0..512 {
             match events.try_recv() {
                 Ok(event) => ledger.lock().expect("network owner ledger").observe(event),
-                Err(_) => {
-                    drained = true;
-                    break;
-                }
+                Err(_) => break,
             }
         }
-        let disconnected = ledger
-            .lock()
-            .expect("network owner ledger")
-            .counts()
-            .disconnected;
-        if disconnected > self.disconnect_pending {
-            self.disconnect_pending = disconnected;
-            self.disconnect_seen_at = Instant::now();
-        }
-        let query_result =
-            self.pending_query
-                .as_ref()
-                .and_then(|pending| match pending.try_recv() {
-                    Ok(result) => Some(result),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                });
-        if query_result.is_some() {
-            self.pending_query = None;
-        }
-        // A query requested before a later disconnect cannot certify the
-        // later connection generation, even if Windows returns afterward.
-        let current_result = query_result.filter(|_| self.query_generation == disconnected);
-        if let Some(status) = status(current_result.flatten()) {
+        if let Some(status) = status() {
             let mut owner = ledger.lock().expect("network owner ledger");
             owner.report_decode_failures(status.parse_failed.saturating_sub(self.parse_seen));
             owner.report_queue_omissions(status.queue_omitted.saturating_sub(self.queue_seen));
             self.parse_seen = status.parse_failed;
             self.queue_seen = status.queue_omitted;
-            if current_result.is_some() {
-                match status.provider_loss {
-                    Some(loss) => {
-                        owner.record_provider_counters(
-                            Some((loss.events_lost, loss.buffers_lost)),
-                            loss.as_of,
-                        );
-                        self.disconnect_verified = disconnected;
-                    }
-                    None => owner.record_provider_counters(None, Timestamp::from_nanos(0)),
-                }
-            }
-        }
-        if drained
-            && self.pending_query.is_none()
-            && disconnected > self.disconnect_verified
-            && self.disconnect_seen_at.elapsed() >= Duration::from_millis(5)
-            && self.query_at.elapsed() >= Duration::from_millis(20)
-        {
-            self.query_at = Instant::now();
-            self.query_generation = disconnected;
-            self.pending_query = start_query();
-            if self.pending_query.is_none() {
-                ledger
-                    .lock()
-                    .expect("network owner ledger")
-                    .record_provider_counters(None, Timestamp::from_nanos(0));
-            }
         }
     }
 }
@@ -2327,14 +2244,9 @@ fn drive_live(
         if let (Some(events), Some(ledger), Some(watcher)) =
             (network_events, network_owner, watcher)
         {
-            // Drain bounded diagnostic evidence. A provider query reports
-            // ETW loss, but cannot establish packet-level owner proof.
-            network_pump.poll(
-                events,
-                ledger,
-                |loss| watcher.network_event_status(loss),
-                || watcher.start_network_loss_query(),
-            );
+            // Drain bounded callback diagnostics. The final ETW STOP reports
+            // provider loss; neither establishes packet-level owner proof.
+            network_pump.poll(events, ledger, || watcher.network_event_status());
         }
         if let Some(watcher) = watcher {
             let report = watcher.report();
@@ -3228,13 +3140,12 @@ mod tests {
 
     #[cfg(all(feature = "etw", windows))]
     #[test]
-    fn network_pump_drains_queued_events_and_reports_provider_loss() {
+    fn network_pump_drains_queued_events_without_live_provider_query() {
         use super::NetworkPumpState;
         use fragcap::attr::network_owner::{EventKind, Ledger, LedgerBounds, NetworkEvent};
-        use fragcap::attr::{NetworkEventStatus, ProviderLossStatus};
+        use fragcap::attr::NetworkEventStatus;
         use fragcap::core::{FlowKey, Proto};
         use std::sync::{mpsc, Mutex};
-        use std::time::Duration;
 
         let target = FlowKey::new(
             Proto::Tcp,
@@ -3275,37 +3186,27 @@ mod tests {
             .unwrap();
         }
         let mut pump = NetworkPumpState::new();
-        let status = |loss| {
+        let status = || {
             Some(NetworkEventStatus {
-                provider_loss: loss,
-                parse_failed: 0,
-                queue_omitted: 0,
+                provider_loss: None,
+                parse_failed: 3,
+                queue_omitted: 2,
                 finalized: false,
             })
         };
-        pump.poll(&rx, &ledger, status, || {
-            panic!("a backlogged queue cannot start a loss query")
-        });
+        pump.poll(&rx, &ledger, status);
         assert_eq!(ledger.lock().unwrap().counts().disconnected, 1);
         assert_eq!(ledger.lock().unwrap().counts().observed, 512);
-        std::thread::sleep(Duration::from_millis(6));
-        let (query_tx, query_rx) = mpsc::sync_channel(1);
-        pump.poll(&rx, &ledger, status, || Some(query_rx));
+        pump.poll(&rx, &ledger, status);
         assert_eq!(ledger.lock().unwrap().counts().observed, 513);
-        query_tx
-            .send(Some(ProviderLossStatus {
-                events_lost: 0,
-                buffers_lost: 0,
-                as_of: Timestamp::from_nanos(31),
-            }))
-            .unwrap();
-        pump.poll(&rx, &ledger, status, || {
-            panic!("completed query should be accepted before another starts")
-        });
+        pump.poll(&rx, &ledger, status);
         let counts = ledger.lock().unwrap().counts();
-        assert_eq!(counts.provider_queries_verified, 1);
+        assert_eq!(counts.provider_queries_verified, 0);
+        assert_eq!(counts.provider_queries_unavailable, 0);
         assert_eq!(counts.provider_lost, 0);
         assert_eq!(counts.provider_buffers_lost, 0);
+        assert_eq!(counts.decode_failed, 3);
+        assert_eq!(counts.queue_omitted, 2);
     }
 
     #[test]

@@ -574,11 +574,35 @@ def _exact_flow(event: dict, sent: dict) -> bool:
 
 def wait_cooldown_claim(events: queue.Queue, history: list[dict],
                         cooldown: dict, deadline: float) -> dict:
-    """Wait for the fixture's own accepted claim before opening the target."""
+    """Wait for fresh, non-target limiter pressure before opening the target."""
     def accepted(event: dict) -> bool:
-        return event.get("accepted") is True and _exact_flow(event, cooldown)
+        if event.get("accepted") is not True or event.get("event") != "capture.refresh_trigger":
+            return False
+        instant = event.get("request_unix_ns")
+        if (type(instant) is not int or
+                not 0 <= time.time_ns() - instant <= 75_000_000):
+            return False
+        if _exact_flow(event, cooldown):
+            return True
+        # The fixture's cooldown request can be denied when another flow
+        # already occupies the shared limiter. A different protocol or address
+        # family cannot be one of this fixture's target flows. Accept that
+        # ambient claim only for a different protocol or family; freshness
+        # above leaves time to prepare the short socket inside the 200 ms
+        # window. Final readback checks the exact interval for either origin.
+        if event.get("proto") not in ("tcp", "udp"):
+            return False
+        try:
+            local_ip = ipaddress.ip_address(_endpoint(event["local"])[0])
+            remote_ip = ipaddress.ip_address(_endpoint(event["remote"])[0])
+            fixture_ip = ipaddress.ip_address(cooldown["src"])
+        except (KeyError, ValueError, TypeError, NativeError):
+            return False
+        return (event["proto"] != cooldown["protocol"] or
+                local_ip.version != fixture_ip.version or
+                remote_ip.version != fixture_ip.version)
 
-    for event in history:
+    for event in reversed(history):
         if accepted(event):
             return event
     while time.monotonic() < deadline:
@@ -593,7 +617,7 @@ def wait_cooldown_claim(events: queue.Queue, history: list[dict],
                               str(event.get("message", "no message"))[-400:])
         if event.get("event") == "session.complete":
             raise NativeError("Fragcap completed before cooldown claim")
-    raise NativeError("exact unrelated cooldown claim was not accepted")
+    raise NativeError("no fresh non-target cooldown-pressure claim was accepted")
 
 
 def send_fixture_command(proc: subprocess.Popen, command: str) -> None:
@@ -983,9 +1007,11 @@ def verify_network_owner_readback(events: list[dict], owner_trace: dict,
     result = {"owner_trace_complete": True,
               "network_provider_enabled": True,
               "network_owner_counts": {name: summary[name] for name in count_names},
+              "close_tail_frames": 0,
               "ambiguous_close_tail_frames": 0,
               "unattributed_close_tail_frames": 0,
-              "inherited_close_tail_frames": 0}
+              "inherited_close_tail_frames": 0,
+              "live_close_tail_frames": 0}
     if protocol != "tcp":
         return result
     short = [row for row in sent if row.get("role") == "target" and
@@ -1014,12 +1040,20 @@ def verify_network_owner_readback(events: list[dict], owner_trace: dict,
     ambiguous_packets = {instant for instant, row in last_lookup.items()
                          if row.get("reason") ==
                          "live_retained_cross_owner"}
+    # The later diagnostic socket snapshot can become ambiguous after a
+    # close packet was already admitted with exact live ownership. Preserve
+    # that timing distinction: it does not turn a live label into an inferred
+    # one or invalidate a correctly captured close.
     tail = [row for row in packet_trace["target_frame_decisions"]
             if row.get("flow") == list(tuple_key(source)) and
             type(row.get("raw_timestamp_us")) is int and
             abs(row["raw_timestamp_us"] - source["end_us"]) <= 1_000 and
-            row["raw_timestamp_us"] * 1000 in ambiguous_packets]
-    result["ambiguous_close_tail_frames"] = len(tail)
+            type(row.get("tcp_flags")) is int and
+            row["tcp_flags"] & 0x05]
+    ambiguous_tail = [row for row in tail if
+                      row["raw_timestamp_us"] * 1000 in ambiguous_packets]
+    result["close_tail_frames"] = len(tail)
+    result["ambiguous_close_tail_frames"] = len(ambiguous_tail)
     result["unattributed_close_tail_frames"] = sum(
         row.get("output_owner_pid") is None for row in tail)
     verified = {
@@ -1033,18 +1067,21 @@ def verify_network_owner_readback(events: list[dict], owner_trace: dict,
         row.get("output_owner_pid") == target_pid and
         row.get("output_fidelity") == "connection-origin" and
         is_verified(row) for row in tail)
-    if variant == "idle":
-        require(tail, "native TCP close-tail fixture did not exercise ambiguous ownership")
+    result["live_close_tail_frames"] = sum(
+        row.get("output_owner_pid") == target_pid and
+        row.get("output_fidelity") == "live" for row in tail)
+    require(tail, "native TCP close-tail fixture lacks a closing frame")
     require(all(row.get("source_received") is True and
                 row.get("final_decision") == "Admit" and
                 row.get("output_owner_pid") == target_pid and
-                row.get("output_fidelity") == "connection-origin" and
-                is_verified(row) and
+                (row.get("output_fidelity") == "live" or
+                 row.get("output_fidelity") == "connection-origin" and
+                 is_verified(row)) and
                 type(row.get("tcp_sequence")) is int and
                 type(row.get("tcp_flags")) is int and
-                row["tcp_flags"] & 0x11 for row in tail),
-            "ambiguous TCP close tail lacks verified connection-origin "
-            "continuity and distinct inferred fidelity")
+                row["tcp_flags"] & 0x05 for row in tail),
+            "TCP close tail lacks exact live ownership or verified "
+            "connection-origin continuity and distinct inferred fidelity")
     return result
 
 

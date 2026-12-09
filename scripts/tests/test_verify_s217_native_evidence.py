@@ -11,8 +11,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_s217_native_window import (NativeError,
+                                    verify_parity_then_refresh)
 from verify_s217_native_evidence import (InvalidEvidence, frame_fingerprint,
-                                         markers, pcapng, product_fields, verify)
+                                         markers, pcapng, product_fields, verify,
+                                         verify_jsonl_packet_sink)
 
 
 class FingerprintTests(unittest.TestCase):
@@ -215,6 +218,33 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual(proof["verdict"], "packet_parity")
         self.assertEqual(proof["product_jsonl_packet_count"], 2)
         self.assertEqual(len(pcapng(self.raw)["packets"]), 3)
+
+    def test_unparsed_unrelated_frame_omits_protocol_without_losing_wire_parity(self) -> None:
+        unrelated = {**self.sent[2],
+                     "comment": "fragcap:dir=unknown;attr=none"}
+        self.write_product_rows([self.sent[0], unrelated])
+        records = self.product_jsonl.read_text(encoding="utf-8").splitlines()
+        packet = json.loads(records[2])
+        for key in ("proto", "src", "dst"):
+            packet.pop(key)
+        records[2] = json.dumps(packet)
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        self.assertEqual(verify_jsonl_packet_sink(
+            self.product_jsonl, pcapng(self.product)), 2)
+
+        records[2] = json.dumps({**packet, "proto": None})
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(InvalidEvidence, "protocol differs"):
+            verify_jsonl_packet_sink(self.product_jsonl, pcapng(self.product))
+
+        records[2] = json.dumps(packet)
+        attributed = json.loads(records[1])
+        attributed.pop("proto")
+        records[1] = json.dumps(attributed)
+        self.product_jsonl.write_text("\n".join(records) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(InvalidEvidence,
+                                    "owner without protocol"):
+            verify_jsonl_packet_sink(self.product_jsonl, pcapng(self.product))
 
     def test_jsonl_missing_or_modified_packet_refuses_native_parity(self) -> None:
         self.product_jsonl.unlink()
@@ -433,6 +463,54 @@ class NativeEvidenceTests(unittest.TestCase):
         result = verify(self.manifest)
         self.assertEqual(result["cooldown_pressure_interval_us"], 10_000)
         self.assertEqual(result["cooldown_pressure_owner"], "unrelated")
+
+    def test_saturated_timing_uses_accepted_claim_not_sender_gap(self) -> None:
+        self.sent[1]["start_us"] = 550_000
+        self.sent[1]["end_us"] = 800_000
+        self.sent[2]["start_us"] = 820_000
+        self.sent[2]["end_us"] = 830_000
+        cooldown = row(4, "ipv4", "udp", 40003, "unrelated", "cooldown",
+                       320_000, 330_000)
+        self.sent.insert(1, cooldown)
+        self.manifest["variant"] = "saturated"
+        self.manifest["etw"].insert(1, {
+            **{key: cooldown[key] for key in
+               ("family", "protocol", "src", "sport", "dst", "dport")},
+            "pid": 101, "generation": "fixture-gen-101"})
+        for key in ("received", "broad_observed_frames",
+                    "fixture_retained_frames"):
+            self.manifest["raw_driver_stats"][key] = 4
+        self.write_files()
+
+        summary = {"event": "capture.refresh_trigger_summary", "omitted": 0,
+                   "overflowed": 0, "contended": 0,
+                   "contention_recovered": 0, "duplicates_suppressed": 0}
+        claim = {"event": "capture.refresh_trigger", "proto": "udp",
+                 "local": "127.0.0.1:40003", "remote": "127.0.0.1:5055",
+                 "request_unix_ns": 430_000_000, "accepted": True}
+        parity_path = Path(self.tmp.name) / "parity-readback.json"
+        verdict, proof = verify_parity_then_refresh(
+            self.manifest, [claim, summary], self.sent, "saturated", 0,
+            parity_path)
+        self.assertEqual(verdict["cooldown_pressure_interval_us"], 220_000)
+        self.assertEqual(proof["delta_ns"], 120_000_000)
+        self.assertEqual(proof["claim_origin"], "unrelated_fixture")
+
+        ambient = {**claim, "proto": "tcp", "local": "127.0.0.1:7000",
+                   "remote": "127.0.0.1:8000"}
+        _, ambient_proof = verify_parity_then_refresh(
+            self.manifest, [ambient, summary], self.sent, "saturated", 0,
+            parity_path)
+        self.assertEqual(ambient_proof["claim_origin"], "ambient")
+        self.assertEqual(ambient_proof["delta_ns"], 120_000_000)
+
+        for events in ([summary],
+                       [{**claim, "request_unix_ns": 550_000_000}, summary],
+                       [{**claim, "request_unix_ns": 350_000_000}, summary]):
+            with self.subTest(events=events), self.assertRaisesRegex(
+                    NativeError, "runtime occupied cooldown window not proven"):
+                verify_parity_then_refresh(self.manifest, events, self.sent,
+                                           "saturated", 0, parity_path)
 
     def test_saturated_variant_refuses_target_owned_cooldown(self) -> None:
         cooldown = row(4, "ipv4", "udp", 40003, "target", "cooldown",

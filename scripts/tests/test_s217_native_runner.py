@@ -39,7 +39,7 @@ from verify_s217_native_evidence import pcapng
 
 
 class NativeRunnerFixtureTests(unittest.TestCase):
-    def test_network_owner_readback_requires_verified_inherited_close_tail(self) -> None:
+    def test_network_owner_readback_accepts_live_or_verified_inherited_close_tail(self) -> None:
         sent = [{"role": "target", "flow_role": "short", "family": "ipv4",
                  "protocol": "tcp",
                  "src": "127.0.0.1", "sport": 40000, "dst": "127.0.0.1",
@@ -52,7 +52,7 @@ class NativeRunnerFixtureTests(unittest.TestCase):
              "invalid_events": 0, "overlapping_epochs": 0,
              "conflicting_events": 0, "capacity_omitted": 0,
              "provider_lost": 0, "provider_buffers_lost": 0,
-             "provider_queries_verified": 1,
+             "provider_queries_verified": 0,
              "provider_queries_unavailable": 0, "decode_failed": 0,
              "queue_omitted": 0, "disconnect_ingest_lag_max_us": 0,
              "disconnect_ingest_lag_over_250ms": 0,
@@ -90,9 +90,11 @@ class NativeRunnerFixtureTests(unittest.TestCase):
             "occurrence": 1}]}
         proof = verify_network_owner_readback(
             events, owner, packet, sent, 42, "tcp", "idle", parity)
+        self.assertEqual(proof["close_tail_frames"], 1)
         self.assertEqual(proof["ambiguous_close_tail_frames"], 1)
         self.assertEqual(proof["unattributed_close_tail_frames"], 0)
         self.assertEqual(proof["inherited_close_tail_frames"], 1)
+        self.assertEqual(proof["live_close_tail_frames"], 0)
         self.assertEqual(proof["network_owner_counts"]["disconnected"], 1)
         saturated = verify_network_owner_readback(
             events, owner, packet, sent, 42, "tcp", "saturated", parity)
@@ -115,40 +117,63 @@ class NativeRunnerFixtureTests(unittest.TestCase):
             verify_network_owner_readback(
                 [{**events[0], "queue_omitted": 1}, *events[1:]],
                 owner, packet, sent, 42, "tcp", "idle", parity)
-        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
+        with self.assertRaisesRegex(NativeError, "lacks exact live ownership"):
             verify_network_owner_readback(
                 events, owner, {"target_frame_decisions": [
                     {**packet["target_frame_decisions"][0],
                      "output_owner_pid": None}]},
                 sent, 42, "tcp", "idle", parity)
-        for changed in ({"output_fidelity": "live"},
-                        {"source_received": False},
-                        {"tcp_flags": 0x02}):
+        for changed in ({"output_owner_pid": 43},
+                        {"output_fidelity": "retained"},
+                        {"source_received": False}):
             with self.subTest(changed=changed):
                 with self.assertRaisesRegex(NativeError,
-                                            "lacks verified connection-origin"):
+                                            "lacks exact live ownership"):
                     verify_network_owner_readback(
                         events, owner, {"target_frame_decisions": [
                             {**packet["target_frame_decisions"][0], **changed}]},
                         sent, 42, "tcp", "idle", parity)
-        with self.assertRaisesRegex(NativeError, "did not exercise ambiguous"):
+        with self.assertRaisesRegex(NativeError, "lacks a closing frame"):
             verify_network_owner_readback(
-                events, {**owner, "observations": [
-                    *owner["observations"],
-                    {**owner["observations"][0], "reason": "resolved_retained",
-                     "snapshot_unix_ns": 5_000_200}]},
-                packet, sent, 42, "tcp", "idle", parity)
-        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
+                events, owner, {"target_frame_decisions": [
+                    {**packet["target_frame_decisions"][0],
+                     "tcp_flags": 0x02}]},
+                sent, 42, "tcp", "idle", parity)
+        with self.assertRaisesRegex(NativeError, "lacks a closing frame"):
+            verify_network_owner_readback(
+                events, owner, {"target_frame_decisions": [
+                    {**packet["target_frame_decisions"][0],
+                     "tcp_flags": 0x02}]},
+                sent, 42, "tcp", "saturated", parity)
+        with self.assertRaisesRegex(NativeError, "lacks exact live ownership"):
             verify_network_owner_readback(
                 events, owner, packet, sent, 42, "tcp", "idle",
                 {"close_origin_receipts": []})
         # The same frame can be retransmitted. A fingerprint from its other
         # occurrence must not certify this particular close-tail decision.
-        with self.assertRaisesRegex(NativeError, "lacks verified connection-origin"):
+        with self.assertRaisesRegex(NativeError, "lacks exact live ownership"):
             verify_network_owner_readback(
                 events, owner, packet, sent, 42, "tcp", "idle",
                 {"close_origin_receipts": [{**parity["close_origin_receipts"][0],
                                             "raw_timestamp_us": 5001}]})
+
+        # Live packet-time proof remains valid even when a later socket
+        # snapshot turns the same tuple ambiguous after close.
+        live_packet = {"target_frame_decisions": [
+            {**packet["target_frame_decisions"][0],
+             "output_fidelity": "live"}]}
+        live = verify_network_owner_readback(
+            events, owner, live_packet, sent, 42, "tcp", "idle",
+            {"close_origin_receipts": []})
+        self.assertEqual(live["live_close_tail_frames"], 1)
+        self.assertEqual(live["inherited_close_tail_frames"], 0)
+        self.assertEqual(live["ambiguous_close_tail_frames"], 1)
+        with self.assertRaisesRegex(NativeError, "lacks exact live ownership"):
+            verify_network_owner_readback(
+                events, owner, {"target_frame_decisions": [
+                    {**live_packet["target_frame_decisions"][0],
+                     "output_owner_pid": 43}]},
+                sent, 42, "tcp", "idle", {"close_origin_receipts": []})
 
     def test_owner_trace_keeps_all_candidate_rows_and_flags_omission(self) -> None:
         observations = [
@@ -881,16 +906,42 @@ class NativeRunnerFixtureTests(unittest.TestCase):
                      "accepted": True}
         denied = {"event": "capture.refresh_trigger", "proto": "tcp",
                   "local": "[::1]:65535", "remote": "[::1]:40001",
-                  "accepted": False}
-        accepted = {**denied, "accepted": True}
+                  "request_unix_ns": time.time_ns(), "accepted": False}
+        accepted = {**denied, "accepted": True,
+                    "request_unix_ns": time.time_ns()}
         events: queue.Queue = queue.Queue()
         events.put(unrelated)
         events.put(denied)
         events.put(accepted)
         self.assertEqual(wait_cooldown_claim(
             events, [], cooldown, time.monotonic() + 0.1), accepted)
-        with self.assertRaisesRegex(NativeError, "not accepted"):
+        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
             wait_cooldown_claim(queue.Queue(), [unrelated, denied], cooldown,
+                                time.monotonic() + 0.01)
+        stale_exact = {**accepted,
+                       "request_unix_ns": time.time_ns() - 300_000_000}
+        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
+            wait_cooldown_claim(queue.Queue(), [stale_exact], cooldown,
+                                time.monotonic() + 0.01)
+
+    def test_cooldown_handshake_uses_fresh_independent_ambient_claim(self) -> None:
+        cooldown = {"role": "unrelated", "flow_role": "cooldown",
+                    "protocol": "udp", "src": "::1", "sport": 40001,
+                    "dst": "::1", "dport": 65535}
+        ambient = {"event": "capture.refresh_trigger", "proto": "tcp",
+                   "local": "127.0.0.1:40002", "remote": "127.0.0.1:65535",
+                   "request_unix_ns": time.time_ns(), "accepted": True}
+        self.assertEqual(wait_cooldown_claim(
+            queue.Queue(), [ambient], cooldown, time.monotonic() + 0.01),
+            ambient)
+        stale = {**ambient, "request_unix_ns": time.time_ns() - 300_000_000}
+        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
+            wait_cooldown_claim(queue.Queue(), [stale], cooldown,
+                                time.monotonic() + 0.01)
+        possibly_target = {**ambient, "proto": "udp",
+                           "local": "[::1]:40002", "remote": "[::1]:65535"}
+        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
+            wait_cooldown_claim(queue.Queue(), [possibly_target], cooldown,
                                 time.monotonic() + 0.01)
 
     def test_idle_refresh_trace_does_not_require_short_trigger(self) -> None:

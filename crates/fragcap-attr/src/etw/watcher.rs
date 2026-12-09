@@ -3,7 +3,7 @@
 //! The [`ProcessWatcher`] itself: session, consumer, snapshot, in that order.
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,8 +38,8 @@ enum NetworkRequest {
     Optional,
 }
 
-/// A successful ETW controller loss query, stamped after the call returned.
-/// A prior cached zero or a failed query never produces this value.
+/// Final ETW provider loss returned by the owned session STOP.
+/// An incomplete STOP never produces this value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderLossStatus {
     pub events_lost: u64,
@@ -182,46 +182,14 @@ impl EtwWatcher {
         ))
     }
 
-    /// Start one loss query on a disposable thread. The caller owns the
-    /// receiver and must allow at most one query in flight. A Windows QUERY
-    /// can stall, so neither capture nor shutdown waits for this thread.
-    pub fn start_network_loss_query(&self) -> Option<Receiver<Option<ProviderLossStatus>>> {
+    /// Nonblocking callback counters during capture. The owned STOP supplies
+    /// final provider loss; a concurrent live QUERY would contend with STOP.
+    pub fn network_event_status(&self) -> Option<NetworkEventStatus> {
         if !self.network_enabled {
             return None;
-        }
-        let name = self.session.name().to_vec();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("fragcap-etw-loss-query".into())
-            .spawn(move || {
-                let result = Session::query_lost_by_name(&name).and_then(|(events, buffers)| {
-                    Some(ProviderLossStatus {
-                        events_lost: events,
-                        buffers_lost: buffers,
-                        as_of: now()?,
-                    })
-                });
-                let _ = sender.send(result);
-            })
-            .ok()?;
-        Some(receiver)
-    }
-
-    /// Nonblocking callback counters paired with a completed controller
-    /// query. A pending or failed query passes `None`. Even a successful query
-    /// is not a callback-delivery watermark or packet-owner proof.
-    pub fn network_event_status(
-        &self,
-        provider_loss: Option<ProviderLossStatus>,
-    ) -> Option<NetworkEventStatus> {
-        if !self.network_enabled {
-            return None;
-        }
-        if let Some(loss) = provider_loss {
-            self.session.cache_lost(loss.events_lost, loss.buffers_lost);
         }
         Some(NetworkEventStatus {
-            provider_loss,
+            provider_loss: None,
             parse_failed: self.fanout.network_unparsed.load(Ordering::Relaxed),
             queue_omitted: self.fanout.network_queue_omitted.load(Ordering::Relaxed),
             finalized: false,
@@ -241,8 +209,8 @@ impl EtwWatcher {
 
     /// What the watcher has observed about its own operation.
     ///
-    /// This live read is nonblocking. It uses the highest successfully queried
-    /// counters seen so far; the final owned STOP supplies definitive counters.
+    /// This live read is nonblocking. The final owned STOP supplies provider
+    /// loss counters; until then only callback omissions are known.
     /// Parser failures are added to the kernel's event losses because both
     /// are events fragcap did not get to observe.
     pub fn report(&self) -> WatcherReport {

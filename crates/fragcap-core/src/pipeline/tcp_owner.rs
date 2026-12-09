@@ -25,6 +25,7 @@ struct Epoch {
     last_source_ack: Option<u32>,
     last_peer_ack: Option<u32>,
     last_source_payload: Option<(u32, usize, [u8; 32])>,
+    first_source_payload_at: Option<Timestamp>,
     last_source_fin: Option<u32>,
     source_fin_end: Option<u32>,
     peer_fin_end: Option<u32>,
@@ -107,16 +108,21 @@ impl TcpOwnerChain {
         // a reused tuple could choose the same ISN. Keep the epoch only when
         // the exact live sender socket proves it existed at the original SYN
         // and is newer than any preceding epoch. The first SYN need not have
-        // resolved an owner for this later proof to be valid.
-        // A deferred older SYN cannot reset a newer epoch.
+        // resolved an owner for this later proof to be valid. A deferred SYN
+        // captured before the first payload also cannot reset a newer epoch.
         if flags & 0x02 != 0
             && flags & 0x10 == 0
             && self.entries.get(&flow).is_none_or(|entry| {
                 packet.ts > entry.syn_at
                     && (!(head.source == entry.source
                         && sequence == entry.syn_sequence
-                        && entry.next_source_sequence == entry.syn_sequence.wrapping_add(1)
-                        && entry.last_source_ack.is_none()
+                        && ((entry.next_source_sequence == entry.syn_sequence.wrapping_add(1)
+                            && entry.last_source_ack.is_none())
+                            || (entry.first_fin_at.is_none()
+                                && entry.closed_at.is_none()
+                                && entry
+                                    .first_source_payload_at
+                                    .is_some_and(|first| packet.ts < first)))
                         && packet.tcp_sender.as_ref().is_some_and(|sender| {
                             sender.pid != 0
                                 && sender.fidelity == Fidelity::Live
@@ -169,6 +175,7 @@ impl TcpOwnerChain {
                     last_source_ack: None,
                     last_peer_ack: None,
                     last_source_payload: None,
+                    first_source_payload_at: None,
                     last_source_fin: None,
                     source_fin_end: None,
                     peer_fin_end: None,
@@ -199,9 +206,42 @@ impl TcpOwnerChain {
             }
             return false;
         }
+        let earlier_pure_ack = earlier_handshake_ack(
+            epoch,
+            packet.ts,
+            head.source,
+            flags,
+            sequence,
+            tcp,
+            header_len,
+        );
         if epoch.closed_at.is_some() {
             // Keep a bounded terminal record so a reused tuple cannot turn
             // the previous socket-table row into proof for a new SYN.
+            // A captured handshake ACK can arrive from the deferred output
+            // lane after close. It may use this old origin, without reopening
+            // or changing the terminal epoch.
+            if earlier_pure_ack {
+                if let Some(origin) = epoch.owner.as_ref() {
+                    let conflicting_sender = packet.tcp_sender.as_ref().is_some_and(|sender| {
+                        sender.pid != origin.pid
+                            || sender.socket_created_at != origin.socket_created_at
+                    });
+                    let conflicting_owner = packet.attribution.as_ref().is_some_and(|current| {
+                        current.fidelity != Fidelity::DirectRoute
+                            && (current.pid != origin.pid
+                                || current.socket_created_at != origin.socket_created_at)
+                    });
+                    if !conflicting_sender && !conflicting_owner {
+                        if packet.attribution.is_none() {
+                            let mut inherited = origin.clone();
+                            inherited.fidelity = Fidelity::ConnectionOrigin;
+                            packet.attribution = Some(inherited);
+                        }
+                        return originally_unknown && packet.attribution.is_some();
+                    }
+                }
+            }
             clear_stale_origin(packet, epoch.owner.as_ref());
             return false;
         }
@@ -248,11 +288,20 @@ impl TcpOwnerChain {
             );
             let repeated_fin = flags & 0x01 != 0 && epoch.last_source_fin == Some(sequence);
             let in_sequence = sequence == epoch.next_source_sequence;
+            // The bounded output lane can deliver a proved later data packet
+            // before an earlier, owner-unresolved handshake ACK. Its capture
+            // timestamp and exact pre-payload sequence boundary place that
+            // pure ACK inside this epoch. It cannot advance epoch state.
             // A missed new SYN on a reused tuple normally begins at an
             // unrelated sequence. Never carry its old process label across a
             // gap. Legitimate out-of-order packets remain unknown without
             // destroying the epoch; later continuous packets can still pass.
-            if !repeated_syn && !repeated_payload && !repeated_fin && !in_sequence {
+            if !repeated_syn
+                && !repeated_payload
+                && !repeated_fin
+                && !in_sequence
+                && !earlier_pure_ack
+            {
                 clear_stale_origin(packet, epoch.owner.as_ref());
                 return false;
             }
@@ -261,11 +310,11 @@ impl TcpOwnerChain {
                 let regressed = epoch
                     .last_source_ack
                     .is_some_and(|prior| acknowledgment.wrapping_sub(prior) >= 0x8000_0000);
-                if regressed && !repeated_payload && !repeated_fin {
+                if regressed && !repeated_payload && !repeated_fin && !earlier_pure_ack {
                     clear_stale_origin(packet, epoch.owner.as_ref());
                     return false;
                 }
-                if !regressed {
+                if !regressed && !earlier_pure_ack {
                     epoch.last_source_ack = Some(acknowledgment);
                 }
             }
@@ -275,6 +324,9 @@ impl TcpOwnerChain {
                     .wrapping_add(payload.len() as u32)
                     .wrapping_add(u32::from(flags & 0x01 != 0));
                 if !payload.is_empty() {
+                    if epoch.first_source_payload_at.is_none() {
+                        epoch.first_source_payload_at = Some(packet.ts);
+                    }
                     epoch.last_source_payload =
                         Some((sequence, payload.len(), *blake3::hash(payload).as_bytes()));
                 }
@@ -372,6 +424,36 @@ impl TcpOwnerChain {
         }
         originally_unknown && packet.attribution.is_some()
     }
+}
+
+fn earlier_handshake_ack(
+    epoch: &Epoch,
+    at: Timestamp,
+    source: SocketAddr,
+    flags: u8,
+    sequence: u32,
+    tcp: &[u8],
+    header_len: usize,
+) -> bool {
+    // The first post-SYN ACK uses exactly the next sequence number. Accept
+    // only its known boundary before the first observed source payload; an
+    // arbitrary byte within a later payload is not a sender boundary.
+    if source != epoch.source
+        || flags != 0x10
+        || tcp.len() != header_len
+        || sequence != epoch.syn_sequence.wrapping_add(1)
+        || at <= epoch.syn_at
+        || epoch
+            .first_source_payload_at
+            .is_none_or(|first| at >= first)
+        || epoch.owner_at.is_none_or(|proved| at < proved)
+    {
+        return false;
+    }
+    let acknowledgment = u32::from_be_bytes(tcp[8..12].try_into().expect("TCP ACK"));
+    epoch.last_source_ack.is_some_and(|prior| {
+        acknowledgment == prior || acknowledgment.wrapping_sub(prior) > 0x8000_0000
+    })
 }
 
 fn clear_stale_origin(packet: &mut CapturedPacket, origin: Option<&Attribution>) {
@@ -513,6 +595,111 @@ mod tests {
         let mut closing_ack = packet(1_030, CLIENT, 0x10);
         assert!(chain.observe(&mut closing_ack));
         assert_eq!(closing_ack.attribution.unwrap().pid, 42);
+    }
+
+    #[test]
+    fn earlier_handshake_ack_delivered_after_data_or_close_keeps_old_epoch_bounded() {
+        let mut chain = TcpOwnerChain::default();
+        let mut syn = packet_with_sequence(1_000, CLIENT, 0x02, 4_000);
+        syn.tcp_sender = Some(owner(42, 900));
+        assert!(chain.observe(&mut syn));
+
+        // The data packet reaches the output lane before an older, deferred
+        // three-way handshake ACK, as observed in the native packet readback.
+        let mut data = with_ack(
+            with_payload(
+                packet_with_sequence(1_300, CLIENT, 0x18, 4_001),
+                b"21-byte-fixture-payload",
+            ),
+            8_001,
+        );
+        data.tcp_sender = Some(owner(42, 900));
+        assert!(chain.observe(&mut data));
+        let next_after_data = chain.entries[&syn.flow.unwrap()].next_source_sequence;
+
+        // The peer SYN+ACK also arrived on the output lane after the data,
+        // then the deferred client ACK followed it.
+        let mut peer_syn_ack = with_ack(packet_with_sequence(1_050, PEER, 0x12, 8_000), 4_001);
+        assert!(!chain.observe(&mut peer_syn_ack));
+
+        let mut earlier_ack = with_ack(packet_with_sequence(1_100, CLIENT, 0x10, 4_001), 8_001);
+        assert!(chain.observe(&mut earlier_ack));
+        assert_eq!(
+            earlier_ack.attribution.unwrap().fidelity,
+            Fidelity::ConnectionOrigin
+        );
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].next_source_sequence,
+            next_after_data
+        );
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].last_at,
+            Timestamp::from_nanos(1_300)
+        );
+
+        let mut forward_in_time_gap =
+            with_ack(packet_with_sequence(1_350, CLIENT, 0x10, 4_001), 8_001);
+        assert!(!chain.observe(&mut forward_in_time_gap));
+        assert!(forward_in_time_gap.attribution.is_none());
+
+        let mut impossible_ack = with_ack(packet_with_sequence(1_200, CLIENT, 0x10, 4_001), 8_002);
+        assert!(!chain.observe(&mut impossible_ack));
+        assert!(impossible_ack.attribution.is_none());
+
+        let mut wrong_sequence = with_ack(packet_with_sequence(1_200, CLIENT, 0x10, 3_999), 8_001);
+        assert!(!chain.observe(&mut wrong_sequence));
+        assert!(wrong_sequence.attribution.is_none());
+
+        let mut interior_payload_byte =
+            with_ack(packet_with_sequence(1_200, CLIENT, 0x10, 4_002), 8_001);
+        assert!(!chain.observe(&mut interior_payload_byte));
+        assert!(interior_payload_byte.attribution.is_none());
+
+        let mut fin = with_ack(
+            packet_with_sequence(1_400, CLIENT, 0x11, next_after_data),
+            8_001,
+        );
+        assert!(chain.observe(&mut fin));
+        assert_eq!(
+            fin.attribution.unwrap().fidelity,
+            Fidelity::ConnectionOrigin
+        );
+
+        let mut peer_ack = with_ack(
+            packet_with_sequence(1_450, PEER, 0x10, 8_001),
+            next_after_data + 1,
+        );
+        assert!(!chain.observe(&mut peer_ack));
+        let mut peer_fin = with_ack(
+            packet_with_sequence(1_500, PEER, 0x11, 8_001),
+            next_after_data + 1,
+        );
+        assert!(!chain.observe(&mut peer_fin));
+        let mut final_ack = with_ack(
+            packet_with_sequence(1_600, CLIENT, 0x10, next_after_data + 1),
+            8_002,
+        );
+        assert!(chain.observe(&mut final_ack));
+        let closed_at = chain.entries[&syn.flow.unwrap()].closed_at;
+        assert!(closed_at.is_some());
+
+        let mut delayed_after_close =
+            with_ack(packet_with_sequence(1_100, CLIENT, 0x10, 4_001), 8_001);
+        assert!(chain.observe(&mut delayed_after_close));
+        assert_eq!(
+            delayed_after_close.attribution.unwrap().fidelity,
+            Fidelity::ConnectionOrigin
+        );
+        assert_eq!(chain.entries[&syn.flow.unwrap()].closed_at, closed_at);
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].last_at,
+            Timestamp::from_nanos(1_600)
+        );
+
+        let mut stale_reuse = packet_with_sequence(1_700, CLIENT, 0x02, 4_000);
+        stale_reuse.tcp_sender = Some(owner(42, 900));
+        assert!(!chain.observe(&mut stale_reuse));
+        assert!(stale_reuse.attribution.is_none());
     }
 
     #[test]
@@ -756,6 +943,55 @@ mod tests {
         let mut closing_ack = packet_with_sequence(1_110, CLIENT, 0x10, 1_001);
         assert!(!chain.observe(&mut closing_ack));
         assert!(closing_ack.attribution.is_none());
+    }
+
+    #[test]
+    fn deferred_same_socket_syn_before_payload_does_not_reset_progressed_epoch() {
+        let mut chain = TcpOwnerChain::default();
+        let mut syn = packet_with_sequence(1_000, CLIENT, 0x02, 1_000);
+        syn.tcp_sender = Some(owner(42, 900));
+        assert!(chain.observe(&mut syn));
+
+        let mut data = with_payload(
+            with_ack(packet_with_sequence(1_300, CLIENT, 0x18, 1_001), 5_001),
+            b"abc",
+        );
+        assert!(chain.observe(&mut data));
+
+        let mut deferred_retransmit = packet_with_sequence(1_100, CLIENT, 0x02, 1_000);
+        deferred_retransmit.tcp_sender = Some(owner(42, 900));
+        assert!(chain.observe(&mut deferred_retransmit));
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].syn_at,
+            Timestamp::from_nanos(1_000)
+        );
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].next_source_sequence,
+            1_004
+        );
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()].last_at,
+            Timestamp::from_nanos(1_300)
+        );
+
+        let mut delayed_ack = with_ack(packet_with_sequence(1_200, CLIENT, 0x10, 1_001), 5_001);
+        assert!(chain.observe(&mut delayed_ack));
+        assert_eq!(delayed_ack.attribution.unwrap().pid, 42);
+
+        let mut later_data = with_payload(
+            with_ack(packet_with_sequence(1_400, CLIENT, 0x18, 1_004), 5_001),
+            b"def",
+        );
+        assert!(chain.observe(&mut later_data));
+        assert_eq!(later_data.attribution.unwrap().pid, 42);
+
+        // The same ISN and an old live row are insufficient for a SYN that
+        // was captured after payload progress. That can be tuple reuse.
+        let mut reused_syn = packet_with_sequence(1_500, CLIENT, 0x02, 1_000);
+        reused_syn.tcp_sender = Some(owner(42, 900));
+        reused_syn.attribution = Some(owner(42, 900));
+        assert!(!chain.observe(&mut reused_syn));
+        assert!(reused_syn.attribution.is_none());
     }
 
     #[test]

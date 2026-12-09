@@ -31,6 +31,8 @@ from pathlib import Path
 from run_s217_native_window import check_prepared as check_admission
 from s217_managed_load import PASS_VERDICT as MANAGED_PASS_VERDICT
 from s217_managed_load import check_prepared as check_managed
+from s217_managed_load import cleanup_exact as cleanup_managed_exact
+from s217_managed_load import prior_driver_binding, release_owned_driver
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -41,7 +43,9 @@ RECOVERY_HELPER = HERE / "Invoke-S217ProductTraceOwner.ps1"
 TRACE_STATUS_HELPER = HERE / "Invoke-S217ProductTraceStatus.ps1"
 TRACE_RECOVERY_MODULE = HERE.parent / "InstalledFieldOrphan.psm1"
 PWSH = Path(r"C:\Program Files\PowerShell\7\pwsh.exe")
-STARTUP_WAIT_S = 120
+# Windows consent can arrive while the operator is briefly away. No worker GO
+# or capture effect occurs during this bounded wait.
+STARTUP_WAIT_S = 300
 
 
 class CombinedError(RuntimeError):
@@ -118,6 +122,14 @@ def recovery_binding(journal: Path | None, admission: Path,
             "-ExpectedRecoveryHelper", digest(RECOVERY_HELPER),
             "-ExpectedTraceStatusHelper", digest(TRACE_STATUS_HELPER),
             "-ExpectedTraceRecoveryModule", digest(TRACE_RECOVERY_MODULE)]
+
+
+def driver_recovery_binding(driver: Path | None, managed: Path) -> list[str]:
+    if driver is None:
+        return []
+    prior_driver_binding(driver, managed)
+    return ["-RecoveryDriver", str(driver),
+            "-ExpectedRecoveryDriver", digest(driver)]
 
 
 def prepared(admission: Path, managed: Path, combined: Path) -> dict:
@@ -223,18 +235,22 @@ def run_suite(command: list[str], report: Path, scratch: Path,
 def worker(admission: Path, managed: Path, combined: Path,
            expected_self: str, expected_admission: str,
            expected_managed: str, dry_run: bool,
-           expect_trace_recovery: bool = False) -> dict:
+           expect_trace_recovery: bool = False,
+           recover_driver: Path | None = None) -> dict:
     expected = ((Path(__file__).resolve(), expected_self),
                 (ADMISSION, expected_admission), (MANAGED, expected_managed))
     require(all(digest(path) == sha for path, sha in expected),
             "suite or launcher source changed after hidden launch")
     qualification = prepared(admission, managed, combined)
+    if recover_driver is not None:
+        prior_driver_binding(recover_driver, managed)
     if dry_run:
         require(not expect_trace_recovery,
                 "dry run cannot require a trace recovery effect")
         require(not bool(ctypes.windll.shell32.IsUserAnAdmin()),
                 "dry run must remain non-elevated")
-        result = {"status": "dry_run_verified", **qualification}
+        result = {"status": "dry_run_verified", **qualification,
+                  "driver_recovery_bound": recover_driver is not None}
         report_atomic(combined, result)
         return result
     require(bool(ctypes.windll.shell32.IsUserAnAdmin()),
@@ -242,6 +258,21 @@ def worker(admission: Path, managed: Path, combined: Path,
     recovery_result = managed.parent / "s217-trace-recovery-result.json"
     recovery_record = check_recovery_record(recovery_result,
                                             expect_trace_recovery)
+    driver_record = None
+    if recover_driver is not None:
+        driver_result = managed.parent / "s217-driver-recovery-result.json"
+        require(not driver_result.exists(),
+                "fresh driver recovery result path is occupied")
+        try:
+            driver_record = release_owned_driver(recover_driver)
+            cleanup_managed_exact(recover_driver.parent)
+            report_atomic(driver_result, driver_record)
+        except Exception as exc:
+            report_atomic(driver_result, {"status": "inconclusive",
+                                          "reason": str(exc),
+                                          "driver_path": str(recover_driver)})
+            raise CombinedError("exact prior driver recovery failed: " +
+                                str(exc)) from exc
     admission_report, managed_report = exact_paths(admission, managed, combined)
     python = str(Path(sys.executable).resolve())
     require(Path(python).name.lower() == "python.exe",
@@ -267,6 +298,8 @@ def worker(admission: Path, managed: Path, combined: Path,
               "verdict": aggregate_verdict(first, second)}
     if recovery_record is not None:
         result["trace_recovery"] = recovery_record
+    if driver_record is not None:
+        result["driver_recovery"] = driver_record
     report_atomic(combined, result)
     return result
 
@@ -307,7 +340,8 @@ def check_recovery_record(path: Path, required: bool) -> dict | None:
 
 def launch(admission: Path, managed: Path, combined: Path,
            python: Path, dry_run: bool,
-           recovery_journal: Path | None = None) -> dict:
+           recovery_journal: Path | None = None,
+           recover_driver: Path | None = None) -> dict:
     require(os.name == "nt", "hidden native suites require Windows")
     prepared(admission, managed, combined)
     if recovery_journal is not None:
@@ -325,12 +359,17 @@ def launch(admission: Path, managed: Path, combined: Path,
     require(PWSH.is_file() and RELAY.is_file(),
             "exact PowerShell 7 elevation relay is unavailable")
     recovery_args = recovery_binding(recovery_journal, admission, managed)
+    driver_args = driver_recovery_binding(recover_driver, managed)
     # The managed runner removes its own run directory after readback.
     # Keep recovery evidence beside the compact reports so it survives.
     recovery_result = managed.parent / "s217-trace-recovery-result.json"
     require(not recovery_result.exists() and
             not recovery_result.with_name(recovery_result.name + ".part").exists(),
             "fresh trace recovery result path is occupied")
+    driver_result = managed.parent / "s217-driver-recovery-result.json"
+    require(not driver_result.exists() and
+            not driver_result.with_name(driver_result.name + ".part").exists(),
+            "fresh driver recovery result path is occupied")
     nonce = secrets.token_hex(16)
     ready_marker = managed / f"relay-{nonce}.ready"
     go_marker = managed / f"relay-{nonce}.go"
@@ -346,7 +385,8 @@ def launch(admission: Path, managed: Path, combined: Path,
                "-PythonExe", str(python), "-ExpectedRelay", digest(RELAY),
                "-ExpectedSelf", self_sha,
                "-ExpectedAdmission", digest(ADMISSION),
-               "-ExpectedManaged", digest(MANAGED), *recovery_args]
+               "-ExpectedManaged", digest(MANAGED), *recovery_args,
+               *driver_args]
     if dry_run:
         command.append("-DryRun")
     relay = subprocess.Popen(command, stdin=subprocess.DEVNULL,
@@ -373,7 +413,7 @@ def launch(admission: Path, managed: Path, combined: Path,
                     relay.kill()
                     relay.communicate(timeout=3)
                 raise CombinedError(
-                    "elevation consent unresolved after 120 seconds; no "
+                    f"elevation consent unresolved after {STARTUP_WAIT_S} seconds; no "
                     f"worker GO was issued (nonce {nonce}); dismiss any "
                     "remaining UAC prompt before retry")
             if not go_sent and ready_marker.is_file():
@@ -403,6 +443,8 @@ def launch(admission: Path, managed: Path, combined: Path,
                      else "admission")
             if recovery_journal is not None and not recovery_result.exists():
                 stage = "trace_recovery"
+            elif recover_driver is not None and not driver_result.exists():
+                stage = "driver_recovery"
             if stage != previous_stage or now - last_progress >= 30:
                 print(json.dumps({"status": "worker_running",
                                   "stage": stage,
@@ -446,6 +488,8 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--recovery-journal", type=Path,
                         help="exact previously journaled S217 product trace")
+    parser.add_argument("--recover-driver", type=Path,
+                        help="certified driver file from an earlier exact managed attempt")
     parser.add_argument("--expected-self")
     parser.add_argument("--expected-admission")
     parser.add_argument("--expected-managed")
@@ -455,7 +499,7 @@ def main() -> int:
         if args.phase == "launch":
             result = launch(args.admission_run_dir, args.managed_run_dir,
                             args.combined_report, args.python, args.dry_run,
-                            args.recovery_journal)
+                            args.recovery_journal, args.recover_driver)
         else:
             require(all((args.expected_self, args.expected_admission,
                          args.expected_managed)),
@@ -464,7 +508,7 @@ def main() -> int:
                             args.combined_report, args.expected_self,
                             args.expected_admission, args.expected_managed,
                             args.phase == "worker-dry-run",
-                            args.expect_trace_recovery)
+                            args.expect_trace_recovery, args.recover_driver)
         print(json.dumps(result, sort_keys=True), flush=True)
         return 0 if result.get("verdict", "qualified") == "qualified" else 1
     except Exception as exc:
