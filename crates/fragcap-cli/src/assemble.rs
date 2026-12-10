@@ -36,6 +36,17 @@ use crate::exit::CliError;
 
 const PUBLISHER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Keep the per-flow refresh trace out of ordinary product runs. Its bounded
+/// diagnostic recording and shutdown events are enabled only by an exact
+/// local opt-in on the Fragcap process being tested.
+#[cfg(any(
+    test,
+    all(feature = "live", windows, feature = "etw", feature = "socket-table")
+))]
+fn refresh_trace_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 #[cfg_attr(not(all(feature = "live", windows, feature = "etw")), allow(dead_code))]
 fn select_capture_interfaces(
     inventory: &fragcap::InterfaceInventory,
@@ -505,6 +516,21 @@ pub struct CaptureComponents {
     /// filter-narrowed event reads its profiled-filtered active endpoints, so the
     /// unfiltered inner attributor is no longer kept separately.
     pub stamper: Option<RoleStampingAttributor>,
+    /// Optional bounded trace of unseen-flow refresh decisions. Only ordinary
+    /// target Capture enables it; other paths avoid the packet-path cost.
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
+    pub refresh_schedule: Option<Arc<fragcap::attr::RefreshSchedule>>,
+    /// One-port opt-in socket-owner trace, sharing the inner attributor's
+    /// bounded observations without changing its attribution authority.
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
+    pub owner_trace: Option<Arc<fragcap::attr::OwnerTrace>>,
+    /// Optional bounded TCP connection-event ledger for ordinary target
+    /// Capture. The receiver is drained off the packet acquisition thread.
+    #[cfg(all(feature = "etw", windows))]
+    pub network_owner: Option<Arc<std::sync::Mutex<fragcap::attr::network_owner::Ledger>>>,
+    #[cfg(all(feature = "etw", windows))]
+    pub network_events:
+        Option<std::sync::mpsc::Receiver<fragcap::attr::network_owner::NetworkEvent>>,
     /// The handle that publishes bindings to the stamper.
     pub publisher: BindingPublisher,
     /// The process events, offline or live.
@@ -611,6 +637,12 @@ fn offline_components(
         sources,
         interfaces,
         stamper: Some(stamper),
+        refresh_schedule: None,
+        owner_trace: None,
+        #[cfg(all(feature = "etw", windows))]
+        network_owner: None,
+        #[cfg(all(feature = "etw", windows))]
+        network_events: None,
         publisher,
         events: EventStream::Prerecorded(events),
         startup_snapshot,
@@ -798,32 +830,92 @@ fn live_components(
         // empty scripted attributor: packets are retained unattributed rather
         // than having an owner fabricated (P-4 permits the first, P-9 forbids the
         // second).
+        type AttributorWithDiagnostics = (
+            Arc<dyn FlowAttributor>,
+            Option<Arc<fragcap::attr::RefreshSchedule>>,
+            Option<Arc<fragcap::attr::OwnerTrace>>,
+        );
         #[cfg(feature = "socket-table")]
-        let inner: Arc<dyn FlowAttributor> = {
-            use fragcap::attr::{IpHelperTable, ToolhelpNamer};
+        let (inner, refresh_schedule, owner_trace): AttributorWithDiagnostics = {
+            use fragcap::attr::{IpHelperTable, OwnerTrace, ToolhelpNamer};
             use fragcap::{AttributorConfig, Clock, SocketTableAttributor, SystemClock};
-            let attributor = SocketTableAttributor::new(
-                Box::new(IpHelperTable::new()),
+            let owner_trace = std::env::var("FRAGCAP_PACKET_TRACE_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .map(|port| Arc::new(OwnerTrace::new(port)));
+            let table_source = match &owner_trace {
+                Some(trace) => IpHelperTable::new().with_owner_trace(Arc::clone(trace)),
+                None => IpHelperTable::new(),
+            };
+            let mut attributor = SocketTableAttributor::new(
+                Box::new(table_source),
                 Box::new(ToolhelpNamer::new()),
                 Arc::new(SystemClock) as Arc<dyn Clock>,
-                AttributorConfig::default(),
+                if config.scope == CaptureScope::Target && proxy.is_none() {
+                    AttributorConfig::short_flow_capture()
+                } else {
+                    AttributorConfig::default()
+                },
             );
-            Arc::new(attributor)
+            if let Some(trace) = &owner_trace {
+                attributor.attach_owner_trace(Arc::clone(trace));
+            }
+            let schedule = (config.scope == CaptureScope::Target
+                && proxy.is_none()
+                && refresh_trace_requested(std::env::var_os("FRAGCAP_REFRESH_TRACE").as_deref()))
+            .then(|| {
+                let schedule = attributor.schedule();
+                schedule.enable_trigger_trace();
+                schedule
+            });
+            (Arc::new(attributor), schedule, owner_trace)
         };
         #[cfg(not(feature = "socket-table"))]
-        let inner: Arc<dyn FlowAttributor> = Arc::new(ScriptedAttributor::new(
-            AttributionScript::parse("").expect("an empty script is valid"),
-        ));
-
-        let stamper = RoleStampingAttributor::new(Arc::clone(&inner));
-        let publisher = stamper.publisher();
+        let (inner, refresh_schedule, owner_trace): AttributorWithDiagnostics = (
+            Arc::new(ScriptedAttributor::new(
+                AttributionScript::parse("").expect("an empty script is valid"),
+            )),
+            None,
+            None,
+        );
 
         // The live process event stream, from an ETW session of its own. Kept
         // alive on the components so the receiver stays connected. The watcher
         // took a query-only startup snapshot at start; it is read here so the
         // orchestrator can attach a target already running at arm (section 15.7).
-        let watcher = fragcap::EtwWatcher::start("fragcap-cli")
-            .map_err(|e| CliError::failure(format!("process trace session: {e}")))?;
+        let requested_network_owner = (config.scope == CaptureScope::Target
+            && proxy.is_none()
+            && cfg!(feature = "socket-table"))
+        .then(|| {
+            use fragcap::attr::network_owner::{Ledger, LedgerBounds};
+            Arc::new(std::sync::Mutex::new(
+                Ledger::new(LedgerBounds {
+                    max_epochs: 16_384,
+                    disconnect_window_nanos: 1_000_000,
+                    history_nanos: 2_000_000_000,
+                })
+                .expect("fixed network owner bounds"),
+            ))
+        });
+        let (watcher, network_events) = if requested_network_owner.is_some() {
+            let (watcher, events) = fragcap::EtwWatcher::start_with_optional_network("fragcap-cli")
+                .map_err(|e| CliError::failure(format!("process/network trace session: {e}")))?;
+            (watcher, events)
+        } else {
+            (
+                fragcap::EtwWatcher::start("fragcap-cli")
+                    .map_err(|e| CliError::failure(format!("process trace session: {e}")))?,
+                None,
+            )
+        };
+        // The supplementary network provider supplies diagnostics only. Its
+        // event callbacks and a provider-loss QUERY do not establish that all
+        // events preceding a packet have reached this process, so the ledger
+        // cannot promote unresolved socket-table packets to an owner.
+        let network_owner = requested_network_owner.filter(|_| network_events.is_some());
+        let stamper = RoleStampingAttributor::new(Arc::clone(&inner));
+        let publisher = stamper.publisher();
         let rx = watcher.subscribe();
         let startup_snapshot = ProcessWatcher::snapshot(&watcher);
         let snapshot_at = watcher.snapshot_taken_at();
@@ -833,6 +925,10 @@ fn live_components(
             sources,
             interfaces,
             stamper: Some(stamper),
+            refresh_schedule,
+            owner_trace,
+            network_owner,
+            network_events,
             publisher,
             events: EventStream::Live(rx),
             startup_snapshot,
@@ -1346,6 +1442,17 @@ pub const ARMED_AT: Timestamp = Timestamp::from_nanos(0);
 mod tests {
     use super::*;
     use crate::args::parse_sink;
+
+    #[test]
+    fn refresh_trace_requires_exact_local_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!refresh_trace_requested(None));
+        assert!(!refresh_trace_requested(Some(OsStr::new(""))));
+        assert!(!refresh_trace_requested(Some(OsStr::new("0"))));
+        assert!(!refresh_trace_requested(Some(OsStr::new("true"))));
+        assert!(refresh_trace_requested(Some(OsStr::new("1"))));
+    }
 
     fn acquisition_inventory() -> fragcap::InterfaceInventory {
         let mut physical = fragcap::InterfaceRecord::new("eth0", LinkType::ETHERNET);

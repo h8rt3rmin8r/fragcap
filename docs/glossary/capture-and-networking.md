@@ -44,6 +44,32 @@ into the key, so a single conversation is one flow rather than two.
 
 **See also:** [5-tuple](capture-and-networking.md#5-tuple), [Attribution](process-and-attribution.md#attribution)
 
+## TCP connection epoch
+
+One observed lifetime of a TCP connection, distinct from a later connection
+that reuses the same endpoint tuple.
+
+An initial SYN starts the observed exchange. Sequence and acknowledgment
+numbers describe subsequent packet continuity; FIN can close one direction
+while the other remains open, and RST aborts the connection. A tuple alone
+does not distinguish two successive connection lifetimes.
+
+{: .matters }
+> S217's unreleased attribution candidate starts an epoch only from an observed
+> payload-free initial SYN. It uses that bounded epoch to decide whether later
+> sender-side packets may carry [connection-origin](process-and-attribution.md#connection-origin)
+> fidelity without assigning the opener's identity to peer-side packets.
+
+**See also:** [5-tuple](capture-and-networking.md#5-tuple),
+[Flow key](capture-and-networking.md#flow-key),
+[Connection-origin](process-and-attribution.md#connection-origin)
+
+**References:**
+
+- [RFC 9293, Transmission Control Protocol](https://www.rfc-editor.org/rfc/rfc9293.html).
+  Defines TCP connection establishment, sequence space, FIN half-close, RST,
+  and the closing state machine.
+
 ## Loopback
 
 The virtual interface carrying traffic where both endpoints are on the same

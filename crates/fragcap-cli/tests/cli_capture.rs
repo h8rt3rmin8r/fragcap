@@ -557,6 +557,7 @@ fn acquisition_timeout_reconciles_machine_counters_and_never_promotes_header_onl
         "discarded_out_of_window",
         "scope_discarded",
         "scope_unresolved_discarded",
+        "scope_unresolved_admitted",
         "direction_discarded",
         "direction_unknown_discarded",
     ] {
@@ -716,6 +717,7 @@ fn native_acquisition_timeout_discards_observed_loopback_packets() {
         "discarded_out_of_window",
         "scope_discarded",
         "scope_unresolved_discarded",
+        "scope_unresolved_admitted",
         "direction_discarded",
         "direction_unknown_discarded",
     ]
@@ -1258,5 +1260,9 @@ fn the_json_completion_event_accounts_for_scope_exclusions() {
     assert!(
         complete.contains("\"scope_unresolved_discarded\":0"),
         "the two exclusion reasons are reported apart: {complete}"
+    );
+    assert!(
+        complete.contains("\"scope_unresolved_admitted\":0"),
+        "unknown-owner admission is reported separately: {complete}"
     );
 }

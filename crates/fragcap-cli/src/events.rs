@@ -55,9 +55,129 @@ pub enum Event {
         role: String,
         pid: u32,
     },
-    /// The capture filter narrowed to this many active endpoints.
+    /// The observed target endpoint set changed. This is an attribution
+    /// snapshot, not evidence of what the driver has installed.
+    FilterEndpointSet {
+        endpoints: usize,
+    },
+    /// The driver acknowledged a narrowed filter installation. The count is
+    /// the number of endpoint clauses in that installed program.
     FilterNarrowed {
         endpoints: usize,
+    },
+    /// A confirmed effective driver-filter installation.
+    /// `observed_unix_ns` is the result observation, not a packet timestamp.
+    FilterEffective {
+        interface: String,
+        generation: u64,
+        expression: String,
+        installed: bool,
+        observed_unix_ns: u64,
+    },
+    /// A rejected update. The attempted expression never became effective;
+    /// `current_generation` still identifies the last confirmed installation.
+    FilterUpdateRejected {
+        interface: String,
+        current_generation: u64,
+        attempted_expression: String,
+        observed_unix_ns: u64,
+    },
+    /// Filter observations displaced from the bounded diagnostic history
+    /// before the CLI could read them. This prevents a partial filter timeline
+    /// from appearing complete.
+    FilterObservationOmitted {
+        count: usize,
+    },
+    /// One unseen-flow socket refresh request and its rate-limit decision.
+    /// This diagnostic records endpoint metadata, never packet contents.
+    CaptureRefreshTrigger {
+        proto: String,
+        local: String,
+        remote: String,
+        request_unix_ns: i64,
+        accepted: bool,
+    },
+    /// The target has acquired and may begin the fixture. The bounded trigger
+    /// trace was armed before capture threads started.
+    CaptureRefreshTraceReady,
+    /// Final bounded-trace omissions. Any nonzero value prevents a native
+    /// cooldown case from claiming a complete decision trace.
+    CaptureRefreshTriggerSummary {
+        omitted: u64,
+        overflowed: u64,
+        contended: u64,
+        contention_recovered: u64,
+        duplicates_suppressed: u64,
+    },
+    /// Final Npcap statistics could not be read from every selected source.
+    /// Absence is distinct from a measured zero driver-drop count.
+    SourceStatsUnavailable {
+        interfaces: Vec<String>,
+        errors: Vec<(String, String)>,
+    },
+    /// Final queue and processing-stage measurements. Queue overflow is a fact;
+    /// these timings help locate a bottleneck but do not assign cause by themselves.
+    CapturePipelineDiagnostics {
+        queue: fragcap::QueueSnapshot,
+        stages: fragcap::StageTimingSnapshot,
+    },
+    /// One opt-in, bounded packet-path observation. The frame digest links the
+    /// acquisition and final gate facts without retaining packet contents.
+    CapturePacketTrace {
+        record: fragcap::PacketTraceRecord,
+    },
+    /// The bounded trace's completeness claim. Omission cannot be mistaken for
+    /// absence of a packet at the capture source.
+    CapturePacketTraceSummary {
+        retained: usize,
+        omitted: u64,
+    },
+    /// One read of the socket table, including zero matching rows.
+    CaptureOwnerRefresh {
+        port: u16,
+        taken_at_ns: i64,
+        live_rows: usize,
+        retained_rows: usize,
+        live_omitted: usize,
+        retained_omitted: usize,
+    },
+    /// A matching socket row. A last-seen time exists only for a retained row.
+    CaptureOwnerRow {
+        taken_at_ns: i64,
+        source: &'static str,
+        row: fragcap::attr::OwnerTraceRow,
+    },
+    /// One packet-time socket-table decision, before process-role stamping.
+    CaptureOwnerResolution {
+        record: fragcap::attr::OwnerResolutionObservation,
+    },
+    CaptureOwnerTcpState {
+        record: fragcap::attr::OwnerTcpStateObservation,
+    },
+    /// A finite trace cannot silently claim complete owner evidence.
+    CaptureOwnerTraceSummary {
+        port: u16,
+        refreshes: usize,
+        refresh_omitted: usize,
+        resolutions: usize,
+        resolution_omitted: usize,
+        tcp_states: usize,
+        tcp_states_omitted: usize,
+    },
+    /// Final bounded ETW network-owner ledger counters for a target-scoped
+    /// ordinary Capture. This event exists only when that ledger was armed.
+    #[cfg(all(feature = "etw", windows))]
+    CaptureNetworkOwnerSummary {
+        counts: fragcap::attr::network_owner::LedgerCounts,
+        final_status: Option<fragcap::attr::NetworkEventStatus>,
+    },
+    /// A boundary in ordinary Capture shutdown. Elapsed time uses a monotonic
+    /// clock starting when live observation returns, so a missing completion
+    /// marker identifies the join that has not returned.
+    CaptureShutdownPhase {
+        phase: &'static str,
+        elapsed_us: u64,
+        code: Option<u32>,
     },
     /// The session completed, carrying the headline counters.
     SessionComplete {
@@ -80,9 +200,11 @@ pub enum Event {
         /// a named counter on every surface, not just the one a person reads
         /// (P-4).
         scope_discarded: u64,
-        /// Packets excluded on scope grounds that carried no attribution, so it
-        /// is not known whether they were the capture's.
+        /// Managed-scope packets excluded because causal membership was not
+        /// established, distinct from admitted owner-unknown target packets.
         scope_unresolved_discarded: u64,
+        /// In-window target-scope packets admitted without a proven owner.
+        scope_unresolved_admitted: u64,
         /// Known packets excluded by an explicit direction selection.
         direction_discarded: u64,
         /// Packets excluded because their direction was unknown.
@@ -433,8 +555,9 @@ pub enum Event {
     #[cfg(all(feature = "etw", windows))]
     CaptureProgress {
         elapsed_secs: u64,
-        packets: u64,
-        bytes: u64,
+        /// Gate admissions, not confirmed file writes.
+        admitted_packets: u64,
+        admitted_bytes: u64,
         active_endpoints: usize,
         watching_discarded: u64,
         discarded_out_of_window: u64,
@@ -442,6 +565,7 @@ pub enum Event {
         sink_dropped: u64,
         scope_discarded: u64,
         scope_unresolved_discarded: u64,
+        scope_unresolved_admitted: u64,
         direction_discarded: u64,
         direction_unknown_discarded: u64,
     },
@@ -455,7 +579,26 @@ impl Event {
             Event::SessionArmed { .. } => "session.armed",
             Event::StageMatched { .. } => "stage.matched",
             Event::StageExited { .. } => "stage.exited",
+            Event::FilterEndpointSet { .. } => "filter.endpoint_set",
             Event::FilterNarrowed { .. } => "filter.narrowed",
+            Event::FilterEffective { .. } => "filter.effective",
+            Event::FilterUpdateRejected { .. } => "filter.update_rejected",
+            Event::FilterObservationOmitted { .. } => "filter.observation_omitted",
+            Event::CaptureRefreshTrigger { .. } => "capture.refresh_trigger",
+            Event::CaptureRefreshTraceReady => "capture.refresh_trace_ready",
+            Event::CaptureRefreshTriggerSummary { .. } => "capture.refresh_trigger_summary",
+            Event::SourceStatsUnavailable { .. } => "capture.source_stats_unavailable",
+            Event::CapturePipelineDiagnostics { .. } => "capture.pipeline_diagnostics",
+            Event::CapturePacketTrace { .. } => "capture.packet_trace",
+            Event::CapturePacketTraceSummary { .. } => "capture.packet_trace_summary",
+            Event::CaptureOwnerRefresh { .. } => "capture.owner_refresh",
+            Event::CaptureOwnerRow { .. } => "capture.owner_row",
+            Event::CaptureOwnerResolution { .. } => "capture.owner_resolution",
+            Event::CaptureOwnerTcpState { .. } => "capture.owner_tcp_state",
+            Event::CaptureOwnerTraceSummary { .. } => "capture.owner_trace_summary",
+            #[cfg(all(feature = "etw", windows))]
+            Event::CaptureNetworkOwnerSummary { .. } => "capture.network_owner_summary",
+            Event::CaptureShutdownPhase { .. } => "capture.shutdown_phase",
             Event::SessionComplete { .. } => "session.complete",
             Event::StreamConsumer { .. } => "stream.consumer",
             Event::RingEvicted { .. } => "ring.evicted",
@@ -553,9 +696,400 @@ impl Event {
                 line.push_str(",\"pid\":");
                 line.push_str(&pid.to_string());
             }
-            Event::FilterNarrowed { endpoints } => {
+            Event::FilterEndpointSet { endpoints } | Event::FilterNarrowed { endpoints } => {
                 line.push_str(",\"endpoints\":");
                 line.push_str(&endpoints.to_string());
+            }
+            Event::FilterEffective {
+                interface,
+                generation,
+                expression,
+                installed,
+                observed_unix_ns,
+            } => {
+                line.push_str(",\"interface\":");
+                write_json_string(interface, &mut line);
+                line.push_str(",\"generation\":");
+                line.push_str(&generation.to_string());
+                line.push_str(",\"expression\":");
+                write_json_string(expression, &mut line);
+                line.push_str(",\"installed\":");
+                line.push_str(if *installed { "true" } else { "false" });
+                line.push_str(",\"observed_unix_ns\":");
+                line.push_str(&observed_unix_ns.to_string());
+            }
+            Event::FilterUpdateRejected {
+                interface,
+                current_generation,
+                attempted_expression,
+                observed_unix_ns,
+            } => {
+                line.push_str(",\"interface\":");
+                write_json_string(interface, &mut line);
+                line.push_str(",\"current_generation\":");
+                line.push_str(&current_generation.to_string());
+                line.push_str(",\"attempted_expression\":");
+                write_json_string(attempted_expression, &mut line);
+                line.push_str(",\"observed_unix_ns\":");
+                line.push_str(&observed_unix_ns.to_string());
+            }
+            Event::FilterObservationOmitted { count } => {
+                line.push_str(",\"count\":");
+                line.push_str(&count.to_string());
+            }
+            Event::CaptureRefreshTrigger {
+                proto,
+                local,
+                remote,
+                request_unix_ns,
+                accepted,
+            } => {
+                line.push_str(",\"proto\":");
+                write_json_string(proto, &mut line);
+                line.push_str(",\"local\":");
+                write_json_string(local, &mut line);
+                line.push_str(",\"remote\":");
+                write_json_string(remote, &mut line);
+                line.push_str(",\"request_unix_ns\":");
+                line.push_str(&request_unix_ns.to_string());
+                line.push_str(",\"accepted\":");
+                line.push_str(if *accepted { "true" } else { "false" });
+            }
+            Event::CaptureRefreshTraceReady => {}
+            Event::CaptureRefreshTriggerSummary {
+                omitted,
+                overflowed,
+                contended,
+                contention_recovered,
+                duplicates_suppressed,
+            } => {
+                line.push_str(",\"omitted\":");
+                line.push_str(&omitted.to_string());
+                line.push_str(",\"overflowed\":");
+                line.push_str(&overflowed.to_string());
+                line.push_str(",\"contended\":");
+                line.push_str(&contended.to_string());
+                line.push_str(",\"contention_recovered\":");
+                line.push_str(&contention_recovered.to_string());
+                line.push_str(",\"duplicates_suppressed\":");
+                line.push_str(&duplicates_suppressed.to_string());
+            }
+            Event::SourceStatsUnavailable { interfaces, errors } => {
+                line.push_str(",\"interfaces\":[");
+                for (index, interface) in interfaces.iter().enumerate() {
+                    if index > 0 {
+                        line.push(',');
+                    }
+                    write_json_string(interface, &mut line);
+                }
+                line.push_str("],\"errors\":[");
+                for (index, (interface, detail)) in errors.iter().enumerate() {
+                    if index > 0 {
+                        line.push(',');
+                    }
+                    line.push_str("{\"interface\":");
+                    write_json_string(interface, &mut line);
+                    line.push_str(",\"detail\":");
+                    write_json_string(detail, &mut line);
+                    line.push('}');
+                }
+                line.push(']');
+            }
+            Event::CapturePipelineDiagnostics { queue, stages } => {
+                for (name, value) in [
+                    ("queue_high_water_packets", queue.high_water_packets as u64),
+                    (
+                        "queue_high_water_payload_bytes",
+                        queue.high_water_payload_bytes as u64,
+                    ),
+                    ("queue_dropped", queue.dropped),
+                    ("queue_evicted", queue.evicted),
+                    ("queue_oversized", queue.oversized),
+                    ("queue_dropped_payload_bytes", queue.dropped_payload_bytes),
+                    ("queue_dequeue_age_samples", queue.dequeue_age_samples),
+                    ("queue_dequeue_age_total_ns", queue.dequeue_age_total_ns),
+                    ("queue_dequeue_age_max_ns", queue.dequeue_age_max_ns),
+                    (
+                        "queue_unlocalized_interface_drops",
+                        queue.unlocalized_interface_drops,
+                    ),
+                    ("parse_samples", stages.parse_samples),
+                    ("parse_ns", stages.parse_ns),
+                    ("attribution_samples", stages.attribution_samples),
+                    ("attribution_ns", stages.attribution_ns),
+                    ("gate_samples", stages.gate_samples),
+                    ("gate_ns", stages.gate_ns),
+                    ("flow_samples", stages.flow_samples),
+                    ("flow_ns", stages.flow_ns),
+                    ("sink_samples", stages.sink_samples),
+                    ("sink_ns", stages.sink_ns),
+                    ("deferred_samples", stages.deferred_samples),
+                    ("deferred_ns", stages.deferred_ns),
+                ] {
+                    line.push_str(",\"");
+                    line.push_str(name);
+                    line.push_str("\":");
+                    line.push_str(&value.to_string());
+                }
+                if let Some(first) = queue.first_drop_after {
+                    line.push_str(",\"queue_first_drop_after_ns\":");
+                    line.push_str(&first.as_nanos().to_string());
+                }
+                if let Some(last) = queue.last_drop_after {
+                    line.push_str(",\"queue_last_drop_after_ns\":");
+                    line.push_str(&last.as_nanos().to_string());
+                }
+                line.push_str(",\"queue_dropped_by_interface\":[");
+                for (index, (interface, dropped)) in queue.dropped_by_interface.iter().enumerate() {
+                    if index > 0 {
+                        line.push(',');
+                    }
+                    line.push_str("{\"interface\":");
+                    write_json_string(&interface.to_string(), &mut line);
+                    line.push_str(",\"dropped\":");
+                    line.push_str(&dropped.to_string());
+                    line.push('}');
+                }
+                line.push(']');
+            }
+            Event::CapturePacketTrace { record } => {
+                line.push_str(",\"interface\":");
+                write_json_string(&record.interface.to_string(), &mut line);
+                line.push_str(",\"observed_unix_ns\":");
+                line.push_str(&record.observed_unix_ns.to_string());
+                line.push_str(",\"frame_fingerprint\":");
+                write_json_string(&record.frame_fingerprint, &mut line);
+                if let Some(flow) = record.flow {
+                    line.push_str(",\"proto\":");
+                    write_json_string(&format!("{:?}", flow.proto).to_ascii_lowercase(), &mut line);
+                    line.push_str(",\"local\":");
+                    write_json_string(&flow.local.to_string(), &mut line);
+                    line.push_str(",\"remote\":");
+                    write_json_string(&flow.remote.to_string(), &mut line);
+                }
+                if let Some(flags) = record.tcp_flags {
+                    line.push_str(",\"tcp_flags\":");
+                    line.push_str(&flags.to_string());
+                }
+                if let Some(pid) = record.acquisition_owner_pid {
+                    line.push_str(",\"acquisition_owner_pid\":");
+                    line.push_str(&pid.to_string());
+                }
+                if let Some(fidelity) = record.acquisition_fidelity {
+                    line.push_str(",\"acquisition_fidelity\":");
+                    write_json_string(fragcap::sink::fidelity_str(fidelity), &mut line);
+                }
+                if let Some(pid) = record.output_owner_pid {
+                    line.push_str(",\"output_owner_pid\":");
+                    line.push_str(&pid.to_string());
+                }
+                if let Some(fidelity) = record.output_fidelity {
+                    line.push_str(",\"output_fidelity\":");
+                    write_json_string(fragcap::sink::fidelity_str(fidelity), &mut line);
+                }
+                if let Some(decision) = record.final_decision {
+                    line.push_str(",\"final_decision\":");
+                    write_json_string(&format!("{decision:?}"), &mut line);
+                }
+            }
+            Event::CapturePacketTraceSummary { retained, omitted } => {
+                line.push_str(",\"retained\":");
+                line.push_str(&retained.to_string());
+                line.push_str(",\"omitted\":");
+                line.push_str(&omitted.to_string());
+            }
+            Event::CaptureOwnerRefresh {
+                port,
+                taken_at_ns,
+                live_rows,
+                retained_rows,
+                live_omitted,
+                retained_omitted,
+            } => {
+                line.push_str(&format!(",\"port\":{port},\"taken_at_ns\":{taken_at_ns},\"live_rows\":{live_rows},\"retained_rows\":{retained_rows},\"live_omitted\":{live_omitted},\"retained_omitted\":{retained_omitted}"));
+            }
+            Event::CaptureOwnerRow {
+                taken_at_ns,
+                source,
+                row,
+            } => {
+                line.push_str(",\"taken_at_ns\":");
+                line.push_str(&taken_at_ns.to_string());
+                line.push_str(",\"source\":");
+                write_json_string(source, &mut line);
+                line.push_str(",\"proto\":");
+                write_json_string(
+                    &format!("{:?}", row.entry.proto).to_ascii_lowercase(),
+                    &mut line,
+                );
+                line.push_str(",\"local\":");
+                write_json_string(&row.entry.local.to_string(), &mut line);
+                if let Some(remote) = row.entry.remote {
+                    line.push_str(",\"remote\":");
+                    write_json_string(&remote.to_string(), &mut line);
+                }
+                line.push_str(",\"pid\":");
+                line.push_str(&row.entry.pid.to_string());
+                if let Some(created) = row.entry.created {
+                    line.push_str(",\"created_unix_ns\":");
+                    line.push_str(&created.as_nanos().to_string());
+                }
+                if let Some(last_seen) = row.last_seen {
+                    line.push_str(",\"last_seen_unix_ns\":");
+                    line.push_str(&last_seen.as_nanos().to_string());
+                }
+            }
+            Event::CaptureOwnerResolution { record } => {
+                line.push_str(",\"packet_unix_ns\":");
+                line.push_str(&record.packet_at.as_nanos().to_string());
+                line.push_str(",\"snapshot_unix_ns\":");
+                line.push_str(&record.snapshot_at.as_nanos().to_string());
+                line.push_str(",\"proto\":");
+                write_json_string(
+                    &format!("{:?}", record.flow.proto).to_ascii_lowercase(),
+                    &mut line,
+                );
+                line.push_str(",\"local\":");
+                write_json_string(&record.flow.local.to_string(), &mut line);
+                line.push_str(",\"remote\":");
+                write_json_string(&record.flow.remote.to_string(), &mut line);
+                if let Some(pid) = record.owner_pid {
+                    line.push_str(",\"owner_pid\":");
+                    line.push_str(&pid.to_string());
+                }
+                line.push_str(",\"reason\":");
+                write_json_string(record.cause.as_str(), &mut line);
+            }
+            Event::CaptureOwnerTcpState { record } => {
+                line.push_str(",\"taken_at_ns\":");
+                line.push_str(&record.taken_at.as_nanos().to_string());
+                line.push_str(",\"local\":");
+                write_json_string(&record.entry.local.to_string(), &mut line);
+                if let Some(remote) = record.entry.remote {
+                    line.push_str(",\"remote\":");
+                    write_json_string(&remote.to_string(), &mut line);
+                }
+                line.push_str(",\"pid\":");
+                line.push_str(&record.entry.pid.to_string());
+                if let Some(created) = record.entry.created {
+                    line.push_str(",\"created_unix_ns\":");
+                    line.push_str(&created.as_nanos().to_string());
+                }
+                line.push_str(",\"state_code\":");
+                line.push_str(&record.state_code.to_string());
+                line.push_str(",\"state_name\":");
+                write_json_string(record.state_name, &mut line);
+            }
+            Event::CaptureOwnerTraceSummary {
+                port,
+                refreshes,
+                refresh_omitted,
+                resolutions,
+                resolution_omitted,
+                tcp_states,
+                tcp_states_omitted,
+            } => {
+                for (name, value) in [
+                    ("port", u64::from(*port)),
+                    ("refreshes", *refreshes as u64),
+                    ("refresh_omitted", *refresh_omitted as u64),
+                    ("resolutions", *resolutions as u64),
+                    ("resolution_omitted", *resolution_omitted as u64),
+                    ("tcp_states", *tcp_states as u64),
+                    ("tcp_states_omitted", *tcp_states_omitted as u64),
+                ] {
+                    line.push_str(&format!(",\"{name}\":{value}"));
+                }
+            }
+            #[cfg(all(feature = "etw", windows))]
+            Event::CaptureNetworkOwnerSummary {
+                counts,
+                final_status,
+            } => {
+                line.push_str(",\"enabled\":true");
+                let finalized = final_status.is_some_and(|status| status.finalized);
+                let final_provider = final_status.and_then(|status| status.provider_loss);
+                line.push_str(if finalized {
+                    ",\"finalized\":true"
+                } else {
+                    ",\"finalized\":false"
+                });
+                line.push_str(if final_provider.is_some() {
+                    ",\"final_provider_available\":true"
+                } else {
+                    ",\"final_provider_available\":false"
+                });
+                for (name, value) in [
+                    ("observed", counts.observed),
+                    ("connected", counts.connected),
+                    ("disconnected", counts.disconnected),
+                    ("matched_events", counts.matched_events),
+                    ("orphan_events", counts.orphan_events),
+                    ("invalid_events", counts.invalid_events),
+                    ("overlapping_epochs", counts.overlapping_epochs),
+                    ("conflicting_events", counts.conflicting_events),
+                    ("capacity_omitted", counts.capacity_omitted),
+                    (
+                        "provider_lost",
+                        counts
+                            .provider_lost
+                            .max(final_provider.map_or(0, |loss| loss.events_lost)),
+                    ),
+                    (
+                        "provider_buffers_lost",
+                        counts
+                            .provider_buffers_lost
+                            .max(final_provider.map_or(0, |loss| loss.buffers_lost)),
+                    ),
+                    (
+                        "provider_queries_verified",
+                        counts.provider_queries_verified,
+                    ),
+                    (
+                        "provider_queries_unavailable",
+                        counts.provider_queries_unavailable,
+                    ),
+                    (
+                        "decode_failed",
+                        counts
+                            .decode_failed
+                            .max(final_status.map_or(0, |status| status.parse_failed)),
+                    ),
+                    (
+                        "queue_omitted",
+                        counts
+                            .queue_omitted
+                            .max(final_status.map_or(0, |status| status.queue_omitted)),
+                    ),
+                    (
+                        "disconnect_ingest_lag_max_us",
+                        counts.disconnect_ingest_lag_max_us,
+                    ),
+                    (
+                        "disconnect_ingest_lag_over_250ms",
+                        counts.disconnect_ingest_lag_over_250ms,
+                    ),
+                    (
+                        "disconnect_ingest_lag_over_1000ms",
+                        counts.disconnect_ingest_lag_over_1000ms,
+                    ),
+                ] {
+                    line.push_str(&format!(",\"{name}\":{value}"));
+                }
+            }
+            Event::CaptureShutdownPhase {
+                phase,
+                elapsed_us,
+                code,
+            } => {
+                line.push_str(",\"phase\":");
+                write_json_string(phase, &mut line);
+                line.push_str(",\"elapsed_us\":");
+                line.push_str(&elapsed_us.to_string());
+                if let Some(code) = code {
+                    line.push_str(",\"windows_code\":");
+                    line.push_str(&code.to_string());
+                }
             }
             Event::SessionComplete {
                 acquired,
@@ -567,6 +1101,7 @@ impl Event {
                 discarded_out_of_window,
                 scope_discarded,
                 scope_unresolved_discarded,
+                scope_unresolved_admitted,
                 direction_discarded,
                 direction_unknown_discarded,
             } => {
@@ -588,6 +1123,11 @@ impl Event {
                 line.push_str(&scope_discarded.to_string());
                 line.push_str(",\"scope_unresolved_discarded\":");
                 line.push_str(&scope_unresolved_discarded.to_string());
+                line.push_str(",\"scope_unresolved_admitted\":");
+                line.push_str(&scope_unresolved_admitted.to_string());
+                if *scope_unresolved_discarded != 0 || *scope_unresolved_admitted != 0 {
+                    line.push_str(",\"coverage_state\":\"limited-unresolved-ownership\"");
+                }
                 line.push_str(",\"direction_discarded\":");
                 line.push_str(&direction_discarded.to_string());
                 line.push_str(",\"direction_unknown_discarded\":");
@@ -1429,8 +1969,8 @@ impl Event {
             #[cfg(all(feature = "etw", windows))]
             Event::CaptureProgress {
                 elapsed_secs,
-                packets,
-                bytes,
+                admitted_packets,
+                admitted_bytes,
                 active_endpoints,
                 watching_discarded,
                 discarded_out_of_window,
@@ -1438,15 +1978,16 @@ impl Event {
                 sink_dropped,
                 scope_discarded,
                 scope_unresolved_discarded,
+                scope_unresolved_admitted,
                 direction_discarded,
                 direction_unknown_discarded,
             } => {
                 line.push_str(",\"elapsed_secs\":");
                 line.push_str(&elapsed_secs.to_string());
-                line.push_str(",\"packets\":");
-                line.push_str(&packets.to_string());
-                line.push_str(",\"bytes\":");
-                line.push_str(&bytes.to_string());
+                line.push_str(",\"admitted_packets\":");
+                line.push_str(&admitted_packets.to_string());
+                line.push_str(",\"admitted_bytes\":");
+                line.push_str(&admitted_bytes.to_string());
                 line.push_str(",\"active_endpoints\":");
                 line.push_str(&active_endpoints.to_string());
                 line.push_str(",\"watching_discarded\":");
@@ -1461,6 +2002,8 @@ impl Event {
                 line.push_str(&scope_discarded.to_string());
                 line.push_str(",\"scope_unresolved_discarded\":");
                 line.push_str(&scope_unresolved_discarded.to_string());
+                line.push_str(",\"scope_unresolved_admitted\":");
+                line.push_str(&scope_unresolved_admitted.to_string());
                 line.push_str(",\"direction_discarded\":");
                 line.push_str(&direction_discarded.to_string());
                 line.push_str(",\"direction_unknown_discarded\":");
@@ -1566,6 +2109,44 @@ mod tests {
     }
 
     #[test]
+    fn owner_diagnostics_render_distinct_causes_and_tcp_state_as_json() {
+        use fragcap::attr::{
+            OwnerResolutionCause, OwnerResolutionObservation, OwnerTcpStateObservation,
+            SocketTableEntry,
+        };
+        use fragcap::core::{FlowKey, Proto, Timestamp};
+
+        let local = "127.0.0.1:50000".parse().unwrap();
+        let peer = "127.0.0.1:65535".parse().unwrap();
+        let record = OwnerResolutionObservation {
+            flow: FlowKey::new(Proto::Tcp, local, peer),
+            packet_at: Timestamp::from_nanos(110),
+            snapshot_at: Timestamp::from_nanos(109),
+            owner_pid: None,
+            cause: OwnerResolutionCause::LiveRetainedCrossOwner,
+        };
+        let line = Event::CaptureOwnerResolution { record }.render(UNIX_EPOCH);
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["event"], "capture.owner_resolution");
+        assert_eq!(json["reason"], "live_retained_cross_owner");
+        assert_eq!(json["snapshot_unix_ns"], 109);
+        assert!(json.get("owner_pid").is_none());
+
+        let state = OwnerTcpStateObservation {
+            taken_at: Timestamp::from_nanos(109),
+            entry: SocketTableEntry::tcp(local, peer, 0).created_at(Timestamp::from_nanos(101)),
+            state_code: 11,
+            state_name: "time_wait",
+        };
+        let line = Event::CaptureOwnerTcpState { record: state }.render(UNIX_EPOCH);
+        let json: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(json["event"], "capture.owner_tcp_state");
+        assert_eq!(json["pid"], 0);
+        assert_eq!(json["created_unix_ns"], 101);
+        assert_eq!(json["state_name"], "time_wait");
+    }
+
+    #[test]
     fn each_event_renders_its_kind_and_fields() {
         let now = UNIX_EPOCH;
         let armed = Event::SessionArmed {
@@ -1596,6 +2177,7 @@ mod tests {
             discarded_out_of_window: 1,
             scope_discarded: 0,
             scope_unresolved_discarded: 0,
+            scope_unresolved_admitted: 0,
             direction_discarded: 0,
             direction_unknown_discarded: 0,
         }
@@ -1607,6 +2189,42 @@ mod tests {
         assert!(complete.contains("\"dropped\":0"));
         assert!(complete.contains("\"watching_discarded\":3"));
         assert!(complete.contains("\"discarded_out_of_window\":1"));
+        assert!(!complete.contains("\"coverage_state\""));
+
+        let limited = Event::SessionComplete {
+            acquired: true,
+            stop_reason: "duration-reached".to_string(),
+            packets: 10,
+            attributed: 5,
+            dropped: 0,
+            watching_discarded: 0,
+            discarded_out_of_window: 0,
+            scope_discarded: 0,
+            scope_unresolved_discarded: 5,
+            scope_unresolved_admitted: 0,
+            direction_discarded: 0,
+            direction_unknown_discarded: 0,
+        }
+        .render(now);
+        assert!(limited.contains("\"coverage_state\":\"limited-unresolved-ownership\""));
+        assert!(limited.contains("\"scope_unresolved_discarded\":5"));
+        let retained_unknown = Event::SessionComplete {
+            acquired: true,
+            stop_reason: "duration-reached".to_string(),
+            packets: 2,
+            attributed: 1,
+            dropped: 0,
+            watching_discarded: 0,
+            discarded_out_of_window: 0,
+            scope_discarded: 0,
+            scope_unresolved_discarded: 0,
+            scope_unresolved_admitted: 1,
+            direction_discarded: 0,
+            direction_unknown_discarded: 0,
+        }
+        .render(now);
+        assert!(retained_unknown.contains("\"scope_unresolved_admitted\":1"));
+        assert!(retained_unknown.contains("\"coverage_state\":\"limited-unresolved-ownership\""));
 
         let ring = Event::RingEvicted { evicted: 17 }.render(now);
         assert!(ring.contains("\"event\":\"ring.evicted\""));
@@ -1943,8 +2561,8 @@ mod tests {
         let now = UNIX_EPOCH;
         let progress = Event::CaptureProgress {
             elapsed_secs: 135,
-            packets: 4102,
-            bytes: 812_004,
+            admitted_packets: 4102,
+            admitted_bytes: 812_004,
             active_endpoints: 3,
             watching_discarded: 0,
             discarded_out_of_window: 0,
@@ -1952,22 +2570,214 @@ mod tests {
             sink_dropped: 0,
             scope_discarded: 0,
             scope_unresolved_discarded: 0,
+            scope_unresolved_admitted: 0,
             direction_discarded: 0,
             direction_unknown_discarded: 0,
         }
         .render(now);
         assert!(progress.contains("\"event\":\"capture.progress\""));
         assert!(progress.contains("\"elapsed_secs\":135"));
-        assert!(progress.contains("\"packets\":4102"));
-        assert!(progress.contains("\"bytes\":812004"));
+        assert!(progress.contains("\"admitted_packets\":4102"));
+        assert!(progress.contains("\"admitted_bytes\":812004"));
+        assert!(!progress.contains("\"packets\":4102"));
         assert!(progress.contains("\"active_endpoints\":3"));
     }
 
     #[test]
     fn every_line_starts_with_the_timestamp_then_the_event() {
-        let line = Event::FilterNarrowed { endpoints: 3 }.render(UNIX_EPOCH);
-        assert!(line.starts_with("{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"filter.narrowed\""));
+        let line = Event::FilterEndpointSet { endpoints: 3 }.render(UNIX_EPOCH);
+        assert!(
+            line.starts_with("{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"filter.endpoint_set\"")
+        );
         assert!(line.contains("\"endpoints\":3"));
         assert!(line.ends_with('}'));
+    }
+
+    #[test]
+    fn effective_filter_event_reports_acknowledged_generation_and_observation_time() {
+        let line = Event::FilterEffective {
+            interface: "if2".to_string(),
+            generation: 4,
+            expression: "(tcp and port 443)".to_string(),
+            installed: true,
+            observed_unix_ns: 42,
+        }
+        .render(UNIX_EPOCH);
+        assert_eq!(
+            line,
+            "{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"filter.effective\",\"interface\":\"if2\",\"generation\":4,\"expression\":\"(tcp and port 443)\",\"installed\":true,\"observed_unix_ns\":42}"
+        );
+    }
+
+    #[test]
+    fn rejected_filter_update_never_labels_attempted_expression_effective() {
+        let line = Event::FilterUpdateRejected {
+            interface: "if2".to_string(),
+            current_generation: 4,
+            attempted_expression: "(tcp and port 80)".to_string(),
+            observed_unix_ns: 43,
+        }
+        .render(UNIX_EPOCH);
+        assert_eq!(
+            line,
+            "{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"filter.update_rejected\",\"interface\":\"if2\",\"current_generation\":4,\"attempted_expression\":\"(tcp and port 80)\",\"observed_unix_ns\":43}"
+        );
+        assert_eq!(
+            Event::FilterObservationOmitted { count: 3 }.render(UNIX_EPOCH),
+            "{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"filter.observation_omitted\",\"count\":3}"
+        );
+    }
+
+    #[test]
+    fn unseen_flow_refresh_decision_names_exact_tuple_and_rate_limit_outcome() {
+        let line = Event::CaptureRefreshTrigger {
+            proto: "tcp".to_string(),
+            local: "127.0.0.1:42000".to_string(),
+            remote: "127.0.0.1:443".to_string(),
+            request_unix_ns: 123,
+            accepted: false,
+        }
+        .render(UNIX_EPOCH);
+        assert_eq!(
+            line,
+            "{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"capture.refresh_trigger\",\"proto\":\"tcp\",\"local\":\"127.0.0.1:42000\",\"remote\":\"127.0.0.1:443\",\"request_unix_ns\":123,\"accepted\":false}"
+        );
+        let summary = Event::CaptureRefreshTriggerSummary {
+            omitted: 0,
+            overflowed: 0,
+            contended: 0,
+            contention_recovered: 2,
+            duplicates_suppressed: 3,
+        }
+        .render(UNIX_EPOCH);
+        let ready = Event::CaptureRefreshTraceReady.render(UNIX_EPOCH);
+        assert!(ready.contains("\"event\":\"capture.refresh_trace_ready\""));
+        assert!(summary.contains("\"event\":\"capture.refresh_trigger_summary\""));
+        assert!(summary.contains("\"omitted\":0"));
+        assert!(summary.contains("\"overflowed\":0"));
+        assert!(summary.contains("\"contended\":0"));
+        assert!(summary.contains("\"contention_recovered\":2"));
+        assert!(summary.contains("\"duplicates_suppressed\":3"));
+    }
+
+    #[test]
+    fn packet_trace_reports_fingerprint_and_decision_without_payload_or_fabricated_owner() {
+        let line = Event::CapturePacketTrace {
+            record: fragcap::PacketTraceRecord {
+                interface: fragcap::InterfaceId::new(0),
+                observed_unix_ns: 42,
+                frame_fingerprint: "ab".repeat(16),
+                flow: None,
+                tcp_flags: Some(0x11),
+                acquisition_owner_pid: None,
+                acquisition_fidelity: None,
+                output_owner_pid: None,
+                output_fidelity: None,
+                final_decision: Some(fragcap::GateDecision::Reject(
+                    fragcap::GateRejection::OutOfScope,
+                )),
+            },
+        }
+        .render(UNIX_EPOCH);
+        assert!(line.contains("\"event\":\"capture.packet_trace\""));
+        assert!(line.contains(&format!("\"frame_fingerprint\":\"{}\"", "ab".repeat(16))));
+        assert!(line.contains("\"final_decision\":\"Reject(OutOfScope)\""));
+        assert!(!line.contains("\"acquisition_owner_pid\""));
+        assert!(!line.contains("\"output_owner_pid\""));
+        assert!(!line.contains("\"payload\""));
+        let summary = Event::CapturePacketTraceSummary {
+            retained: 1,
+            omitted: 0,
+        }
+        .render(UNIX_EPOCH);
+        assert!(summary.contains("\"event\":\"capture.packet_trace_summary\""));
+        assert!(summary.contains("\"retained\":1,\"omitted\":0"));
+    }
+
+    #[test]
+    fn packet_trace_uses_the_same_connection_origin_spelling_as_packet_outputs() {
+        let line = Event::CapturePacketTrace {
+            record: fragcap::PacketTraceRecord {
+                interface: fragcap::InterfaceId::new(0),
+                observed_unix_ns: 42,
+                frame_fingerprint: "ab".repeat(16),
+                flow: None,
+                tcp_flags: Some(0x11),
+                acquisition_owner_pid: Some(42),
+                acquisition_fidelity: Some(fragcap::Fidelity::Live),
+                output_owner_pid: Some(42),
+                output_fidelity: Some(fragcap::Fidelity::ConnectionOrigin),
+                final_decision: Some(fragcap::GateDecision::Admit),
+            },
+        }
+        .render(UNIX_EPOCH);
+        assert!(line.contains("\"acquisition_fidelity\":\"live\""));
+        assert!(line.contains("\"output_fidelity\":\"connection-origin\""));
+        assert!(!line.contains("connectionorigin"));
+    }
+
+    #[test]
+    fn unavailable_source_stats_event_carries_sources_and_read_errors_without_fake_zeroes() {
+        let line = Event::SourceStatsUnavailable {
+            interfaces: vec!["if0".to_string(), "if2".to_string()],
+            errors: vec![("if2".to_string(), "driver query failed".to_string())],
+        }
+        .render(UNIX_EPOCH);
+        assert!(line.contains("\"event\":\"capture.source_stats_unavailable\""));
+        assert!(line.contains("\"interfaces\":[\"if0\",\"if2\"]"));
+        assert!(line
+            .contains("\"errors\":[{\"interface\":\"if2\",\"detail\":\"driver query failed\"}]"));
+        assert!(!line.contains("\"kernel_dropped\""));
+    }
+
+    #[test]
+    fn pipeline_diagnostics_distinguish_evictions_from_other_queue_omissions() {
+        let queue = fragcap::QueueSnapshot {
+            high_water_packets: 4,
+            high_water_payload_bytes: 128,
+            dropped: 3,
+            evicted: 2,
+            oversized: 1,
+            dropped_payload_bytes: 64,
+            dequeue_age_samples: 5,
+            dequeue_age_total_ns: 150,
+            dequeue_age_max_ns: 75,
+            dropped_by_interface: [(fragcap::InterfaceId::new(2), 3)].into(),
+            ..Default::default()
+        };
+        let stages = fragcap::StageTimingSnapshot {
+            sink_samples: 2,
+            sink_ns: 800,
+            ..Default::default()
+        };
+        let line = Event::CapturePipelineDiagnostics { queue, stages }.render(UNIX_EPOCH);
+        assert!(line.contains("\"event\":\"capture.pipeline_diagnostics\""));
+        assert!(line.contains("\"queue_dropped\":3,\"queue_evicted\":2,\"queue_oversized\":1"));
+        assert!(line.contains("\"sink_samples\":2,\"sink_ns\":800"));
+        assert!(
+            line.contains("\"queue_dropped_by_interface\":[{\"interface\":\"if2\",\"dropped\":3}]")
+        );
+        assert!(!line.contains("queue_first_drop_after_ns"));
+    }
+
+    #[test]
+    fn shutdown_phase_event_carries_exact_boundary_and_monotonic_elapsed_time() {
+        let line = Event::CaptureShutdownPhase {
+            phase: "pipeline_join_start",
+            elapsed_us: 42,
+            code: None,
+        }
+        .render(UNIX_EPOCH);
+        assert_eq!(
+            line,
+            "{\"ts\":\"1970-01-01T00:00:00Z\",\"event\":\"capture.shutdown_phase\",\"phase\":\"pipeline_join_start\",\"elapsed_us\":42}"
+        );
+        let line = Event::CaptureShutdownPhase {
+            phase: "etw_control_stop_complete",
+            elapsed_us: 51,
+            code: Some(5),
+        }
+        .render(UNIX_EPOCH);
+        assert!(line.contains("\"windows_code\":5"));
     }
 }

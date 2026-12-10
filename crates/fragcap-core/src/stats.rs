@@ -11,8 +11,8 @@
 //! One counter per cause, named as specification section 12.4 names them. A
 //! single `dropped` field would satisfy the letter of P-4 and defeat its
 //! purpose, because the remedy differs by cause: kernel drops mean an
-//! undersized driver buffer, buffer drops mean a slow sink, sink drops mean a
-//! slow consumer downstream of fragcap.
+//! undersized driver buffer, buffer drops mean the shared queue overflowed,
+//! and sink drops mean a slow consumer downstream of fragcap.
 //!
 //! No stored totals. Every aggregate is a method over the named counters, so a
 //! total cannot drift from its parts.
@@ -204,13 +204,15 @@ impl SourceStats {
 pub struct CaptureStats {
     /// Packets fragcap accepted from the source.
     pub packets_captured: u64,
-    /// Packets that resolved to a process.
+    /// Captured packets that resolved to a process, including a bounded
+    /// output-lane retry that obtained ownership after acquisition.
     pub packets_attributed: u64,
-    /// Packets retained and marked because attribution did not resolve, per
-    /// P-4. Never dropped for this reason.
+    /// Captured packets with a flow key whose final attribution did not
+    /// resolve. This classification is independent of later gate or sink
+    /// decisions; a packet without a flow key advances neither counter.
     pub packets_unattributed: u64,
     /// Dropped by fragcap's bounded buffer, per specification section 12.4.
-    /// Indicates a slow sink.
+    /// Indicates queue overflow, not which output stage was saturated.
     pub buffer_dropped: u64,
     /// Dropped by a sink that could not accept, per specification section 12.4.
     /// Indicates a slow consumer downstream of fragcap.
@@ -271,9 +273,9 @@ pub struct CaptureStats {
     /// (pre-acquisition or post-stop traffic on the run-from-arm live path, or
     /// traffic beyond a volume bound) never reaches the output and must not vote
     /// for a holder (PR #159 review, Codex). On the live path the kernel filter is
-    /// already narrowed to profiled endpoints (section 12.2), so an admitted
-    /// packet is a profiled one; offline the scripted attributor resolves only the
-    /// scripted flows.
+    /// attribution is available; packets admitted without a holder do not
+    /// contribute. Offline, the scripted attributor resolves only its declared
+    /// flows.
     ///
     /// An ordered map, not a hash map, on purpose: the dominant-image choice
     /// must be a total order so a two-way tie resolves the same image on every
@@ -290,12 +292,15 @@ pub struct CaptureStats {
 }
 
 impl CaptureStats {
-    /// Every backend's report summed into one, for the capture-wide view.
+    /// Available backend reports summed into one, for the capture-wide view.
     ///
     /// Computed, never stored, so it cannot disagree with the per-interface
     /// entries. Each backend reports `u32` counts which widen to `u64` here
     /// before summing, so a long capture across several busy interfaces cannot
-    /// total to a number smaller than one of its parts.
+    /// total to a number smaller than one of its parts. If a selected
+    /// interface has no measured report, this is only a partial sum; callers
+    /// presenting a complete run total must first check
+    /// [`Self::source_stats_complete`].
     pub fn source(&self) -> SourceStats {
         self.sources
             .iter()
@@ -310,6 +315,12 @@ impl CaptureStats {
     /// enlarge.
     pub fn source_for(&self, id: InterfaceId) -> Option<SourceStats> {
         self.sources.iter().find(|(i, _)| *i == id).map(|(_, s)| *s)
+    }
+
+    /// Whether every selected interface has a measured backend report.
+    /// An absent row means unavailable, never measured zero.
+    pub fn source_stats_complete(&self, expected: &[InterfaceId]) -> bool {
+        expected.iter().all(|id| self.source_for(*id).is_some())
     }
 
     /// Record a backend's report against its interface, replacing any earlier
@@ -552,6 +563,17 @@ mod tests {
         assert_eq!(s.source_for(InterfaceId::new(0)).unwrap().kernel_dropped, 7);
         assert_eq!(s.source_for(InterfaceId::new(1)).unwrap().kernel_dropped, 0);
         assert_eq!(s.source_for(InterfaceId::new(9)), None);
+    }
+
+    #[test]
+    fn missing_source_row_is_unavailable_even_when_other_interfaces_report_zero() {
+        let mut s = CaptureStats::default();
+        s.set_source(InterfaceId::new(0), SourceStats::default());
+        let expected = [InterfaceId::new(0), InterfaceId::new(1)];
+        assert!(!s.source_stats_complete(&expected));
+        assert_eq!(s.source().kernel_dropped, 0, "partial known sum only");
+        s.set_source(InterfaceId::new(1), SourceStats::default());
+        assert!(s.source_stats_complete(&expected));
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub fn fidelity_str(f: Fidelity) -> &'static str {
     match f {
         Fidelity::Live => "live",
         Fidelity::Retained => "retained",
+        Fidelity::ConnectionOrigin => "connection-origin",
         Fidelity::DirectRoute => "direct-route",
         Fidelity::None => "none",
     }
@@ -46,6 +47,7 @@ fn parse_fidelity(s: &str) -> Option<Fidelity> {
     match s {
         "live" => Some(Fidelity::Live),
         "retained" => Some(Fidelity::Retained),
+        "connection-origin" => Some(Fidelity::ConnectionOrigin),
         "direct-route" => Some(Fidelity::DirectRoute),
         "none" => Some(Fidelity::None),
         _ => None,
@@ -624,6 +626,7 @@ mod tests {
             for fid in [
                 Fidelity::Live,
                 Fidelity::Retained,
+                Fidelity::ConnectionOrigin,
                 Fidelity::DirectRoute,
                 Fidelity::None,
             ] {

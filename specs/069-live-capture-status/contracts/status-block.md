@@ -11,10 +11,11 @@ a real terminal, verbosity is `Normal`, and the output format is `Format::Human`
    waiting indicator if `process` is `None` (FR-013: this state is only
    reached once there is bound-process information to show, so in practice
    this branch is defensive rather than expected mid-run).
-2. **Elapsed line**: elapsed time (`HH:MM:SS`), packets written, bytes
-   written, and (when a bound is configured) written volume against the
+2. **Elapsed and admitted volume**: elapsed time (`HH:MM:SS`), packets admitted
+   by the gate, bytes admitted by the gate, and (when a bound is configured) admitted volume against the
    bound; when no bound is configured, volume is shown with no bound
-   comparison (spec Acceptance Scenario 3).
+   comparison (spec Acceptance Scenario 3). S217 corrected the earlier
+   "written" label because live gate admission does not prove sink delivery.
 3. **Filter line**: `narrowed, N endpoint(s)` when `narrowed` is true,
    otherwise an explicit "not yet narrowed" state (spec Acceptance
    Scenario 4) rather than omitting the line.

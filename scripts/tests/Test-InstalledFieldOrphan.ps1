@@ -221,6 +221,13 @@ $providers = @([pscustomobject]@{
     keyword = [ulong]1
     level = 4
 })
+$networkProviderGuid = '7dd42a49-5329-4832-8dfd-43d979153a88'
+$networkProvider = [pscustomobject]@{
+    guid = $networkProviderGuid
+    keyword = [ulong]0x30
+    level = 5
+}
+$processAndNetwork = @($providers[0], $networkProvider)
 $defaultLevelProvider = @([pscustomobject]@{
     guid = $providerGuid
     keyword = [ulong]1
@@ -251,6 +258,41 @@ $armedProof = & $module {
 } $session $providers '31415' $sessionGuid
 Assert-Field ($armedProof -eq 'verified') `
     'exact helper-emitted trace identity was not admitted'
+foreach ($enabled in @($processAndNetwork,
+        @($networkProvider, $providers[0]),
+        @($providers[0], [pscustomobject]@{
+            guid=$networkProviderGuid;keyword=[ulong]0x30;level=0
+        }))) {
+    $networkProof = & $module {
+        param($trace,$set,$handle,$guid)
+        Test-FieldFixtureArmedTrace $trace $set $handle $guid
+    } $session $enabled '31415' $sessionGuid
+    Assert-Field ($networkProof -eq 'verified') `
+        'exact process plus network provider trace was refused'
+}
+foreach ($case in @(
+    @{enabled=@($providers[0], [pscustomobject]@{
+        guid=$networkProviderGuid;keyword=[ulong]1;level=5
+    });expected='provider_identity_mismatch'},
+    @{enabled=@($providers[0], [pscustomobject]@{
+        guid=$networkProviderGuid;keyword=[ulong]0x30;level=3
+    });expected='provider_identity_mismatch'},
+    @{enabled=@($providers[0], [pscustomobject]@{
+        guid='3d5c43e3-0f1c-4202-b817-174c0070dc79';
+        keyword=[ulong]0x200;level=4
+    });expected='provider_identity_mismatch'},
+    @{enabled=@($providers[0], $providers[0]);expected='provider_count_mismatch'},
+    @{enabled=@($networkProvider);expected='provider_identity_mismatch'},
+    @{enabled=@($providers[0], $networkProvider, $networkProvider);
+        expected='provider_count_mismatch'}
+)) {
+    $networkCountercase = & $module {
+        param($trace,$set,$handle,$guid)
+        Test-FieldFixtureArmedTrace $trace $set $handle $guid
+    } $session $case.enabled '31415' $sessionGuid
+    Assert-Field ($networkCountercase -eq $case.expected) `
+        "network provider countercase was $networkCountercase, expected $($case.expected)"
+}
 $missingFirstQuery = & $module {
     param($trace,$set,$handle,$guid)
     Test-FieldFixtureArmedTrace $trace $set $handle $guid
@@ -285,6 +327,24 @@ $owner = @{
 }
 
 try {
+    $noProviderMessage = "No MSFT_EtwTraceProvider objects found with property 'SessionName' equal to 'fragcap-cli'.  Verify the value of the property and retry."
+    $emptyProviderQuery = { throw $noProviderMessage }.GetNewClosure()
+    $normalizedEmpty = & $module {
+        param($probe) Get-FieldTraceProviderSet -QueryProviders $probe
+    } $emptyProviderQuery
+    Assert-Field (@($normalizedEmpty).Count -eq 0) `
+        'an interrupted stop with no enabled provider was not normalized'
+    $otherProviderError = { throw 'provider query access denied' }
+    try {
+        $null = & $module {
+            param($probe) Get-FieldTraceProviderSet -QueryProviders $probe
+        } $otherProviderError
+        throw 'unrelated provider query error was accepted'
+    } catch {
+        Assert-Field ($_.Exception.Message -eq 'provider query access denied') `
+            'unrelated provider query failure was hidden as an empty set'
+    }
+
     $absentCheck = Test-FieldFixedTraceAbsent -ReadSession { return $null }
     $presentCheck = Test-FieldFixedTraceAbsent -ReadSession {
         return [pscustomobject]@{ guid='f73b3403-3b71-4273-909b-59d8dd5d3ff0' }
@@ -343,6 +403,51 @@ try {
         Test-FieldRecoveryCandidate $journal $trace $enabled 'absent'
     } $owner $session $providers
     Assert-Field ($allowed -eq 'recoverable') 'exact proven orphan was refused'
+    $networkAllowed = & $module {
+        param($journal,$trace,$enabled)
+        Test-FieldRecoveryCandidate $journal $trace $enabled 'absent'
+    } $owner $session $processAndNetwork
+    Assert-Field ($networkAllowed -eq 'recoverable') `
+        'exact orphan with process and network providers was refused'
+    $networkForeign = & $module {
+        param($journal,$trace,$enabled)
+        Test-FieldRecoveryCandidate $journal $trace $enabled 'absent'
+    } $owner ([pscustomobject]@{
+        name='fragcap-cli';guid='e7e75bcd-2cf7-4cc0-8950-a9097c24b6f5'
+        handle='31415';mode=[uint32]0x02000100;clock=2
+    }) $processAndNetwork
+    Assert-Field ($networkForeign -eq 'session_guid_mismatch') `
+        'network-provider trace allowed a changed session identity'
+    $networkOnlyAllowed = & $module {
+        param($journal,$trace,$enabled)
+        Test-FieldRecoveryCandidate $journal $trace $enabled 'absent'
+    } $owner $session @($networkProvider)
+    Assert-Field ($networkOnlyAllowed -eq 'recoverable') `
+        'exact network-only interrupted stop was refused'
+    $networkOnlyForeign = & $module {
+        param($journal,$trace,$enabled)
+        Test-FieldRecoveryCandidate $journal $trace $enabled 'absent'
+    } $owner ([pscustomobject]@{
+        name='fragcap-cli';guid='e7e75bcd-2cf7-4cc0-8950-a9097c24b6f5'
+        handle='31415';mode=[uint32]0x02000100;clock=2
+    }) @($networkProvider)
+    Assert-Field ($networkOnlyForeign -eq 'session_guid_mismatch') `
+        'network-only recovery allowed a changed session identity'
+    $disabledAllowed = & $module {
+        param($journal,$trace)
+        Test-FieldRecoveryCandidate $journal $trace @() 'absent'
+    } $owner $session
+    Assert-Field ($disabledAllowed -eq 'recoverable') `
+        'exact orphan with a provider disabled before STOP was refused'
+    $disabledForeign = & $module {
+        param($journal,$trace)
+        Test-FieldRecoveryCandidate $journal $trace @() 'absent'
+    } $owner ([pscustomobject]@{
+        name='fragcap-cli';guid='e7e75bcd-2cf7-4cc0-8950-a9097c24b6f5'
+        handle='31415';mode=[uint32]0x02000100;clock=2
+    })
+    Assert-Field ($disabledForeign -eq 'session_guid_mismatch') `
+        'zero providers allowed a changed session identity'
     foreach ($case in @(
         @{reason='owner_live'; trace=$session; enabled=$providers; owner='live'},
         @{reason='owner_uncertain'; trace=$session; enabled=$providers; owner='uncertain'},
@@ -409,6 +514,26 @@ try {
     $again = Invoke-FieldOrphanRecovery -JournalPath $journalPath  -ReadSession $readSession -ReadProviders $readProviders  -ReadOwner $readOwner -StopSession $stop
     Assert-Field ($again.status -eq 'not_found' -and $state.stops -eq 1)  'repeated preflight stopped a session twice'
 
+    # A product trace armed with both providers must preserve the same exact
+    # owner, handle, and generation gate through the full recovery operation.
+    $owner.state = 'active'
+    $null = & $module {
+        param($path,$journal) Write-FieldProtectedJournal $path $journal
+    } $journalPath $owner
+    $networkState = [pscustomobject]@{session=$session;stops=0}
+    $networkRead = { return $networkState.session }.GetNewClosure()
+    $networkStop = {
+        $networkState.stops++
+        $networkState.session = $null
+    }.GetNewClosure()
+    $networkRecovery = Invoke-FieldOrphanRecovery -JournalPath $journalPath `
+        -ReadSession $networkRead `
+        -ReadProviders { return $processAndNetwork }.GetNewClosure() `
+        -ReadOwner $readOwner -StopSession $networkStop
+    Assert-Field ($networkRecovery.status -eq 'recovered' -and
+        $networkState.stops -eq 1) `
+        'exact two-provider orphan was not stopped once'
+
     $state.session = $session
     $unrelated = Invoke-FieldOrphanRecovery -JournalPath $journalPath  -ReadSession $readSession -ReadProviders $readProviders  -ReadOwner $readOwner -StopSession $stop
     Assert-Field ($unrelated.status -eq 'refused' -and $state.stops -eq 1)  'a session without an active matching journal was stopped'
@@ -432,6 +557,39 @@ try {
     $race = Invoke-FieldOrphanRecovery -JournalPath $journalPath  -ReadSession $raceRead -ReadProviders $readProviders  -ReadOwner $readOwner -StopSession $stop
     Assert-Field ($race.status -eq 'refused' -and $state.stops -eq 1)  'a replaced same-name session was stopped'
 
+    $disabledState = [pscustomobject]@{session=$session;stops=0;reads=0}
+    $disabledRead = {
+        $disabledState.reads++
+        return $disabledState.session
+    }.GetNewClosure()
+    $disabledStop = {
+        $disabledState.stops++
+        $disabledState.session = $null
+    }.GetNewClosure()
+    $disabledRaceRead = {
+        $disabledState.reads++
+        if ($disabledState.reads -eq 2) {
+            return [pscustomobject]@{
+                name='fragcap-cli';guid='e7e75bcd-2cf7-4cc0-8950-a9097c24b6f5'
+                handle='31415';mode=[uint32]0x02000100;clock=2
+            }
+        }
+        return $disabledState.session
+    }.GetNewClosure()
+    $disabledRace = Invoke-FieldOrphanRecovery -JournalPath $journalPath `
+        -ReadSession $disabledRaceRead -ReadProviders { return @() } `
+        -ReadOwner $readOwner -StopSession $disabledStop
+    Assert-Field ($disabledRace.status -eq 'refused' -and
+        $disabledState.stops -eq 0) `
+        'disabled-provider trace with changed identity was stopped'
+    $disabledState.reads = 0
+    $disabledRecovered = Invoke-FieldOrphanRecovery -JournalPath $journalPath `
+        -ReadSession $disabledRead -ReadProviders { return @() } `
+        -ReadOwner $readOwner -StopSession $disabledStop
+    Assert-Field ($disabledRecovered.status -eq 'recovered' -and
+        $disabledState.stops -eq 1) `
+        'exact disabled-provider orphan was not stopped once'
+
     [IO.File]::WriteAllText($journalPath, 'not a valid owner journal',
         [Text.UTF8Encoding]::new($false))
     $corrupt = Invoke-FieldOrphanRecovery -JournalPath $journalPath `
@@ -439,7 +597,7 @@ try {
         -ReadOwner $readOwner -StopSession $stop
     Assert-Field ($corrupt.status -eq 'error' -and $state.stops -eq 1) `
         'corrupt journal permitted a session stop'
-    Write-Output 'Installed field orphan recovery: 21 controlled cases passed; zero real ETW stops'
+    Write-Output 'Installed field orphan recovery: controlled cases passed; zero real ETW stops'
     if ($NativeOrphan) { Invoke-NativeFieldOrphanFixture }
 } finally {
     if (-not $nativeOwnedResidual -and

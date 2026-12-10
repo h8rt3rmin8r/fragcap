@@ -24,6 +24,7 @@ mod number;
 use std::io::Write;
 
 use fragcap_core::flow::Direction;
+use fragcap_core::interface::InterfaceId;
 use fragcap_core::packet::CapturedPacket;
 use fragcap_core::stats::CaptureStats;
 use fragcap_core::traits::Sink;
@@ -63,6 +64,7 @@ pub enum PayloadMode {
 pub struct JsonLinesWriter<W: Write> {
     out: W,
     interfaces: Vec<String>,
+    source_ids: Vec<InterfaceId>,
     mode: PayloadMode,
 }
 
@@ -73,18 +75,37 @@ impl<W: Write> JsonLinesWriter<W> {
     /// because the header lists it and the header is the first line. There is
     /// no point at which a later declaration could be accommodated.
     ///
-    /// At most one interface, for the same reason the pcapng writer takes one.
-    /// The slice's data model claimed this format escaped that restriction,
-    /// because a JSON record names its interface explicitly where a pcapng
-    /// packet block cannot. That was wrong, and review of pull request 9 caught
-    /// it: naming the interface is not the problem, choosing it is.
-    /// `CapturedPacket` carries no interface identifier and `Sink::write` has
-    /// nowhere to pass one, so every packet routes through index 0. A stream
-    /// declaring `["Ethernet", "NPF_Loopback"]` would label loopback traffic
-    /// `Ethernet` on every record, which is a false statement about every
-    /// packet in it rather than a missing field.
-    pub fn new(mut out: W, interfaces: &[&str], mode: PayloadMode) -> Result<Self, WriteError> {
-        let interfaces: Vec<String> = interfaces.iter().map(|s| (*s).to_owned()).collect();
+    /// This convenience constructor binds source IDs 0 through N-1 to the
+    /// names in declaration order. Use `with_source_ids` when selected capture
+    /// sources have other IDs; every packet carries its exact source ID.
+    pub fn new(out: W, interfaces: &[&str], mode: PayloadMode) -> Result<Self, WriteError> {
+        let bound: Vec<_> = interfaces
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (*name, InterfaceId::new(index as u32)))
+            .collect();
+        Self::with_source_ids(out, &bound, mode)
+    }
+
+    /// Begin a stream whose source identifiers differ from declaration order.
+    /// Output names retain declaration order; packets and source statistics
+    /// are matched by the exact capture-source identifiers supplied here.
+    pub fn with_source_ids(
+        mut out: W,
+        interfaces: &[(&str, InterfaceId)],
+        mode: PayloadMode,
+    ) -> Result<Self, WriteError> {
+        let mut source_ids = Vec::with_capacity(interfaces.len());
+        for (_, id) in interfaces {
+            if source_ids.contains(id) {
+                return Err(WriteError::DuplicateSourceInterface { id: id.index() });
+            }
+            source_ids.push(*id);
+        }
+        let interfaces: Vec<String> = interfaces
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
 
         let mut line = String::from("{\"type\":\"header\",\"version\":");
         write_json_string(VERSION, &mut line);
@@ -103,6 +124,7 @@ impl<W: Write> JsonLinesWriter<W> {
         Ok(JsonLinesWriter {
             out,
             interfaces,
+            source_ids,
             mode,
         })
     }
@@ -214,24 +236,88 @@ impl<W: Write> JsonLinesWriter<W> {
     }
 
     /// Write the trailer and consume the writer.
-    fn write_trailer(mut self, stats: &CaptureStats) -> Result<(), WriteError> {
-        let source = stats.source();
+    fn write_trailer(
+        mut self,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+        scope_unresolved_admitted: u64,
+    ) -> Result<(), WriteError> {
+        let source_complete = stats.source_stats_complete(&self.source_ids);
         // Every counter comes from the supplied snapshot. Nothing here samples
         // or recomputes, which is what keeps the writer a pure function of its
         // input.
         //
-        // Present even at zero, per P-4: omitting a zero would make "nothing
-        // was lost" indistinguishable from "this build does not report that".
+        // Measured values remain present even at zero. An unavailable backend
+        // report has no numeric value and must not be presented as zero loss.
         let mut line = String::from("{\"type\":\"trailer\"");
         for (key, value) in [
             ("packets", stats.packets_captured),
             ("attributed", stats.packets_attributed),
             ("unattributed", stats.packets_unattributed),
-            // The capture-wide sum. This trailer describes the run, and the
-            // per-interface breakdown lives in the pcapng writer's Interface
-            // Statistics Blocks where the format has somewhere to put it.
-            ("kernel_dropped", source.kernel_dropped),
-            ("interface_dropped", source.interface_dropped),
+        ] {
+            line.push(',');
+            write_json_string(key, &mut line);
+            line.push(':');
+            line.push_str(&value.to_string());
+        }
+        if source_complete {
+            // Only a complete set of interface reports can be summed into a
+            // capture-wide driver-loss total.
+            let source = stats.source();
+            for (key, value) in [
+                ("kernel_dropped", source.kernel_dropped),
+                ("interface_dropped", source.interface_dropped),
+            ] {
+                line.push(',');
+                write_json_string(key, &mut line);
+                line.push(':');
+                line.push_str(&value.to_string());
+            }
+        } else {
+            line.push_str(",\"source_stats_unavailable\":[");
+            for (index, id) in self
+                .source_ids
+                .iter()
+                .filter(|id| stats.source_for(**id).is_none())
+                .enumerate()
+            {
+                if index != 0 {
+                    line.push(',');
+                }
+                line.push_str(&id.index().to_string());
+            }
+            line.push(']');
+            // A partial capture-wide sum cannot be published as a total, but
+            // measurements from the other selected interfaces remain facts.
+            // Keep those visible to JSON-only consumers rather than hiding
+            // known driver loss behind one unavailable interface.
+            line.push_str(",\"source_stats_available\":[");
+            for (index, (id, measured)) in self
+                .source_ids
+                .iter()
+                .filter_map(|id| stats.source_for(*id).map(|measured| (id, measured)))
+                .enumerate()
+            {
+                if index != 0 {
+                    line.push(',');
+                }
+                line.push_str("{\"interface\":");
+                line.push_str(&id.index().to_string());
+                for (key, value) in [
+                    ("received", measured.received),
+                    ("kernel_dropped", measured.kernel_dropped),
+                    ("interface_dropped", measured.interface_dropped),
+                ] {
+                    line.push(',');
+                    write_json_string(key, &mut line);
+                    line.push(':');
+                    line.push_str(&value.to_string());
+                }
+                line.push('}');
+            }
+            line.push(']');
+        }
+        for (key, value) in [
             ("buffer_dropped", stats.buffer_dropped),
             ("sink_dropped", stats.sink_dropped),
             ("filter_gaps", stats.filter_gaps),
@@ -240,6 +326,17 @@ impl<W: Write> JsonLinesWriter<W> {
             write_json_string(key, &mut line);
             line.push(':');
             line.push_str(&value.to_string());
+        }
+        if scope_unresolved_discarded != 0 {
+            line.push_str(",\"scope_unresolved_discarded\":");
+            line.push_str(&scope_unresolved_discarded.to_string());
+        }
+        if scope_unresolved_admitted != 0 {
+            line.push_str(",\"scope_unresolved_admitted\":");
+            line.push_str(&scope_unresolved_admitted.to_string());
+        }
+        if scope_unresolved_discarded != 0 || scope_unresolved_admitted != 0 {
+            line.push_str(",\"coverage_state\":\"limited-unresolved-ownership\"");
         }
         line.push_str("}\n");
         self.out.write_all(line.as_bytes())?;
@@ -256,11 +353,16 @@ fn proto_str(p: fragcap_core::flow::Proto) -> &'static str {
 }
 
 impl<W: Write + Send> Sink for JsonLinesWriter<W> {
-    /// Writes against interface 0, as the pcapng writer does and for the same
-    /// reason: a `CapturedPacket` carries no interface identifier yet.
+    /// Map the capture-source identifier onto its declaration order.
     fn write(&mut self, packet: &CapturedPacket) -> Result<(), SinkError> {
-        self.write_packet(packet.interface.index(), packet)
-            .map_err(Into::into)
+        let index = self
+            .source_ids
+            .iter()
+            .position(|id| *id == packet.interface)
+            .ok_or(WriteError::UndeclaredInterface {
+                id: packet.interface.index(),
+            })?;
+        self.write_packet(index as u32, packet).map_err(Into::into)
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
@@ -271,7 +373,28 @@ impl<W: Write + Send> Sink for JsonLinesWriter<W> {
     }
 
     fn finish(self: Box<Self>, stats: &CaptureStats) -> Result<(), SinkError> {
-        (*self).write_trailer(stats).map_err(Into::into)
+        (*self).write_trailer(stats, 0, 0).map_err(Into::into)
+    }
+
+    fn finish_with_scope_unresolved(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+    ) -> Result<(), SinkError> {
+        (*self)
+            .write_trailer(stats, scope_unresolved_discarded, 0)
+            .map_err(Into::into)
+    }
+
+    fn finish_with_scope_ownership(
+        self: Box<Self>,
+        stats: &CaptureStats,
+        scope_unresolved_discarded: u64,
+        scope_unresolved_admitted: u64,
+    ) -> Result<(), SinkError> {
+        (*self)
+            .write_trailer(stats, scope_unresolved_discarded, scope_unresolved_admitted)
+            .map_err(Into::into)
     }
 }
 
@@ -309,7 +432,9 @@ mod tests {
             for p in packets {
                 w.write(p).unwrap();
             }
-            Box::new(w).finish(&CaptureStats::default()).unwrap();
+            let mut stats = CaptureStats::default();
+            stats.set_source(InterfaceId::default(), SourceStats::default());
+            Box::new(w).finish(&stats).unwrap();
         }
         String::from_utf8(buf).unwrap()
     }
@@ -532,6 +657,24 @@ mod tests {
     }
 
     #[test]
+    fn connection_origin_packet_round_trips_through_json_lines() {
+        let mut p = packet(1_500_000_000, 8);
+        p.attribution = Some(Attribution::new(
+            7412,
+            "target.exe",
+            Fidelity::ConnectionOrigin,
+        ));
+        let output = render(&[p], PayloadMode::MetadataOnly);
+        let records = lines(&output);
+        assert_eq!(records.len(), 3, "header, packet, trailer");
+        let packet = &records[1];
+        assert_eq!(packet["pid"], 7412);
+        assert_eq!(packet["proc"], "target.exe");
+        assert_eq!(packet["attr"], "connection-origin");
+        assert_ne!(packet["attr"], "live");
+    }
+
+    #[test]
     fn an_unattributed_packet_is_written_with_no_identity_keys() {
         let v = &lines(&render(&[packet(1_000_000, 2)], PayloadMode::WithPayload))[1];
         assert_eq!(v["attr"], "none");
@@ -692,6 +835,50 @@ mod tests {
         assert_eq!(v["buffer_dropped"], 5);
         assert_eq!(v["sink_dropped"], 3);
         assert_eq!(v["filter_gaps"], 2);
+        assert!(v.get("source_stats_unavailable").is_none());
+        assert!(v.get("source_stats_available").is_none());
+        assert!(v.get("scope_unresolved_discarded").is_none());
+        assert!(v.get("coverage_state").is_none());
+    }
+
+    #[test]
+    fn unresolved_scope_is_a_limited_coverage_trailer_not_a_target_loss_claim() {
+        let mut buf = Vec::new();
+        {
+            let writer =
+                JsonLinesWriter::new(&mut buf, &["eth0"], PayloadMode::MetadataOnly).unwrap();
+            Box::new(writer)
+                .finish_with_scope_unresolved(&stats_with_everything(), 5)
+                .unwrap();
+        }
+        let trailer: Value =
+            serde_json::from_str(String::from_utf8(buf).unwrap().lines().last().unwrap()).unwrap();
+        assert_eq!(trailer["scope_unresolved_discarded"], 5);
+        assert_eq!(trailer["coverage_state"], "limited-unresolved-ownership");
+        assert!(trailer.get("target_packets_lost").is_none());
+    }
+
+    #[test]
+    fn admitted_unknown_ownership_is_recorded_separately_from_sink_retention() {
+        let mut buf = Vec::new();
+        {
+            let mut writer =
+                JsonLinesWriter::new(&mut buf, &["eth0"], PayloadMode::MetadataOnly).unwrap();
+            writer.write(&packet(1_000_000, 2)).unwrap();
+            Box::new(writer)
+                .finish_with_scope_ownership(&CaptureStats::default(), 0, 1)
+                .unwrap();
+        }
+        let records = lines(&String::from_utf8(buf).unwrap());
+        let unknown = &records[1];
+        assert_eq!(unknown["attr"], "none");
+        for key in ["pid", "proc", "role", "stage"] {
+            assert!(unknown.get(key).is_none(), "{key} must not be invented");
+        }
+        let trailer = records.last().unwrap();
+        assert_eq!(trailer["scope_unresolved_admitted"], 1);
+        assert!(trailer.get("scope_unresolved_discarded").is_none());
+        assert_eq!(trailer["coverage_state"], "limited-unresolved-ownership");
     }
 
     #[test]
@@ -710,6 +897,108 @@ mod tests {
         ] {
             assert_eq!(v[k], 0, "{k} must be present and zero, not absent");
         }
+    }
+
+    #[test]
+    fn unavailable_interface_stats_are_named_without_fake_driver_zeroes() {
+        let mut buf = Vec::new();
+        {
+            let w = JsonLinesWriter::new(&mut buf, &["eth0", "eth1"], PayloadMode::WithPayload)
+                .unwrap();
+            let mut stats = CaptureStats::default();
+            stats.set_source(
+                InterfaceId::default(),
+                SourceStats {
+                    received: 7,
+                    kernel_dropped: 2,
+                    interface_dropped: 1,
+                },
+            );
+            Box::new(w).finish(&stats).unwrap();
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let trailer: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert!(trailer.get("kernel_dropped").is_none());
+        assert!(trailer.get("interface_dropped").is_none());
+        assert_eq!(trailer["source_stats_unavailable"], serde_json::json!([1]));
+        assert_eq!(
+            trailer["source_stats_available"],
+            serde_json::json!([{
+                "interface": 0,
+                "received": 7,
+                "kernel_dropped": 2,
+                "interface_dropped": 1
+            }])
+        );
+        assert_eq!(trailer["buffer_dropped"], 0);
+    }
+
+    #[test]
+    fn nonconsecutive_source_id_selects_packet_interface_and_measured_stats() {
+        let mut buf = Vec::new();
+        let source_id = InterfaceId::new(7);
+        {
+            let mut w = JsonLinesWriter::with_source_ids(
+                &mut buf,
+                &[("eth7", source_id)],
+                PayloadMode::WithPayload,
+            )
+            .unwrap();
+            let mut observed = packet(1_000_000, 4);
+            observed.interface = source_id;
+            w.write(&observed).unwrap();
+            let mut stats = CaptureStats::default();
+            stats.set_source(
+                source_id,
+                SourceStats {
+                    received: 1,
+                    kernel_dropped: 2,
+                    interface_dropped: 3,
+                },
+            );
+            Box::new(w).finish(&stats).unwrap();
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[1]["iface"], "eth7");
+        assert_eq!(lines[2]["kernel_dropped"], 2);
+        assert_eq!(lines[2]["interface_dropped"], 3);
+        assert!(lines[2].get("source_stats_unavailable").is_none());
+    }
+
+    #[test]
+    fn nonconsecutive_missing_source_id_is_named_without_fake_zeroes() {
+        let mut buf = Vec::new();
+        let w = JsonLinesWriter::with_source_ids(
+            &mut buf,
+            &[("eth7", InterfaceId::new(7))],
+            PayloadMode::MetadataOnly,
+        )
+        .unwrap();
+        Box::new(w).finish(&CaptureStats::default()).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let trailer: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(trailer["source_stats_unavailable"], serde_json::json!([7]));
+        assert!(trailer.get("kernel_dropped").is_none());
+    }
+
+    #[test]
+    fn duplicate_source_binding_is_refused() {
+        assert_eq!(
+            JsonLinesWriter::with_source_ids(
+                Vec::new(),
+                &[
+                    ("first", InterfaceId::new(7)),
+                    ("second", InterfaceId::new(7))
+                ],
+                PayloadMode::WithPayload,
+            )
+            .unwrap_err(),
+            WriteError::DuplicateSourceInterface { id: 7 }
+        );
     }
 
     #[test]

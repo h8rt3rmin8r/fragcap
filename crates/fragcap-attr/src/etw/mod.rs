@@ -25,6 +25,7 @@
 //! in the ordinary check set on every machine rather than only where the
 //! feature is on.
 
+pub mod network_owner;
 #[cfg(any(test, all(windows, feature = "etw")))]
 pub mod path;
 pub mod record;
@@ -40,7 +41,7 @@ mod snapshot;
 mod watcher;
 
 #[cfg(all(windows, feature = "etw"))]
-pub use watcher::EtwWatcher;
+pub use watcher::{EtwWatcher, NetworkEventStatus, ProviderLossStatus};
 
 use std::fmt;
 
@@ -51,8 +52,9 @@ use std::fmt;
 /// have different remedies, and specification section 26.4 requires an error to
 /// say what to do next rather than only what went wrong.
 ///
-/// There is deliberately no variant meaning "continuing with reduced fidelity".
-/// See the module documentation.
+/// There is deliberately no variant meaning "continuing with a polled process
+/// watcher". The optional supplementary network provider reports its own
+/// enable failure without weakening the required process event stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WatcherError {
     /// The trace session needs a privilege this session does not have.

@@ -16,8 +16,9 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -30,9 +31,11 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_LOGFILEW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
 };
 
+use fragcap_core::flow::{FlowKey, Proto};
 use fragcap_core::packet::Timestamp;
 use fragcap_core::process::{CommandLine, ProcessEvent};
 
+use super::network_owner::{EventKind, NetworkEvent};
 use super::record::{filetime_to_unix_nanos, parse_end, parse_start, PointerWidth};
 
 /// The Process MOF class, which is what the events themselves are tagged with.
@@ -47,6 +50,21 @@ const PROCESS_MOF_CLASS: GUID = GUID {
     data3: 0x11d0,
     data4: [0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c],
 };
+
+/// Microsoft-Windows-Kernel-Network manifest records carry this provider GUID.
+/// The session enables the same GUID at level 5 with keyword 0x30, matching
+/// the independent S217 witness that delivered TCP connect/disconnect IDs 12/13.
+const NETWORK_MOF_CLASS: GUID = GUID {
+    data1: 0x7dd4_2a49,
+    data2: 0x5329,
+    data3: 0x4832,
+    data4: [0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88],
+};
+
+/// The callback cannot block on attribution. It admits only TCP connect and
+/// disconnect records; send/receive volume is irrelevant to close-tail epoch
+/// proof. A full queue is explicit loss, never a reason to assign an owner.
+const NETWORK_QUEUE_CAPACITY: usize = 65_536;
 
 const OPCODE_START: u8 = 1;
 const OPCODE_END: u8 = 2;
@@ -81,6 +99,9 @@ struct Fan {
 /// Shared between the consumer thread's callback and the watcher.
 pub(super) struct Fanout {
     fan: Mutex<Fan>,
+    network: Option<SyncSender<NetworkEvent>>,
+    pub(super) network_unparsed: AtomicU64,
+    pub(super) network_queue_omitted: AtomicU64,
     /// Records that arrived tagged as process events and did not parse. Counted
     /// because a record fragcap could not read is an observation it failed to
     /// make, and P-4 does not let one go unmentioned merely because it was the
@@ -99,12 +120,28 @@ pub(super) struct Fanout {
 
 impl Fanout {
     pub(super) fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub(super) fn with_network() -> (Self, Receiver<NetworkEvent>) {
+        Self::with_network_capacity(NETWORK_QUEUE_CAPACITY)
+    }
+
+    fn with_network_capacity(capacity: usize) -> (Self, Receiver<NetworkEvent>) {
+        let (tx, rx) = sync_channel(capacity);
+        (Self::build(Some(tx)), rx)
+    }
+
+    fn build(network: Option<SyncSender<NetworkEvent>>) -> Self {
         Fanout {
             fan: Mutex::new(Fan {
                 subscribers: Vec::new(),
                 backlog: Vec::new(),
                 backlog_claimed: false,
             }),
+            network,
+            network_unparsed: AtomicU64::new(0),
+            network_queue_omitted: AtomicU64::new(0),
             unparsed: AtomicU64::new(0),
             rundown_ignored: AtomicU64::new(0),
         }
@@ -138,6 +175,17 @@ impl Fanout {
             // is discarded by that: an event nobody is listening for was never
             // received, which is not the same as one received and thrown away.
             fan.subscribers.retain(|s| s.send(event.clone()).is_ok());
+        }
+    }
+
+    fn publish_network(&self, event: NetworkEvent) {
+        if let Some(sender) = &self.network {
+            if matches!(
+                sender.try_send(event),
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_))
+            ) {
+                self.network_queue_omitted.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -232,13 +280,26 @@ impl Consumer {
     }
 
     pub(super) fn close_and_join(&mut self) -> ConsumerStopTiming {
+        self.close_and_join_with_phases(&mut |_| {})
+    }
+
+    /// Expose the two potentially blocking ETW boundaries to the caller while
+    /// they are in progress. A completed timing alone cannot identify a join
+    /// that never returned.
+    pub(super) fn close_and_join_with_phases(
+        &mut self,
+        phase: &mut impl FnMut(&'static str),
+    ) -> ConsumerStopTiming {
         let mut complete = true;
+        phase("etw_consumer_close_start");
         let close_started = Instant::now();
         if let Some(handle) = self.handle.take() {
             let code = handle.close();
             complete &= code == ERROR_SUCCESS || code == ERROR_CTX_CLOSE_PENDING;
         }
         let close_us = u64::try_from(close_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        phase("etw_consumer_close_complete");
+        phase("etw_consumer_join_start");
         let join_started = Instant::now();
         if let Some(thread) = self.thread.take() {
             // A real-time ProcessTrace may report that its source is gone
@@ -248,6 +309,7 @@ impl Consumer {
                 Ok(ERROR_SUCCESS | ERROR_WMI_INSTANCE_NOT_FOUND)
             );
         }
+        phase("etw_consumer_join_complete");
         ConsumerStopTiming {
             close_us,
             join_us: u64::try_from(join_started.elapsed().as_micros()).unwrap_or(u64::MAX),
@@ -278,6 +340,40 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
         return;
     }
     let r = &*record;
+
+    if same_guid(&r.EventHeader.ProviderId, &NETWORK_MOF_CLASS) {
+        let ctx = r.UserContext as *const Fanout;
+        if !ctx.is_null() {
+            let fanout = &*ctx;
+            if fanout.network.is_some() {
+                let descriptor = r.EventHeader.EventDescriptor;
+                if network_kind(descriptor.Id).is_some() {
+                    let decoded = if r.UserData.is_null() {
+                        None
+                    } else {
+                        let data = std::slice::from_raw_parts(
+                            r.UserData as *const u8,
+                            r.UserDataLength as usize,
+                        );
+                        parse_network(
+                            descriptor.Id,
+                            descriptor.Opcode,
+                            descriptor.Version,
+                            data,
+                            Timestamp::from_nanos(filetime_to_unix_nanos(r.EventHeader.TimeStamp)),
+                        )
+                    };
+                    match decoded {
+                        Some(event) => fanout.publish_network(event),
+                        None => {
+                            fanout.network_unparsed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     // `GUID` has no `PartialEq` in `windows-sys`, which is a raw-bindings
     // crate. Compared field by field rather than by transmuting to bytes.
@@ -343,10 +439,72 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
 }
 
+fn network_kind(id: u16) -> Option<EventKind> {
+    match id {
+        12 | 28 => Some(EventKind::Connect),
+        13 | 29 => Some(EventKind::Disconnect),
+        _ => None,
+    }
+}
+
+/// Decode the version-zero TCP/IP event layout measured in the saved native
+/// trace. Address order is destination then source; ports are network order.
+/// The connection identifier is absent when its recorded value is zero.
+fn parse_network(
+    id: u16,
+    opcode: u8,
+    version: u8,
+    data: &[u8],
+    at: Timestamp,
+) -> Option<NetworkEvent> {
+    let kind = network_kind(id)?;
+    let ipv6 = id >= 26;
+    let expected_opcode = if ipv6 { id - 16 } else { id };
+    if version != 0 || u16::from(opcode) != expected_opcode {
+        return None;
+    }
+    let expected_len = match (kind, ipv6) {
+        (EventKind::Connect, false) => 44,
+        (EventKind::Connect, true) => 68,
+        (EventKind::Disconnect, false) => 28,
+        (EventKind::Disconnect, true) => 52,
+        (EventKind::Send | EventKind::Receive, _) => return None,
+    };
+    if data.len() != expected_len {
+        return None;
+    }
+    let pid = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let (remote_ip, local_ip, port_offset) = if ipv6 {
+        let remote = Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..24]).ok()?);
+        let local = Ipv6Addr::from(<[u8; 16]>::try_from(&data[24..40]).ok()?);
+        (IpAddr::V6(remote), IpAddr::V6(local), 40)
+    } else {
+        let remote = Ipv4Addr::from(<[u8; 4]>::try_from(&data[8..12]).ok()?);
+        let local = Ipv4Addr::from(<[u8; 4]>::try_from(&data[12..16]).ok()?);
+        (IpAddr::V4(remote), IpAddr::V4(local), 16)
+    };
+    let remote_port = u16::from_be_bytes(data[port_offset..port_offset + 2].try_into().ok()?);
+    let local_port = u16::from_be_bytes(data[port_offset + 2..port_offset + 4].try_into().ok()?);
+    let raw_connection_id = u32::from_le_bytes(data[data.len() - 4..].try_into().ok()?);
+    Some(NetworkEvent {
+        kind,
+        flow: FlowKey {
+            proto: Proto::Tcp,
+            local: SocketAddr::new(local_ip, local_port),
+            remote: SocketAddr::new(remote_ip, remote_port),
+        },
+        pid,
+        connection_id: (raw_connection_id != 0).then_some(u64::from(raw_connection_id)),
+        at,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    use std::net::SocketAddr;
 
     static FAKE_CLOSES: AtomicUsize = AtomicUsize::new(0);
     static CLOSE_TEST: Mutex<()> = Mutex::new(());
@@ -376,6 +534,31 @@ mod tests {
         })
         .expect("synthetic worker");
         assert!(consumer.close_and_join().complete);
+        drop(consumer);
+        assert_eq!(FAKE_CLOSES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shutdown_reports_the_last_reached_close_and_join_boundary() {
+        let _lock = CLOSE_TEST.lock().unwrap();
+        FAKE_CLOSES.store(0, Ordering::SeqCst);
+        let mut consumer = Consumer::start_after_open(42, fake_close, |_| {
+            std::thread::Builder::new().spawn(|| ERROR_SUCCESS)
+        })
+        .expect("synthetic worker");
+        let mut phases = Vec::new();
+        let result = consumer.close_and_join_with_phases(&mut |phase| phases.push(phase));
+        assert!(result.complete);
+        assert_eq!(FAKE_CLOSES.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            phases,
+            [
+                "etw_consumer_close_start",
+                "etw_consumer_close_complete",
+                "etw_consumer_join_start",
+                "etw_consumer_join_complete",
+            ]
+        );
         drop(consumer);
         assert_eq!(FAKE_CLOSES.load(Ordering::SeqCst), 1);
     }
@@ -442,5 +625,87 @@ mod tests {
         }
         let rx = fanout.subscribe();
         assert_eq!(rx.try_iter().count(), 1000);
+    }
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn native_ipv4_connect_and_disconnect_map_zero_connid_to_none() {
+        let connect = from_hex("a86f0100000000007f0000017f000001ffffe3a9b405010000000100ffff0000080008000000000000000000");
+        let disconnect = from_hex("a86f0100000000007f0000017f000001ffffe3a90000000000000000");
+        let at = Timestamp::from_nanos(1_796_768_122_966_090_400);
+        let opened = parse_network(12, 12, 0, &connect, at).unwrap();
+        assert_eq!(opened.kind, EventKind::Connect);
+        assert_eq!(opened.pid, 94_120);
+        assert_eq!(
+            opened.flow.local,
+            "127.0.0.1:58281".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            opened.flow.remote,
+            "127.0.0.1:65535".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(opened.connection_id, None);
+        let closed = parse_network(13, 13, 0, &disconnect, at).unwrap();
+        assert_eq!(closed.kind, EventKind::Disconnect);
+        assert_eq!(closed.flow, opened.flow);
+        assert_eq!(closed.at, at);
+        assert_eq!(parse_network(12, 12, 1, &connect, at), None);
+        assert_eq!(parse_network(12, 13, 0, &connect, at), None);
+        assert_eq!(parse_network(12, 12, 0, &connect[..43], at), None);
+        for id in [10, 11, 26, 27] {
+            assert_eq!(
+                network_kind(id),
+                None,
+                "send/receive are outside the close-tail reader"
+            );
+        }
+    }
+
+    #[test]
+    fn native_ipv6_connect_and_disconnect_preserve_address_family() {
+        let connect = from_hex("a8340000000000000000000000000000000000000000000100000000000000000000000000000001fffffaa8a005010000000100ffff0000080008000000000000000000");
+        let disconnect = from_hex("a8340000000000000000000000000000000000000000000100000000000000000000000000000001fffffaa80000000000000000");
+        let at = Timestamp::from_nanos(1_796_768_169_970_978_200);
+        let opened = parse_network(28, 12, 0, &connect, at).unwrap();
+        assert_eq!(opened.kind, EventKind::Connect);
+        assert_eq!(opened.pid, 13_480);
+        assert_eq!(
+            opened.flow.local,
+            "[::1]:64168".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            opened.flow.remote,
+            "[::1]:65535".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(opened.connection_id, None);
+        let closed = parse_network(29, 13, 0, &disconnect, at).unwrap();
+        assert_eq!(closed.kind, EventKind::Disconnect);
+        assert_eq!(closed.flow, opened.flow);
+    }
+
+    #[test]
+    fn network_queue_omission_is_counted_without_blocking_callback() {
+        let (fanout, rx) = Fanout::with_network_capacity(1);
+        let event = NetworkEvent {
+            kind: EventKind::Connect,
+            flow: FlowKey {
+                proto: Proto::Tcp,
+                local: "127.0.0.1:1".parse().unwrap(),
+                remote: "127.0.0.1:2".parse().unwrap(),
+            },
+            pid: 1,
+            connection_id: None,
+            at: Timestamp::from_nanos(1),
+        };
+        fanout.publish_network(event);
+        fanout.publish_network(event);
+        assert_eq!(fanout.network_queue_omitted.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.try_recv().unwrap(), event);
     }
 }

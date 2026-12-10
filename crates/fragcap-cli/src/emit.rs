@@ -435,10 +435,10 @@ mod tests {
     fn events_are_json_only_and_progress_is_human_only() {
         let json = emit(Format::Json, Verbosity::Normal, |e| {
             e.progress("armed");
-            e.event(&Event::FilterNarrowed { endpoints: 2 });
+            e.event(&Event::FilterEndpointSet { endpoints: 2 });
         });
         assert!(!json.contains("armed"), "no human progress in JSON mode");
-        assert!(json.contains("\"event\":\"filter.narrowed\""));
+        assert!(json.contains("\"event\":\"filter.endpoint_set\""));
     }
 
     #[test]

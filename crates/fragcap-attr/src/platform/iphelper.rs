@@ -34,17 +34,22 @@
 //! milliseconds. It is not a consideration.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
 use fragcap_core::error::AttrError;
 use fragcap_core::packet::Timestamp;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_MODULE, MIB_TCPROW_OWNER_MODULE,
-    MIB_UDP6ROW_OWNER_MODULE, MIB_UDPROW_OWNER_MODULE, TCP_TABLE_OWNER_MODULE_ALL,
-    UDP_TABLE_OWNER_MODULE,
+    MIB_TCP_STATE, MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSING,
+    MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1,
+    MIB_TCP_STATE_FIN_WAIT2, MIB_TCP_STATE_LAST_ACK, MIB_TCP_STATE_LISTEN, MIB_TCP_STATE_SYN_RCVD,
+    MIB_TCP_STATE_SYN_SENT, MIB_TCP_STATE_TIME_WAIT, MIB_UDP6ROW_OWNER_MODULE,
+    MIB_UDPROW_OWNER_MODULE, TCP_TABLE_OWNER_MODULE_ALL, UDP_TABLE_OWNER_MODULE,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
+use crate::owner_trace::OwnerTrace;
 use crate::seam::{Clock, SocketTableSource, SystemClock};
 use crate::table::{SocketTable, SocketTableEntry};
 
@@ -68,11 +73,19 @@ const SIZE_RETRIES: usize = 8;
 pub struct IpHelperTable {
     /// Reused between reads so a steady-state snapshot does not reallocate.
     buffer: Vec<u8>,
+    owner_trace: Option<Arc<OwnerTrace>>,
 }
 
 impl IpHelperTable {
     pub fn new() -> Self {
         IpHelperTable::default()
+    }
+
+    /// Observe TCP state for one explicit diagnostic port without changing
+    /// the public table-row shape or the attribution decision.
+    pub fn with_owner_trace(mut self, trace: Arc<OwnerTrace>) -> Self {
+        self.owner_trace = Some(trace);
+        self
     }
 
     /// Fill `self.buffer` with one table, negotiating its size.
@@ -206,6 +219,39 @@ fn v6(addr: [u8; 16], port: u32) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(Ipv6Addr::from(addr)), port_of(port))
 }
 
+fn tcp_state_name(state: MIB_TCP_STATE) -> &'static str {
+    match state {
+        MIB_TCP_STATE_CLOSED => "closed",
+        MIB_TCP_STATE_LISTEN => "listen",
+        MIB_TCP_STATE_SYN_SENT => "syn_sent",
+        MIB_TCP_STATE_SYN_RCVD => "syn_received",
+        MIB_TCP_STATE_ESTAB => "established",
+        MIB_TCP_STATE_FIN_WAIT1 => "fin_wait_1",
+        MIB_TCP_STATE_FIN_WAIT2 => "fin_wait_2",
+        MIB_TCP_STATE_CLOSE_WAIT => "close_wait",
+        MIB_TCP_STATE_CLOSING => "closing",
+        MIB_TCP_STATE_LAST_ACK => "last_ack",
+        MIB_TCP_STATE_TIME_WAIT => "time_wait",
+        MIB_TCP_STATE_DELETE_TCB => "delete_tcb",
+        _ => "unknown",
+    }
+}
+
+fn stage_tcp_state(
+    states: &mut Vec<(SocketTableEntry, u32, &'static str)>,
+    omitted: &mut usize,
+    limit: usize,
+    entry: SocketTableEntry,
+    code: u32,
+    name: &'static str,
+) {
+    if states.len() < limit {
+        states.push((entry, code, name));
+    } else {
+        *omitted = omitted.saturating_add(1);
+    }
+}
+
 impl SocketTableSource for IpHelperTable {
     fn read(&mut self) -> Result<SocketTable, AttrError> {
         // One instant for the whole snapshot. The four tables are read in
@@ -213,6 +259,10 @@ impl SocketTableSource for IpHelperTable {
         // read time would imply a precision the snapshot does not have.
         let taken_at = SystemClock.now();
         let mut entries = Vec::new();
+        // Hold diagnostic state until all four table reads succeed. A partial
+        // table must never appear alongside an unpublished refresh.
+        let mut tcp_states = Vec::new();
+        let mut tcp_states_omitted = 0usize;
 
         self.fill(true, AF_INET)?;
         for row in unsafe { self.rows::<MIB_TCPROW_OWNER_MODULE>() } {
@@ -222,6 +272,20 @@ impl SocketTableSource for IpHelperTable {
                 row.dwOwningPid,
             );
             e.created = filetime_to_timestamp(row.liCreateTimestamp);
+            if let Some(trace) = &self.owner_trace {
+                if e.local.port() == trace.port()
+                    || e.remote.is_some_and(|remote| remote.port() == trace.port())
+                {
+                    stage_tcp_state(
+                        &mut tcp_states,
+                        &mut tcp_states_omitted,
+                        OwnerTrace::tcp_state_limit(),
+                        e,
+                        row.dwState,
+                        tcp_state_name(row.dwState as MIB_TCP_STATE),
+                    );
+                }
+            }
             entries.push(e);
         }
 
@@ -233,6 +297,20 @@ impl SocketTableSource for IpHelperTable {
                 row.dwOwningPid,
             );
             e.created = filetime_to_timestamp(row.liCreateTimestamp);
+            if let Some(trace) = &self.owner_trace {
+                if e.local.port() == trace.port()
+                    || e.remote.is_some_and(|remote| remote.port() == trace.port())
+                {
+                    stage_tcp_state(
+                        &mut tcp_states,
+                        &mut tcp_states_omitted,
+                        OwnerTrace::tcp_state_limit(),
+                        e,
+                        row.dwState,
+                        tcp_state_name(row.dwState as MIB_TCP_STATE),
+                    );
+                }
+            }
             entries.push(e);
         }
 
@@ -254,6 +332,12 @@ impl SocketTableSource for IpHelperTable {
             entries.push(e);
         }
 
+        if let Some(trace) = &self.owner_trace {
+            for (entry, state_code, state_name) in tcp_states {
+                trace.record_tcp_state(taken_at, entry, state_code, state_name);
+            }
+            trace.record_tcp_state_omitted(tcp_states_omitted);
+        }
         Ok(SocketTable::new(taken_at, entries))
     }
 }
@@ -261,6 +345,22 @@ impl SocketTableSource for IpHelperTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_tcp_states_are_bounded_and_count_overflow_before_commit() {
+        let entry = SocketTableEntry::tcp(
+            "127.0.0.1:50000".parse().unwrap(),
+            "127.0.0.1:65535".parse().unwrap(),
+            0,
+        );
+        let mut states = Vec::new();
+        let mut omitted = 0;
+        for _ in 0..5 {
+            stage_tcp_state(&mut states, &mut omitted, 2, entry, 11, "time_wait");
+        }
+        assert_eq!(states.len(), 2);
+        assert_eq!(omitted, 3);
+    }
 
     // The conversion that no synthetic test of the attributor could catch. A
     // wrong epoch here yields instants that are plausible and wrong by 369
