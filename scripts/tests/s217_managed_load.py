@@ -989,6 +989,50 @@ def managed_loss_observed(loss: dict, product_stats: dict) -> bool:
                 ("kernel_dropped", "interface_dropped")))
 
 
+def named_nonpacket_partial_causes(manifest: dict, bundle: Path) -> dict:
+    """Keep a partial process trace distinct from complete packet evidence."""
+    partial = []
+    for artifact in manifest.get("artifacts", []):
+        if artifact.get("required") is not True or artifact.get("role") == "pcapng":
+            continue
+        require(artifact.get("finalization") == "complete",
+                "managed bundle has an unfinalized required nonpacket artifact")
+        if artifact.get("completeness") == "partial":
+            partial.append(artifact)
+        else:
+            require(artifact.get("completeness") == "complete",
+                    "managed bundle has an unclassified required nonpacket artifact")
+    if not partial:
+        return {}
+    require(len(partial) == 1 and partial[0].get("role") == "process-trace"
+            and partial[0].get("path") == "process-trace.jsonl",
+            "managed bundle has an unclassified partial nonpacket artifact")
+    path = bundle / "process-trace.jsonl"
+    reasons = Counter()
+    trailer = None
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if record.get("type") == "process-trace.limitation":
+                reason, count = record.get("reason"), record.get("count")
+                require(isinstance(reason, str) and bool(reason) and
+                        type(count) is int and count > 0,
+                        "process trace has an unnamed limitation")
+                reasons[reason] += count
+            elif record.get("type") == "process-trace.trailer":
+                require(trailer is None, "process trace has multiple trailers")
+                trailer = record
+    require(trailer is not None and trailer.get("completeness") == "partial"
+            and type(trailer.get("limitations")) is int and
+            trailer["limitations"] > 0 and
+            sum(reasons.values()) == trailer["limitations"] and
+            partial[0].get("correlation", {}).get("unresolved_flow_owners") ==
+            trailer.get("unresolved_flow_owners"),
+            "process trace partial has no reconciled named cause")
+    return {"process-trace": {"limitations": trailer["limitations"],
+                              "reasons": dict(reasons)}}
+
+
 def classify_case_status(observed: dict) -> str:
     if observed.get("case") == "managed":
         require(type(observed.get("managed_measured_loss")) is bool,
@@ -1000,9 +1044,12 @@ def classify_case_status(observed: dict) -> str:
                     observed.get("pcapng_completeness") == "partial",
                     "managed coverage gap was hidden by its manifest")
         elif not observed["managed_measured_loss"]:
-            require(observed.get("manifest_state") == "complete" and
-                    observed.get("pcapng_completeness") == "complete",
-                    "managed partial artifact has no named cause")
+            require(observed.get("pcapng_completeness") == "complete",
+                    "managed packet artifact partial has no named cause")
+            require(observed.get("manifest_state") == "complete" or
+                    (observed.get("manifest_state") == "partial" and
+                     bool(observed.get("nonpacket_partial_causes"))),
+                    "managed partial bundle has no named nonpacket cause")
     return ("partial" if observed.get("target_retention_state") == "partial" or
             observed.get("witness_loss_state") == "partial" or
             observed.get("managed_measured_loss") is True else "passed")
@@ -1666,9 +1713,12 @@ def case(plan: dict, run_dir: Path, kind: str,
                 require(artifact["completeness"] == "partial" and
                         manifest["state"] == "partial",
                         "managed manifest hid measured loss or coverage gap")
+            nonpacket_causes = named_nonpacket_partial_causes(
+                manifest, case_dir / "bundle")
             packet_result.update({"manifest_state": manifest["state"],
                                   "pcapng_completeness": artifact["completeness"],
                                   "pcapng_loss": loss,
+                                  "nonpacket_partial_causes": nonpacket_causes,
                                   "managed_measured_loss": measured_loss,
                                   "coverage_gap_observed": coverage_gap,
                                   "overload_observed": managed_overload_observed(

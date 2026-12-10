@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import io
 import ctypes
+import hashlib
 import queue
 import socket
 import shutil
@@ -20,16 +21,19 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_s217_native_window import (CREATE_NO_WINDOW, ETW_HELPER, NativeError,
-                                    PRODUCT_OWNER_HELPER, Peer, SOURCE, event_reader,
+from run_s217_native_window import (COOLDOWN_SHORT_DELAY_S, CREATE_NO_WINDOW,
+                                    ETW_HELPER, NativeError, PRODUCT_OWNER_HELPER,
+                                    Peer, SOURCE, event_reader,
+                                    capture_stop_stack, procdump_identity,
                                     failure_diagnostic, finalize_network_trace,
                                     owner_trace_readback, packet_trace_readback,
                                     product_trace_status,
                                     recover_product_trace,
                                     refresh_trace_proof, run_case, run_window,
                                     verify_network_owner_readback,
-                                    verify_parity_then_refresh, wait_cooldown_claim,
-                                    wait_event)
+                                    verify_parity_then_refresh,
+                                    wait_event, stop_phase_stalled,
+                                    wait_product_with_stop_diagnostic)
 from s217_npcap_witness import (BpfProgram, NPCAP_KERNEL_BUFFER_BYTES,
                                 NpcapWitness, PcapHeader,
                                 configure_inactive_handle,
@@ -39,6 +43,82 @@ from verify_s217_native_evidence import pcapng
 
 
 class NativeRunnerFixtureTests(unittest.TestCase):
+    def test_stop_stack_phase_requires_five_seconds_without_completion(self) -> None:
+        receipts: dict[str, float] = {}
+        events: list[dict] = []
+        event_reader(io.StringIO(
+            '{"event":"capture.shutdown_phase","phase":"etw_control_stop_start"}\n'),
+            queue.Queue(), events, phase_receipts=receipts)
+        start = receipts["etw_control_stop_start"]
+        self.assertFalse(stop_phase_stalled(receipts, start + 4.9))
+        self.assertTrue(stop_phase_stalled(receipts, start + 5.1))
+        receipts["etw_control_stop_complete"] = start + 5.2
+        self.assertFalse(stop_phase_stalled(receipts, start + 8))
+
+    def test_stop_stack_snapshot_is_hidden_hash_pinned_and_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            case_dir = Path(temp)
+            tool = case_dir / "procdump64.exe"
+            tool.write_bytes(b"reviewed disposable tool")
+            expected = hashlib.sha256(tool.read_bytes()).hexdigest()
+            plan = {"procdump": {"path": str(tool), "version": "12.01",
+                                 "expected_sha256": expected}}
+            class Product:
+                pid = 12345
+                def poll(self):
+                    return None
+            product = Product()
+            def fake_run(command, **kwargs):
+                self.assertEqual(command[:4],
+                                 [str(tool), "-accepteula", "-r", "-mm"])
+                self.assertEqual(command[4], str(product.pid))
+                self.assertEqual(kwargs["timeout"], 7)
+                self.assertEqual(kwargs["creationflags"], CREATE_NO_WINDOW)
+                Path(command[5]).write_bytes(b"MDMP synthetic stack")
+                return subprocess.CompletedProcess(command, 0, "captured", "")
+            with mock.patch("run_s217_native_window.PROCDUMP", tool), \
+                    mock.patch("run_s217_native_window.PROCDUMP_SHA256", expected), \
+                    mock.patch("run_s217_native_window.subprocess.run",
+                               side_effect=fake_run) as run:
+                captured = capture_stop_stack(plan, case_dir, product, 7)
+                self.assertEqual(captured["status"], "captured")
+                self.assertEqual(captured["dump_bytes"], len(b"MDMP synthetic stack"))
+                self.assertEqual(run.call_count, 1)
+                report = json.loads((case_dir / "etw-stop-stack.json").read_text(
+                    encoding="utf-8"))
+                self.assertEqual(report["dump_sha256"], captured["dump_sha256"])
+            with mock.patch("run_s217_native_window.PROCDUMP", tool), \
+                    mock.patch("run_s217_native_window.PROCDUMP_SHA256", "0" * 64), \
+                    mock.patch("run_s217_native_window.subprocess.run") as run:
+                identity = procdump_identity()
+                self.assertEqual(identity["status"], "hash_mismatch")
+                refused = capture_stop_stack(plan, case_dir, product, 7)
+                self.assertEqual(refused["status"], "not_captured")
+                run.assert_not_called()
+
+    def test_product_wait_keeps_one_deadline_and_one_stop_snapshot(self) -> None:
+        class StalledProduct:
+            pid = 12345
+            args = ["synthetic-fragcap.exe"]
+            def wait(self, timeout):
+                time.sleep(min(timeout, 0.002))
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            def poll(self):
+                return None
+        with tempfile.TemporaryDirectory() as temp:
+            product = StalledProduct()
+            receipts = {"etw_control_stop_start": time.monotonic() - 10}
+            with mock.patch("run_s217_native_window.PRODUCT_RETURN_WAIT_S", 0.03), \
+                    mock.patch("run_s217_native_window.PRODUCT_STACK_CHECK_S", 0), \
+                    mock.patch("run_s217_native_window.capture_stop_stack",
+                               return_value={"status": "captured"}) as snapshot:
+                began = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    wait_product_with_stop_diagnostic(
+                        product, receipts, {}, Path(temp))
+                self.assertLess(time.monotonic() - began, 0.2)
+                snapshot.assert_called_once()
+
     def test_network_owner_readback_accepts_live_or_verified_inherited_close_tail(self) -> None:
         sent = [{"role": "target", "flow_role": "short", "family": "ipv4",
                  "protocol": "tcp",
@@ -668,7 +748,9 @@ class NativeRunnerFixtureTests(unittest.TestCase):
                     mock.patch("run_s217_native_window.child_start_us",
                                side_effect=lambda proc: (str(proc.pid), 1)), \
                     mock.patch("run_s217_native_window.stop_owned",
-                               side_effect=fake_stop):
+                                side_effect=fake_stop), mock.patch(
+                     "run_s217_native_window.wait_product_with_stop_diagnostic",
+                     side_effect=subprocess.TimeoutExpired("synthetic capture", 30)):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     run_case({"pwsh": "pwsh", "adapter": "loopback",
                               "fragcap": "fragcap.exe",
@@ -897,52 +979,32 @@ class NativeRunnerFixtureTests(unittest.TestCase):
                 {"event": "capture.refresh_trigger_summary", "omitted": 1}],
                 rows, "saturated", 1_000_000)
 
-    def test_cooldown_handshake_waits_for_its_accepted_tuple(self) -> None:
-        cooldown = {"role": "unrelated", "flow_role": "cooldown",
-                    "protocol": "tcp", "src": "::1", "sport": 40001,
-                    "dst": "::1", "dport": 65535}
-        unrelated = {"event": "capture.refresh_trigger", "proto": "tcp",
-                     "local": "[::1]:40002", "remote": "[::1]:65535",
-                     "accepted": True}
-        denied = {"event": "capture.refresh_trigger", "proto": "tcp",
-                  "local": "[::1]:65535", "remote": "[::1]:40001",
-                  "request_unix_ns": time.time_ns(), "accepted": False}
-        accepted = {**denied, "accepted": True,
-                    "request_unix_ns": time.time_ns()}
-        events: queue.Queue = queue.Queue()
-        events.put(unrelated)
-        events.put(denied)
-        events.put(accepted)
-        self.assertEqual(wait_cooldown_claim(
-            events, [], cooldown, time.monotonic() + 0.1), accepted)
-        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
-            wait_cooldown_claim(queue.Queue(), [unrelated, denied], cooldown,
-                                time.monotonic() + 0.01)
-        stale_exact = {**accepted,
-                       "request_unix_ns": time.time_ns() - 300_000_000}
-        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
-            wait_cooldown_claim(queue.Queue(), [stale_exact], cooldown,
-                                time.monotonic() + 0.01)
-
-    def test_cooldown_handshake_uses_fresh_independent_ambient_claim(self) -> None:
-        cooldown = {"role": "unrelated", "flow_role": "cooldown",
-                    "protocol": "udp", "src": "::1", "sport": 40001,
-                    "dst": "::1", "dport": 65535}
-        ambient = {"event": "capture.refresh_trigger", "proto": "tcp",
-                   "local": "127.0.0.1:40002", "remote": "127.0.0.1:65535",
-                   "request_unix_ns": time.time_ns(), "accepted": True}
-        self.assertEqual(wait_cooldown_claim(
-            queue.Queue(), [ambient], cooldown, time.monotonic() + 0.01),
-            ambient)
-        stale = {**ambient, "request_unix_ns": time.time_ns() - 300_000_000}
-        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
-            wait_cooldown_claim(queue.Queue(), [stale], cooldown,
-                                time.monotonic() + 0.01)
-        possibly_target = {**ambient, "proto": "udp",
-                           "local": "[::1]:40002", "remote": "[::1]:65535"}
-        with self.assertRaisesRegex(NativeError, "no fresh non-target"):
-            wait_cooldown_claim(queue.Queue(), [possibly_target], cooldown,
-                                time.monotonic() + 0.01)
+    def test_final_cooldown_proof_uses_event_time_not_delivery_time(self) -> None:
+        rows = [
+            {"role": "unrelated", "flow_role": "cooldown", "protocol": "udp",
+             "src": "127.0.0.1", "sport": 40001,
+             "dst": "127.0.0.1", "dport": 65535,
+             "start_us": 1_000_000, "end_us": 1_010_000},
+            {"role": "target", "flow_role": "short", "protocol": "udp",
+             "src": "127.0.0.1", "sport": 40002,
+             "dst": "127.0.0.1", "dport": 65535,
+             "start_us": 1_130_000, "end_us": 1_380_000},
+        ]
+        events = [
+            {"event": "capture.refresh_trigger", "proto": "udp",
+             "local": "127.0.0.1:40001", "remote": "127.0.0.1:65535",
+             "request_unix_ns": 1_045_000_000, "accepted": True},
+            {"event": "capture.refresh_trigger_summary", "omitted": 0,
+             "overflowed": 0, "contended": 0,
+             "contention_recovered": 0, "duplicates_suppressed": 0},
+        ]
+        # Receipt can be arbitrarily later; only request and socket-opening
+        # instants establish whether the 200 ms limiter was occupied.
+        proof = refresh_trace_proof(events, rows, "saturated", 900_000)
+        self.assertEqual(proof["delta_ns"], 85_000_000)
+        too_late = [rows[0], {**rows[1], "start_us": 1_250_000}]
+        with self.assertRaisesRegex(NativeError, "not proven"):
+            refresh_trace_proof(events, too_late, "saturated", 900_000)
 
     def test_idle_refresh_trace_does_not_require_short_trigger(self) -> None:
         short = {"role": "target", "flow_role": "short", "protocol": "udp",
@@ -1097,16 +1159,20 @@ $p=@(Get-S217PortCandidates ([byte[]]@(19,191)))
                     send_fixture_command(client, "GO")
                     wait_event(target_events, "fixture.short_ready",
                                time.monotonic() + 2)
+                    cooldown_dispatched = time.monotonic()
                     send_fixture_command(unrelated, "COOLDOWN")
-                    cooldown = wait_event(unrelated_events,
-                                          "fixture.flow_sent",
-                                          time.monotonic() + 2)
-                    self.assertEqual(cooldown["role"], "unrelated")
+                    time.sleep(max(0.0, cooldown_dispatched +
+                                   COOLDOWN_SHORT_DELAY_S -
+                                   time.monotonic()))
                     send_fixture_command(client, "PREPARE_SHORT")
                     prepared = wait_event(target_events, "fixture.short_prepared",
                                           time.monotonic() + 2)
                     self.assertLess(prepared["sport"], prepared["dport"])
                     send_fixture_command(client, "SHORT")
+                    cooldown = wait_event(unrelated_events,
+                                          "fixture.flow_sent",
+                                          time.monotonic() + 2)
+                    self.assertEqual(cooldown["role"], "unrelated")
                     client.wait(timeout=5)
                     send_fixture_command(unrelated, "SENTINEL")
                     unrelated.wait(timeout=3)

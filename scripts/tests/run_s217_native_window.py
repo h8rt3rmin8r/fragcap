@@ -44,7 +44,14 @@ WITNESS = Path(__file__).with_name("s217_npcap_witness.py")
 VERIFIER = Path(__file__).with_name("verify_s217_native_evidence.py")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SCHEMA = "fragcap-s217-native-v1"
-PRODUCT_RETURN_WAIT_S = 12
+PRODUCT_RETURN_WAIT_S = 30
+COOLDOWN_SHORT_DELAY_S = 0.120
+PRODUCT_STACK_CHECK_S = 8
+PRODUCT_STOP_STALL_S = 5
+PROCDUMP_TIMEOUT_S = 10
+PROCDUMP = Path(r"C:\bin\procdump64.exe")
+PROCDUMP_VERSION = "12.01"
+PROCDUMP_SHA256 = "d1fc99ae304bd1d2bf28abeb62531da959e2431916194981b88c958fd713a8e6"
 MAX_FAILURE_EVENT_BYTES = 16 * 1024 * 1024
 CASES = [(family, protocol, variant)
          for family in ("ipv4", "ipv6")
@@ -67,6 +74,103 @@ def digest(path: Path) -> str:
         for chunk in iter(lambda: source.read(1 << 20), b""):
             sha.update(chunk)
     return sha.hexdigest()
+
+
+def procdump_identity() -> dict:
+    """Bind an optional synthetic-fixture diagnostic to the reviewed executable."""
+    result = {"path": str(PROCDUMP), "version": PROCDUMP_VERSION,
+              "expected_sha256": PROCDUMP_SHA256}
+    try:
+        observed = digest(PROCDUMP) if PROCDUMP.is_file() else None
+    except OSError as exc:
+        result.update(status="unavailable", detail=str(exc)[-300:])
+        return result
+    result["observed_sha256"] = observed
+    result["status"] = ("available" if observed == PROCDUMP_SHA256 else
+                        "missing" if observed is None else "hash_mismatch")
+    return result
+
+
+def stop_phase_stalled(receipts: dict[str, float], now: float) -> bool:
+    start = receipts.get("etw_control_stop_start")
+    complete = receipts.get("etw_control_stop_complete")
+    return (start is not None and (complete is None or complete < start)
+            and now - start >= PRODUCT_STOP_STALL_S)
+
+
+def capture_stop_stack(plan: dict, case_dir: Path,
+                       product: subprocess.Popen, timeout: float) -> dict:
+    """Take one bounded clone minidump of this owned synthetic-case product."""
+    identity = procdump_identity()  # Recheck immediately before execution.
+    result = {"status": "not_captured", "product_pid": product.pid,
+              "tool": identity, "dump": "fragcap-etw-stop-hang.dmp"}
+    dump = case_dir / result["dump"]
+    prepared = plan.get("procdump")
+    if (not isinstance(prepared, dict) or
+            prepared.get("path") != str(PROCDUMP) or
+            prepared.get("version") != PROCDUMP_VERSION or
+            prepared.get("expected_sha256") != PROCDUMP_SHA256):
+        result["reason"] = "prepared ProcDump identity is unavailable"
+    elif identity["status"] != "available":
+        result["reason"] = "hash-pinned ProcDump unavailable"
+    elif product.poll() is not None:
+        result["reason"] = "product exited before stack snapshot"
+    elif dump.exists():
+        result["reason"] = "exact dump path already occupied"
+    else:
+        command = [str(PROCDUMP), "-accepteula", "-r", "-mm",
+                   str(product.pid), str(dump)]
+        try:
+            completed = subprocess.run(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, errors="replace",
+                timeout=timeout, creationflags=CREATE_NO_WINDOW,
+                check=False)
+            result["tool_exit_code"] = completed.returncode
+            result["stdout_tail"] = completed.stdout.replace("\x00", "")[-1200:]
+            result["stderr_tail"] = completed.stderr.replace("\x00", "")[-1200:]
+            if completed.returncode == 0 and dump.is_file() and dump.stat().st_size:
+                result.update(status="captured", dump_bytes=dump.stat().st_size,
+                              dump_sha256=digest(dump))
+            else:
+                result["reason"] = "ProcDump did not produce a complete minidump"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            result["reason"] = f"{type(exc).__name__}: {exc}"[-400:]
+    try:
+        (case_dir / "etw-stop-stack.json").write_text(
+            json.dumps(result, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8")
+    except OSError as exc:
+        result["record_error"] = f"{type(exc).__name__}: {exc}"[-300:]
+    return result
+
+
+def wait_product_with_stop_diagnostic(
+        product: subprocess.Popen, receipts: dict[str, float],
+        plan: dict, case_dir: Path) -> dict | None:
+    """Use one absolute deadline; snapshot only a proven stalled STOP phase."""
+    began = time.monotonic()
+    deadline = began + PRODUCT_RETURN_WAIT_S
+    diagnostic = None
+    while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(product.args, PRODUCT_RETURN_WAIT_S)
+        try:
+            product.wait(timeout=min(0.25, remaining))
+            return diagnostic
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        if (diagnostic is None and now - began >= PRODUCT_STACK_CHECK_S
+                and stop_phase_stalled(receipts, now)
+                and product.poll() is None):
+            remaining = deadline - now
+            if remaining > 0:
+                diagnostic = capture_stop_stack(
+                    plan, case_dir, product,
+                    min(PROCDUMP_TIMEOUT_S, remaining))
 
 
 def hidden_run(command: list[str], timeout: float = 15,
@@ -125,7 +229,8 @@ def preflight(fragcap: Path, run_dir: Path, adapter: str) -> dict:
             "witness_sha256": digest(WITNESS),
             "verifier_sha256": digest(VERIFIER),
             "npcap_version": version,
-            "adapter": adapter, "rustc": rustc, "pwsh": pwsh}
+            "adapter": adapter, "rustc": rustc, "pwsh": pwsh,
+            "procdump": procdump_identity()}
 
 
 def prepare(fragcap: Path, run_dir: Path, adapter: str) -> dict:
@@ -441,7 +546,8 @@ def event_reader(stderr, output: queue.Queue, lines: list[dict],
                  raw_tail: deque[str] | None = None,
                  stop: threading.Event | None = None,
                  eof: threading.Event | None = None,
-                 errors: list[str] | None = None) -> None:
+                 errors: list[str] | None = None,
+                 phase_receipts: dict[str, float] | None = None) -> None:
     def accept(line: str) -> None:
         if raw_tail is not None:
             raw_tail.append(line.rstrip()[-1200:])
@@ -451,6 +557,10 @@ def event_reader(stderr, output: queue.Queue, lines: list[dict],
             return
         if not isinstance(event, dict):
             return
+        if phase_receipts is not None and event.get("event") == "capture.shutdown_phase":
+            phase = event.get("phase")
+            if phase in ("etw_control_stop_start", "etw_control_stop_complete"):
+                phase_receipts[phase] = time.monotonic()
         lines.append(event)
         output.put(event)
 
@@ -572,54 +682,6 @@ def _exact_flow(event: dict, sent: dict) -> bool:
     return actual == expected
 
 
-def wait_cooldown_claim(events: queue.Queue, history: list[dict],
-                        cooldown: dict, deadline: float) -> dict:
-    """Wait for fresh, non-target limiter pressure before opening the target."""
-    def accepted(event: dict) -> bool:
-        if event.get("accepted") is not True or event.get("event") != "capture.refresh_trigger":
-            return False
-        instant = event.get("request_unix_ns")
-        if (type(instant) is not int or
-                not 0 <= time.time_ns() - instant <= 75_000_000):
-            return False
-        if _exact_flow(event, cooldown):
-            return True
-        # The fixture's cooldown request can be denied when another flow
-        # already occupies the shared limiter. A different protocol or address
-        # family cannot be one of this fixture's target flows. Accept that
-        # ambient claim only for a different protocol or family; freshness
-        # above leaves time to prepare the short socket inside the 200 ms
-        # window. Final readback checks the exact interval for either origin.
-        if event.get("proto") not in ("tcp", "udp"):
-            return False
-        try:
-            local_ip = ipaddress.ip_address(_endpoint(event["local"])[0])
-            remote_ip = ipaddress.ip_address(_endpoint(event["remote"])[0])
-            fixture_ip = ipaddress.ip_address(cooldown["src"])
-        except (KeyError, ValueError, TypeError, NativeError):
-            return False
-        return (event["proto"] != cooldown["protocol"] or
-                local_ip.version != fixture_ip.version or
-                remote_ip.version != fixture_ip.version)
-
-    for event in reversed(history):
-        if accepted(event):
-            return event
-    while time.monotonic() < deadline:
-        try:
-            event = events.get(timeout=min(0.05, deadline - time.monotonic()))
-        except queue.Empty:
-            continue
-        if accepted(event):
-            return event
-        if event.get("event") == "error":
-            raise NativeError("Fragcap error before cooldown claim: " +
-                              str(event.get("message", "no message"))[-400:])
-        if event.get("event") == "session.complete":
-            raise NativeError("Fragcap completed before cooldown claim")
-    raise NativeError("no fresh non-target cooldown-pressure claim was accepted")
-
-
 def send_fixture_command(proc: subprocess.Popen, command: str) -> None:
     require(proc.poll() is None and proc.stdin is not None,
             f"fixture exited before {command}")
@@ -689,6 +751,8 @@ def failure_diagnostic(case_dir: Path, case_id: str, error: Exception | None,
             "retained_bytes": retained_bytes,
             "complete": retained == len(events),
         },
+        "etw_stop_stack": ("etw-stop-stack.json" if
+                           (case_dir / "etw-stop-stack.json").is_file() else None),
         "stderr_tail": list(raw_tail),
         "sent_marker_ledger": [
             {key: row.get(key) for key in
@@ -702,7 +766,8 @@ def failure_diagnostic(case_dir: Path, case_id: str, error: Exception | None,
                           (case_dir / name).is_file() else None}
                   for name in ("network.etl", "etw.json", "raw.pcapng",
                                "product.fcapng", "product.jsonl",
-                               "packet-trace-readback.json")},
+                                "packet-trace-readback.json",
+                                "etw-stop-stack.json", "fragcap-etw-stop-hang.dmp")},
     }
     temporary = path.with_name(path.name + ".part")
     require(not temporary.exists(), "case diagnostic temporary path occupied")
@@ -1119,6 +1184,7 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
     reader_errors: list[str] = []
     events: queue.Queue = queue.Queue()
     event_lines: list[dict] = []
+    phase_receipts: dict[str, float] = {}
     raw_tail: deque[str] = deque(maxlen=32)
     stats = None
     failure: Exception | None = None
@@ -1167,7 +1233,7 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
         reader = threading.Thread(target=event_reader,
                                   args=(product.stderr, events, event_lines,
                                         raw_tail, reader_stop, reader_eof,
-                                        reader_errors),
+                                         reader_errors, phase_receipts),
                                   name="s217-product-events")
         reader.start()
         wait_event(events, "session.armed", time.monotonic() + 8)
@@ -1224,19 +1290,16 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
         wait_event(target_events, "fixture.short_ready",
                    time.monotonic() + 2)
         if variant == "saturated":
+            cooldown_dispatched = time.monotonic()
             send_fixture_command(unrelated, "COOLDOWN")
-            cooldown = wait_event(unrelated_events, "fixture.flow_sent",
-                                  time.monotonic() + 2)
-            require(cooldown.get("role") == "unrelated" and
-                    cooldown.get("flow_role") == "cooldown",
-                    "unrelated cooldown was not sent before target short flow")
-            # Sending the unrelated marker does not start the product's
-            # refresh cooldown. The packet must reach its controller first.
-            # In a native run that can lag the sender by tens of milliseconds;
-            # opening the target immediately made the supposed saturated case
-            # an idle case even though both fixture senders behaved correctly.
-            wait_cooldown_claim(events, event_lines, cooldown,
-                                time.monotonic() + 1)
+            # Schedule the short socket from the fixture's command clock, not
+            # the product's asynchronous JSON output. In native evidence the
+            # accepted refresh request can arrive promptly while its event
+            # reaches this reader too late to use as a live trigger. The
+            # final readback still requires an actual accepted non-target
+            # request less than 200 ms before the short socket opened.
+            time.sleep(max(0.0, cooldown_dispatched + COOLDOWN_SHORT_DELAY_S -
+                           time.monotonic()))
         send_fixture_command(target, "PREPARE_SHORT")
         short_prepared = wait_event(target_events, "fixture.short_prepared",
                                     time.monotonic() + 2)
@@ -1247,6 +1310,12 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
                 0 < short_prepared["sport"] < peer.address[1],
                 "short-flow socket direction was not proven before marker")
         send_fixture_command(target, "SHORT")
+        if variant == "saturated":
+            cooldown = wait_event(unrelated_events, "fixture.flow_sent",
+                                  time.monotonic() + 2)
+            require(cooldown.get("role") == "unrelated" and
+                    cooldown.get("flow_role") == "cooldown",
+                    "unrelated cooldown was not sent before target short flow")
         target.wait(timeout=5)
         send_fixture_command(unrelated, "SENTINEL")
         unrelated.wait(timeout=3)
@@ -1282,7 +1351,8 @@ def run_case(plan: dict, run_dir: Path, family: str, protocol: str,
                 "exact product ETW owner journal was not recorded: " +
                 json.dumps(owner_record, sort_keys=True))
         mark("product_wait_started")
-        product.wait(timeout=PRODUCT_RETURN_WAIT_S)
+        wait_product_with_stop_diagnostic(
+            product, phase_receipts, plan, case_dir)
         mark("product_exited")
         product_runtime_ms = round((time.monotonic() - product_started) * 1000)
         require(product.returncode == 0,
@@ -1507,6 +1577,14 @@ def check_prepared(run_dir: Path) -> dict:
             "prepared exact run directory missing")
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     require(plan["schema"] == SCHEMA, "prepared plan schema changed")
+    procdump = plan.get("procdump")
+    require(isinstance(procdump, dict) and
+            procdump.get("path") == str(PROCDUMP) and
+            procdump.get("version") == PROCDUMP_VERSION and
+            procdump.get("expected_sha256") == PROCDUMP_SHA256,
+            "prepared optional ProcDump identity changed")
+    # A changed or absent optional diagnostic is recorded, not a case failure.
+    plan["procdump_current"] = procdump_identity()
     require(all(Path(plan[key]).resolve().parent == run_dir.resolve()
                 for key in ("target", "unrelated", "local_db")),
             "prepared owned paths escaped the exact run directory")

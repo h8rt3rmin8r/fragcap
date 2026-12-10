@@ -770,9 +770,71 @@ class ControlledSenderTests(unittest.TestCase):
                                             "coverage gap was hidden"):
                     fixture.classify_case_status({**observed, **changed})
         with self.assertRaisesRegex(fixture.LoadError,
-                                    "partial artifact has no named cause"):
+                                    "packet artifact partial has no named cause"):
             fixture.classify_case_status({**observed,
                                           "coverage_gap_observed": False})
+
+    def test_named_process_trace_partial_does_not_invent_packet_loss(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            (bundle / "process-trace.jsonl").write_text("\n".join([
+                json.dumps({"type": "process-trace.limitation",
+                            "reason": "flow-owner-unavailable", "count": 10}),
+                json.dumps({"type": "process-trace.limitation",
+                            "reason": "packet-evidence-unretained",
+                            "count": 6274}),
+                json.dumps({"type": "process-trace.trailer",
+                            "completeness": "partial", "limitations": 6284,
+                            "unresolved_flow_owners": 10})]) + "\n",
+                encoding="utf-8")
+            manifest = {"state": "partial", "artifacts": [
+                {"role": "pcapng", "required": True,
+                 "completeness": "complete"},
+                {"role": "process-trace", "required": True,
+                 "completeness": "partial", "path": "process-trace.jsonl",
+                 "finalization": "complete",
+                 "correlation": {"unresolved_flow_owners": 10}}]}
+            causes = fixture.named_nonpacket_partial_causes(
+                manifest, bundle)
+            self.assertEqual(causes["process-trace"]["limitations"], 6284)
+            observed = {"case": "managed", "manifest_state": "partial",
+                        "pcapng_completeness": "complete",
+                        "managed_measured_loss": False,
+                        "coverage_gap_observed": False,
+                        "nonpacket_partial_causes": causes}
+            self.assertEqual(fixture.classify_case_status(observed),
+                             "passed")
+            with self.assertRaisesRegex(fixture.LoadError,
+                                        "named nonpacket cause"):
+                fixture.classify_case_status({**observed,
+                                              "nonpacket_partial_causes": {}})
+            (bundle / "process-trace.jsonl").write_text("\n".join([
+                json.dumps({"type": "process-trace.limitation",
+                            "reason": "flow-owner-unavailable", "count": 10}),
+                json.dumps({"type": "process-trace.trailer",
+                            "completeness": "partial", "limitations": 11,
+                            "unresolved_flow_owners": 10})]) + "\n",
+                encoding="utf-8")
+            with self.assertRaisesRegex(fixture.LoadError,
+                                        "reconciled named cause"):
+                fixture.named_nonpacket_partial_causes(manifest, bundle)
+            manifest["artifacts"].append({
+                "role": "route-lifecycle", "required": True,
+                "completeness": "omitted", "finalization": "complete"})
+            with self.assertRaisesRegex(fixture.LoadError,
+                                        "unclassified required nonpacket"):
+                fixture.named_nonpacket_partial_causes(manifest, bundle)
+
+    def test_unknown_partial_nonpacket_artifact_is_not_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = {"artifacts": [{"role": "route-lifecycle",
+                                       "required": True,
+                                       "completeness": "partial",
+                                       "finalization": "complete"}]}
+            with self.assertRaisesRegex(fixture.LoadError,
+                                        "unclassified partial"):
+                fixture.named_nonpacket_partial_causes(
+                    manifest, Path(temporary))
 
     def test_failure_diagnostic_is_bounded_and_excludes_plan_body(self):
         events = [{"event": "deep_capture.authorization_plan",
