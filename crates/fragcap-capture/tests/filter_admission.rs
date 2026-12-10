@@ -4,7 +4,7 @@
 //! is independent of what the source returns, so pre-userspace exclusion is
 //! visible without a driver, elevation, or a game.
 
-#![cfg(feature = "live")]
+#![cfg(all(windows, feature = "live"))]
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
