@@ -518,9 +518,11 @@ pub struct CaptureComponents {
     pub stamper: Option<RoleStampingAttributor>,
     /// Optional bounded trace of unseen-flow refresh decisions. Only ordinary
     /// target Capture enables it; other paths avoid the packet-path cost.
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
     pub refresh_schedule: Option<Arc<fragcap::attr::RefreshSchedule>>,
     /// One-port opt-in socket-owner trace, sharing the inner attributor's
     /// bounded observations without changing its attribution authority.
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
     pub owner_trace: Option<Arc<fragcap::attr::OwnerTrace>>,
     /// Optional bounded TCP connection-event ledger for ordinary target
     /// Capture. The receiver is drained off the packet acquisition thread.

@@ -2980,6 +2980,7 @@ impl FilterNarration {
         }
     }
 
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
     fn begin_refresh_trace(&mut self, emitter: &mut Emitter) {
         if self.refresh_schedule.is_some() {
             // The trace was armed before packet threads started. Resetting it
@@ -2994,6 +2995,7 @@ impl FilterNarration {
         }
     }
 
+    #[cfg_attr(not(all(feature = "etw", windows)), allow(dead_code))]
     fn finish_refresh_trace(&mut self, emitter: &mut Emitter) {
         if self.refresh_schedule.is_some() {
             self.drain_refresh_trace(emitter, true);
