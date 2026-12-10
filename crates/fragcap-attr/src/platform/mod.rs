@@ -151,6 +151,12 @@ mod tests {
         attributor.refresh().expect("the second read");
 
         assert_eq!(attributor.resolve(&key, SystemClock.now()), None);
-        assert_eq!(attributor.active_endpoints().len(), 1);
+        assert!(
+            attributor
+                .active_endpoints()
+                .iter()
+                .any(|e| e.addr == local && e.proto == Proto::Udp),
+            "the test socket remains visible as retained endpoint evidence"
+        );
     }
 }

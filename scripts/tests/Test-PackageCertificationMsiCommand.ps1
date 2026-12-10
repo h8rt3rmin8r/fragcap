@@ -69,7 +69,8 @@ Param(
     if (@($parseErrors).Count -ne 0) {
         throw 'package-certification script has syntax errors'
     }
-    foreach ($name in @('Invoke-HiddenProcess','ConvertTo-MsiRawArgumentLine',
+    foreach ($name in @('Get-OwnedProcessSnapshot','Stop-FailedObservationProcess',
+            'Invoke-HiddenProcess','ConvertTo-MsiRawArgumentLine',
             'Invoke-MsiOperation','Get-MsiProperty',
             'Assert-MsiSourceUnlocked')) {
         $definitions = @($ast.FindAll({ param($node)
@@ -81,6 +82,68 @@ Param(
             throw "expected exactly one $name helper"
         }
         . ([scriptblock]::Create($definitions[0].Extent.Text))
+    }
+
+    $rootStarted = [datetime]::UtcNow
+    $snapshot = @(
+        [pscustomobject]@{ ProcessId = 20; ParentProcessId = 10; CreationDate = $rootStarted.AddSeconds(-10) },
+        [pscustomobject]@{ ProcessId = 21; ParentProcessId = 20; CreationDate = $rootStarted.AddSeconds(-9) },
+        [pscustomobject]@{ ProcessId = 30; ParentProcessId = 10; CreationDate = $rootStarted.AddSeconds(1) },
+        [pscustomobject]@{ ProcessId = 31; ParentProcessId = 30; CreationDate = $rootStarted.AddSeconds(2) },
+        [pscustomobject]@{ ProcessId = 40; ParentProcessId = 999; CreationDate = $rootStarted.AddSeconds(1) }
+    )
+    $owned = Get-OwnedProcessSnapshot -Snapshot $snapshot -RootProcessId 10 -RootStartedUtc $rootStarted
+    $descendantIds = @($owned.descendants | ForEach-Object { $_.ProcessId } | Sort-Object)
+    if (($descendantIds -join ',') -cne '30,31' -or
+        -not $owned.process_ids.ContainsKey([uint32]10)) {
+        throw 'process snapshot confused a stale parent PID with the exact root generation'
+    }
+    $missingStartRejected = $false
+    try {
+        [void](Get-OwnedProcessSnapshot -Snapshot @(
+            [pscustomobject]@{ ProcessId = 50; ParentProcessId = 10; CreationDate = $null }
+        ) -RootProcessId 10 -RootStartedUtc $rootStarted)
+    } catch {
+        $missingStartRejected = $_.Exception.Message -eq 'process.generation-unavailable pid=50'
+    }
+    if (-not $missingStartRejected) {
+        throw 'process snapshot accepted a child without generation evidence'
+    }
+    $stopInfo = [Diagnostics.ProcessStartInfo]::new((Get-Command pwsh).Source)
+    $stopInfo.UseShellExecute = $false
+    $stopInfo.CreateNoWindow = $true
+    $stopInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    foreach ($argument in @('-NoLogo','-NoProfile','-NonInteractive',
+            '-Command','Start-Sleep -Seconds 9')) {
+        [void]$stopInfo.ArgumentList.Add($argument)
+    }
+    $stopChild = [Diagnostics.Process]::Start($stopInfo)
+    $stopPid = $stopChild.Id
+    $stopStarted = $stopChild.StartTime.ToUniversalTime()
+    $stopWatch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Stop-FailedObservationProcess -Process $stopChild
+        if ($stopWatch.Elapsed.TotalSeconds -ge 5) {
+            throw 'failed-observation child did not stop promptly'
+        }
+        try {
+            $stillRunning = [Diagnostics.Process]::GetProcessById($stopPid)
+            try {
+                if ($stillRunning.StartTime.ToUniversalTime() -eq $stopStarted) {
+                    throw 'failed-observation child remained alive'
+                }
+            } finally { $stillRunning.Dispose() }
+        } catch [ArgumentException] { }
+    } finally {
+        try {
+            $possiblyRunning = [Diagnostics.Process]::GetProcessById($stopPid)
+            try {
+                if ($possiblyRunning.StartTime.ToUniversalTime() -eq $stopStarted) {
+                    $possiblyRunning.Kill($true)
+                    [void]$possiblyRunning.WaitForExit(5000)
+                }
+            } finally { $possiblyRunning.Dispose() }
+        } catch [ArgumentException] { }
     }
 
     $productCode = Get-MsiProperty -MsiPath $MsiPath -Name 'ProductCode'

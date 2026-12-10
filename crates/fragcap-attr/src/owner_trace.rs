@@ -161,6 +161,7 @@ impl OwnerTrace {
         }
     }
 
+    #[cfg(all(windows, feature = "socket-table"))]
     pub(crate) fn record_tcp_state_omitted(&self, count: usize) {
         self.tcp_states_omitted.fetch_add(count, Ordering::Relaxed);
     }

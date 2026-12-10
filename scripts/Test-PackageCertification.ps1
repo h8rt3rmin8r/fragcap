@@ -177,6 +177,62 @@ Param(
         return [System.Net.IPAddress]::TryParse($Address, [ref]$parsed) -and [System.Net.IPAddress]::IsLoopback($parsed)
     }
 
+    function Get-OwnedProcessSnapshot {
+        [CmdletBinding()]
+        Param(
+            [Parameter(Mandatory=$true)][object[]]$Snapshot,
+            [Parameter(Mandatory=$true)][uint32]$RootProcessId,
+            [Parameter(Mandatory=$true)][datetime]$RootStartedUtc
+        )
+        $startedByPid = [System.Collections.Generic.Dictionary[uint32,datetime]]::new()
+        $startedByPid.Add($RootProcessId, $RootStartedUtc.ToUniversalTime())
+        $descendants = [System.Collections.Generic.List[object]]::new()
+        do {
+            $added = $false
+            foreach ($candidate in $Snapshot) {
+                $parentStarted = [datetime]::MinValue
+                if (-not $startedByPid.TryGetValue([uint32]$candidate.ParentProcessId,
+                        [ref]$parentStarted)) { continue }
+                $candidateId = [uint32]$candidate.ProcessId
+                if ($startedByPid.ContainsKey($candidateId)) { continue }
+                if ($null -eq $candidate.CreationDate) {
+                    throw "process.generation-unavailable pid=$candidateId"
+                }
+                try { $candidateStarted = ([datetime]$candidate.CreationDate).ToUniversalTime() }
+                catch { throw "process.generation-unavailable pid=$candidateId" }
+                if ($candidateStarted -lt $parentStarted) {
+                    # A process left by an earlier holder of the reused parent
+                    # PID cannot be a child of this exact process generation.
+                    continue
+                }
+                $startedByPid.Add($candidateId, $candidateStarted)
+                $descendants.Add($candidate)
+                $added = $true
+            }
+        } while ($added)
+        return [pscustomobject]@{
+            process_ids = $startedByPid
+            descendants = @($descendants.ToArray())
+        }
+    }
+
+    function Stop-FailedObservationProcess {
+        [CmdletBinding()]
+        Param([Parameter(Mandatory=$true)][System.Diagnostics.Process]$Process)
+        $exited = $false
+        try {
+            try {
+                if (-not $Process.HasExited) { $Process.Kill($true) }
+            } catch {
+                # The process may have exited between HasExited and Kill.
+            }
+            try { $exited = $Process.WaitForExit(5000) } catch { }
+        } finally {
+            $Process.Dispose()
+        }
+        if (-not $exited) { throw 'process.generation-unavailable cleanup-unverified' }
+    }
+
     function Invoke-HiddenProcess {
         [CmdletBinding(DefaultParameterSetName='Tokens')]
         Param(
@@ -224,6 +280,14 @@ Param(
         $process.StartInfo = $start
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         if (-not $process.Start()) { throw "could not start process" }
+        $rootStartedUtc = $null
+        if (-not [string]::IsNullOrEmpty($ObservedExecutablePath)) {
+            try { $rootStartedUtc = $process.StartTime.ToUniversalTime() }
+            catch {
+                Stop-FailedObservationProcess -Process $process
+                throw 'process.generation-unavailable root-start'
+            }
+        }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $waitTask = $process.WaitForExitAsync()
         $stderrPrefix = [System.Collections.Generic.List[string]]::new()
@@ -255,32 +319,47 @@ Param(
         }
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $observedPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $unexpectedProcessDetails = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $observedAddresses = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         $observationSamples = 0
-        if (-not [string]::IsNullOrEmpty($ObservedExecutablePath)) { [void]$observedPaths.Add([System.IO.Path]::GetFullPath($FilePath)) }
+        if (-not [string]::IsNullOrEmpty($ObservedExecutablePath)) {
+            $expectedPath = [System.IO.Path]::GetFullPath($ObservedExecutablePath)
+            $systemConsolePath = [System.IO.Path]::GetFullPath((Join-Path ([System.Environment]::SystemDirectory) 'conhost.exe'))
+            [void]$observedPaths.Add([System.IO.Path]::GetFullPath($FilePath))
+        }
         do {
             if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
                 try { $process.Kill($true) } catch { Write-ShruggieLog "Timed-out child could not be killed cleanly: $($_.Exception.Message)" -Level Warn -Source Child }
                 throw "process exceeded $TimeoutSeconds seconds"
             }
             if (-not [string]::IsNullOrEmpty($ObservedExecutablePath)) {
-                $snapshot = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath -ErrorAction Stop)
-                $owned = [System.Collections.Generic.HashSet[uint32]]::new()
-                [void]$owned.Add([uint32]$process.Id)
-                do {
-                    $added = $false
-                    foreach ($candidate in $snapshot) {
-                        if ($owned.Contains([uint32]$candidate.ParentProcessId) -and $owned.Add([uint32]$candidate.ProcessId)) { $added = $true }
-                    }
-                } while ($added)
-                foreach ($candidate in $snapshot | Where-Object { $owned.Contains([uint32]$_.ProcessId) }) {
-                    if (-not [string]::IsNullOrEmpty($candidate.ExecutablePath)) { [void]$observedPaths.Add([System.IO.Path]::GetFullPath($candidate.ExecutablePath)) }
+                try {
+                    $snapshot = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,CreationDate -ErrorAction Stop)
+                    $owned = Get-OwnedProcessSnapshot -Snapshot $snapshot -RootProcessId ([uint32]$process.Id) -RootStartedUtc $rootStartedUtc
+                } catch {
+                    $observationFailure = $_.Exception.Message
+                    Stop-FailedObservationProcess -Process $process
+                    throw $observationFailure
                 }
-                foreach ($connection in @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $owned.Contains([uint32]$_.OwningProcess) })) {
+                foreach ($candidate in $owned.descendants) {
+                    if (-not [string]::IsNullOrEmpty($candidate.ExecutablePath)) {
+                        $fullPath = [System.IO.Path]::GetFullPath($candidate.ExecutablePath)
+                        [void]$observedPaths.Add($fullPath)
+                        if ($fullPath -ine $expectedPath -and $fullPath -ine $systemConsolePath) {
+                            $name = [regex]::Replace([System.IO.Path]::GetFileName($fullPath), '[^A-Za-z0-9._-]', '_')
+                            if ($name.Length -gt 64) { $name = $name.Substring(0,64) }
+                            $started = ([datetime]$candidate.CreationDate).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+                            if ($unexpectedProcessDetails.Count -lt 8) {
+                                [void]$unexpectedProcessDetails.Add("$name pid=$($candidate.ProcessId) parent=$($candidate.ParentProcessId) started=$started")
+                            }
+                        }
+                    }
+                }
+                foreach ($connection in @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $owned.process_ids.ContainsKey([uint32]$_.OwningProcess) })) {
                     [void]$observedAddresses.Add([string]$connection.LocalAddress)
                     [void]$observedAddresses.Add([string]$connection.RemoteAddress)
                 }
-                foreach ($endpoint in @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $owned.Contains([uint32]$_.OwningProcess) })) { [void]$observedAddresses.Add([string]$endpoint.LocalAddress) }
+                foreach ($endpoint in @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $owned.process_ids.ContainsKey([uint32]$_.OwningProcess) })) { [void]$observedAddresses.Add([string]$endpoint.LocalAddress) }
                 $observationSamples++
             }
             if (-not $waitTask.IsCompleted) { [System.Threading.Thread]::Sleep(100) }
@@ -309,13 +388,11 @@ Param(
         $process.Dispose()
         $observation = $null
         if (-not [string]::IsNullOrEmpty($ObservedExecutablePath)) {
-            $expectedPath = [System.IO.Path]::GetFullPath($ObservedExecutablePath)
-            $systemConsolePath = [System.IO.Path]::GetFullPath((Join-Path ([System.Environment]::SystemDirectory) 'conhost.exe'))
             $systemPaths = @($observedPaths | Where-Object { $_ -ieq $systemConsolePath })
             $unexpectedPaths = @($observedPaths | Where-Object { $_ -ine $expectedPath -and $_ -ine $systemConsolePath })
             $nonLoopbackAddresses = @($observedAddresses | Where-Object { -not (Test-IsLoopbackAddress -Address $_) })
             $loopbackAddresses = @($observedAddresses | Where-Object { Test-IsExactLoopbackAddress -Address $_ })
-            $observation = [pscustomobject]@{ samples = $observationSamples; process_paths = @($observedPaths | Sort-Object); system_process_paths = $systemPaths; unexpected_process_paths = $unexpectedPaths; observed_addresses = @($observedAddresses | Sort-Object); non_loopback_addresses = $nonLoopbackAddresses; loopback_observed = $loopbackAddresses.Count -gt 0; complete = $observationSamples -gt 0 }
+            $observation = [pscustomobject]@{ samples = $observationSamples; process_paths = @($observedPaths | Sort-Object); system_process_paths = $systemPaths; unexpected_process_paths = $unexpectedPaths; unexpected_process_details = @($unexpectedProcessDetails | Sort-Object); observed_addresses = @($observedAddresses | Sort-Object); non_loopback_addresses = $nonLoopbackAddresses; loopback_observed = $loopbackAddresses.Count -gt 0; complete = $observationSamples -gt 0 }
         }
         return [pscustomobject]@{ ExitCode = $exitCode; Stdout = $stdout; Stderr = $stderr; ElapsedSeconds = [math]::Ceiling($watch.Elapsed.TotalSeconds); Observation = $observation }
     }
@@ -752,6 +829,9 @@ Param(
                 $arguments = @('--json', 'deep-capture', $targetHandle, '--launch') + $scopeArguments + $legacyArguments + @('--duration', '5s', '--wait', '7s', '--authorize-stdin', '--controlled-target', '--local-db', $localDb, '--bundle', $bundle)
                 $smoke = Invoke-Fragcap -Executable $Executable -Arguments $arguments -Environment $environment -ObserveTreeAndNetwork -AuthorizeDeepCapturePlan
             } catch {
+                if ($_.Exception.Message -match '^process\.generation-unavailable(?: |$)') {
+                    throw "$Surface smoke predicates failed: $($_.Exception.Message)"
+                }
                 throw "$Surface smoke predicates failed: invocation.failed"
             }
             try {
@@ -764,6 +844,11 @@ Param(
             $failures = @(Get-SmokePredicateFailures -Observation $smoke.Observation -FirewallInstalled $firewallInstalled)
             if ($failures.Count -ne 0) {
                 $diagnostic = "$Surface smoke predicates failed: $($failures -join ',')"
+                if ($failures -contains 'process.unexpected') {
+                    $details = @($smoke.Observation.unexpected_process_details | Select-Object -First 3)
+                    if ($details.Count -eq 0) { $details = @('identity unavailable') }
+                    $diagnostic += "; unexpected process details: $($details -join '; ')"
+                }
                 if ([System.Text.Encoding]::UTF8.GetByteCount($diagnostic) -gt 1024) { throw 'smoke predicate diagnostic exceeded its byte bound' }
                 throw $diagnostic
             }

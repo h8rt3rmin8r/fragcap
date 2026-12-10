@@ -1320,6 +1320,9 @@ struct PacketLossSummary {
     sink_failures: usize,
     selected_interfaces: usize,
     unavailable_interfaces: Vec<InterfaceId>,
+    /// Preserve measured rows even when another selected interface has no
+    /// driver report. A partial sum cannot be published as a complete total.
+    available_source_stats: Vec<(InterfaceId, fragcap::SourceStats)>,
     driver_dropped: Option<(u64, u64)>,
 }
 
@@ -1342,11 +1345,27 @@ impl PacketLossSummary {
             .copied()
             .filter(|interface| stats.source_for(*interface).is_none())
             .collect();
+        let available_source_stats: Vec<_> = expected
+            .iter()
+            .filter_map(|interface| {
+                stats
+                    .source_for(*interface)
+                    .map(|source| (*interface, source))
+            })
+            .collect();
         let driver_dropped = if expected.is_empty() || !stats.source_stats_complete(expected) {
             None
         } else {
-            let source = stats.source();
-            Some((source.kernel_dropped, source.interface_dropped))
+            Some(
+                available_source_stats
+                    .iter()
+                    .fold((0_u64, 0_u64), |sum, (_, source)| {
+                        (
+                            sum.0.saturating_add(source.kernel_dropped),
+                            sum.1.saturating_add(source.interface_dropped),
+                        )
+                    }),
+            )
         };
         Self {
             buffer_dropped: stats.buffer_dropped,
@@ -1356,6 +1375,7 @@ impl PacketLossSummary {
             sink_failures: 0,
             selected_interfaces: expected.len(),
             unavailable_interfaces,
+            available_source_stats,
             driver_dropped,
         }
     }
@@ -1372,8 +1392,9 @@ impl PacketLossSummary {
         let observed = self.buffer_dropped > 0
             || self.sink_dropped > 0
             || self
-                .driver_dropped
-                .is_some_and(|(kernel, interface)| kernel > 0 || interface > 0);
+                .available_source_stats
+                .iter()
+                .any(|(_, source)| source.total_dropped() > 0);
         let mut loss = json!({
             "state": if observed { "observed" } else if self.driver_dropped.is_none() || self.sink_failures > 0 { "unknown" } else { "none" },
             "buffer_dropped": self.buffer_dropped,
@@ -1386,6 +1407,17 @@ impl PacketLossSummary {
         if let Some((kernel, interface)) = self.driver_dropped {
             loss["kernel_dropped"] = json!(kernel);
             loss["interface_dropped"] = json!(interface);
+        } else if !self.available_source_stats.is_empty() {
+            loss["source_stats_available"] = json!(self
+                .available_source_stats
+                .iter()
+                .map(|(id, source)| json!({
+                    "interface": id.index(),
+                    "received": source.received,
+                    "kernel_dropped": source.kernel_dropped,
+                    "interface_dropped": source.interface_dropped,
+                }))
+                .collect::<Vec<_>>());
         }
         if self.sink_failures > 0 {
             loss["sink_failures"] = json!(self.sink_failures);
@@ -7805,6 +7837,28 @@ mod tests {
         assert!(loss.get("kernel_dropped").is_none());
         assert!(loss.get("interface_dropped").is_none());
 
+        // No later-stage loss may mask a measured driver drop on a different
+        // interface whose final driver report is unavailable.
+        stats.buffer_dropped = 0;
+        stats.sink_dropped = 0;
+        let driver_only = PacketLossSummary::from_stats(&stats, &interfaces);
+        assert!(!driver_only.complete());
+        let loss = driver_only.loss_json();
+        assert_eq!(loss["state"], "observed");
+        assert_eq!(loss["source_stats_status"], "unavailable");
+        assert_eq!(loss["unavailable_interfaces"], json!([1]));
+        assert_eq!(
+            loss["source_stats_available"],
+            json!([{
+                "interface": 0,
+                "received": 30,
+                "kernel_dropped": 3,
+                "interface_dropped": 0,
+            }])
+        );
+        assert!(loss.get("kernel_dropped").is_none());
+        assert!(loss.get("interface_dropped").is_none());
+
         stats.set_source(interfaces[1], fragcap::SourceStats::default());
         let measured = PacketLossSummary::from_stats(&stats, &interfaces);
         assert_eq!(measured.loss_json()["kernel_dropped"], 3);
@@ -8031,6 +8085,7 @@ mod tests {
             sink_failures: 0,
             selected_interfaces: 1,
             unavailable_interfaces: Vec::new(),
+            available_source_stats: vec![(InterfaceId::new(0), fragcap::SourceStats::default())],
             driver_dropped: Some((0, 0)),
         };
         ctx.packet_loss = Some(&packet_loss);
