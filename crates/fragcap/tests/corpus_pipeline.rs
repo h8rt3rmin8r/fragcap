@@ -301,6 +301,317 @@ fn unknown_owner_fans_out_without_target_identity_or_hidden_sink_loss() {
     assert!(contains(b"sink_dropped=1"));
 }
 
+#[test]
+fn unrelated_loopback_senders_do_not_consume_target_capture_volume() {
+    use fragcap::{
+        RoleBindingInterval, RoleStampingAttributor, SessionConfig, SessionGate, StageId,
+    };
+    use fragcap_core::error::{AttrError, SinkError};
+    use fragcap_core::flow::{Endpoint, FlowKey};
+    use fragcap_core::pipeline::SourceBinding;
+    use fragcap_core::stats::CaptureStats;
+    use fragcap_core::traits::{FlowAttributor, WriteGate};
+    use fragcap_core::{Attribution, Fidelity, InterfaceAddrs, Pipeline, PipelineConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct LoopbackOwners(Timestamp);
+    impl FlowAttributor for LoopbackOwners {
+        fn resolve(&self, key: &FlowKey, _at: Timestamp) -> Option<Attribution> {
+            let (pid, image) = match key.local.port() {
+                51_000 => (9, "sender.exe"),
+                8_080 => (10, "receiver.exe"),
+                _ => return None,
+            };
+            Some(Attribution::new(pid, image, Fidelity::Live).with_socket_created_at(self.0))
+        }
+
+        fn refresh(&self) -> Result<(), AttrError> {
+            Ok(())
+        }
+
+        fn active_endpoints(&self) -> Vec<Endpoint> {
+            Vec::new()
+        }
+    }
+
+    struct CountWrites(Arc<AtomicUsize>);
+    impl Sink for CountWrites {
+        fn write(&mut self, _packet: &CapturedPacket) -> Result<(), SinkError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>, _stats: &CaptureStats) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let (packets, _) = common::replay("loopback");
+    assert_eq!(packets.len(), 4);
+    let first = packets[0].ts;
+    let last = packets[3].ts;
+    let created = Timestamp::from_nanos(first.as_nanos() - 1);
+    let stamper = RoleStampingAttributor::new(Arc::new(LoopbackOwners(created)));
+    // The target is bound, but neither live owner of this conversation is it.
+    stamper.publisher().publish_exact(vec![RoleBindingInterval {
+        pid: 42,
+        started: Some(created),
+        exited: None,
+        role: Some("target".into()),
+        stage: Some(StageId::new("target")),
+    }]);
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let (gate, handle) = SessionGate::new_capture_with_pending(
+        &SessionConfig {
+            packet_bound: Some(1),
+            ..SessionConfig::default()
+        },
+        tx,
+    );
+    handle.open_from(first);
+    handle.close_at(Timestamp::from_nanos(last.as_nanos() + 1));
+
+    let source = fragcap::ReplaySource::open(common::fixtures_dir().join("loopback.pcap"))
+        .expect("committed loopback fixture");
+    let mut pipeline = Pipeline::new(
+        vec![SourceBinding::new(
+            InterfaceId::default(),
+            Box::new(source),
+            InterfaceAddrs::new(common::corpus_addrs("loopback")),
+        )],
+        Box::new(stamper.clone()),
+        PipelineConfig {
+            capacity: ROOMY,
+            ..PipelineConfig::default()
+        },
+    )
+    .expect("one replay source and finite capacity");
+    let sender_attempts = Arc::new(AtomicUsize::new(0));
+    let observed_attempts = Arc::clone(&sender_attempts);
+    pipeline.set_tcp_sender_attributor(Arc::new(move |packet| {
+        observed_attempts.fetch_add(1, Ordering::Relaxed);
+        stamper.resolve_tcp_sender_evidence(packet)
+    }));
+    pipeline.set_write_gate(Arc::new(gate) as Arc<dyn WriteGate>);
+    let written = Arc::new(AtomicUsize::new(0));
+    pipeline.add_sink(Box::new(CountWrites(Arc::clone(&written))));
+    let report = pipeline.run();
+
+    assert_eq!(report.stats.packets_captured, 4);
+    assert_eq!(report.stats.gate_dropped, 4);
+    assert_eq!(handle.scope_discarded(), 4);
+    assert_eq!(handle.scope_unresolved_admitted(), 0);
+    assert_eq!(handle.admitted(), 0);
+    assert!(
+        !handle.bound_hit(),
+        "unrelated traffic cannot use the target bound"
+    );
+    assert!(
+        sender_attempts.load(Ordering::Relaxed) > packets.len(),
+        "wire-only owners must receive a bounded binding retry before exclusion"
+    );
+    assert_eq!(written.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn first_loopback_syn_waits_for_target_binding_then_seeds_its_close_tail() {
+    use fragcap::{
+        RoleBindingInterval, RoleStampingAttributor, SessionConfig, SessionGate, StageId,
+    };
+    use fragcap_core::error::{AttrError, SinkError, SourceError};
+    use fragcap_core::filter::FilterProgram;
+    use fragcap_core::flow::{Endpoint, FlowKey};
+    use fragcap_core::pipeline::{SourceBinding, TcpSenderEvidence};
+    use fragcap_core::stats::{CaptureStats, SourceStats};
+    use fragcap_core::traits::{FlowAttributor, PacketSource, WriteGate};
+    use fragcap_core::{Attribution, Fidelity, InterfaceAddrs, Pipeline, PipelineConfig};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct LoopbackOwners(Timestamp);
+    impl FlowAttributor for LoopbackOwners {
+        fn resolve(&self, key: &FlowKey, _at: Timestamp) -> Option<Attribution> {
+            let (pid, image) = match key.local.port() {
+                51_000 => (42, "target.exe"),
+                8_080 => (99, "peer.exe"),
+                _ => return None,
+            };
+            Some(Attribution::new(pid, image, Fidelity::Live).with_socket_created_at(self.0))
+        }
+
+        fn refresh(&self) -> Result<(), AttrError> {
+            Ok(())
+        }
+
+        fn active_endpoints(&self) -> Vec<Endpoint> {
+            Vec::new()
+        }
+    }
+
+    struct StagedSource {
+        opening: Option<RawPacket>,
+        closing: Option<RawPacket>,
+        first_written: Arc<AtomicBool>,
+        delivered: u64,
+    }
+    impl PacketSource for StagedSource {
+        fn next_packet(&mut self, timeout: Duration) -> Result<Option<RawPacket>, SourceError> {
+            if let Some(opening) = self.opening.take() {
+                self.delivered += 1;
+                return Ok(Some(opening));
+            }
+            if self.closing.is_some() && !self.first_written.load(Ordering::Acquire) {
+                std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                return Ok(None);
+            }
+            if let Some(closing) = self.closing.take() {
+                self.delivered += 1;
+                return Ok(Some(closing));
+            }
+            Err(SourceError::Closed)
+        }
+
+        fn set_filter(&mut self, _filter: &FilterProgram) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn stats(&self) -> SourceStats {
+            SourceStats {
+                received: self.delivered,
+                ..SourceStats::default()
+            }
+        }
+
+        fn link_type(&self) -> LinkType {
+            LinkType::RAW
+        }
+    }
+
+    struct RecordAndRelease(Arc<Mutex<Vec<CapturedPacket>>>, Arc<AtomicBool>);
+    impl Sink for RecordAndRelease {
+        fn write(&mut self, packet: &CapturedPacket) -> Result<(), SinkError> {
+            let mut written = self.0.lock().unwrap();
+            written.push(packet.clone());
+            if written.len() == 1 {
+                self.1.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>, _stats: &CaptureStats) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let raw = |at: i64, flags: u8, sequence: u32| {
+        let mut bytes = [0_u8; 40];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = 6;
+        bytes[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+        bytes[20..22].copy_from_slice(&51_000_u16.to_be_bytes());
+        bytes[22..24].copy_from_slice(&8_080_u16.to_be_bytes());
+        bytes[24..28].copy_from_slice(&sequence.to_be_bytes());
+        bytes[32] = 5 << 4;
+        bytes[33] = flags;
+        RawPacket::new(Timestamp::from_nanos(at), Payload::from(bytes.to_vec()), 40)
+    };
+    let first = Timestamp::from_nanos(1_000);
+    let created = Timestamp::from_nanos(900);
+    let stamper = RoleStampingAttributor::new(Arc::new(LoopbackOwners(created)));
+    let publisher = stamper.publisher();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let (gate, handle) = SessionGate::new_capture_with_pending(&SessionConfig::default(), tx);
+    handle.open_from(first);
+    handle.close_at(Timestamp::from_nanos(1_020));
+
+    let first_written = Arc::new(AtomicBool::new(false));
+    let source = StagedSource {
+        opening: Some(raw(1_000, 0x02, 1_000)),
+        closing: Some(raw(1_010, 0x11, 1_001)),
+        first_written: Arc::clone(&first_written),
+        delivered: 0,
+    };
+    let mut pipeline = Pipeline::new(
+        vec![SourceBinding::new(
+            InterfaceId::default(),
+            Box::new(source),
+            InterfaceAddrs::new(["127.0.0.1".parse().unwrap()]),
+        )],
+        Box::new(stamper.clone()),
+        PipelineConfig {
+            capacity: ROOMY,
+            ..PipelineConfig::default()
+        },
+    )
+    .unwrap();
+    let syn_lookups = Arc::new(AtomicUsize::new(0));
+    let observed_lookups = Arc::clone(&syn_lookups);
+    let wire_only_seen = Arc::new(AtomicBool::new(false));
+    let observed_wire_only = Arc::clone(&wire_only_seen);
+    let bound_seen = Arc::new(AtomicBool::new(false));
+    let observed_bound = Arc::clone(&bound_seen);
+    pipeline.set_tcp_sender_attributor(Arc::new(move |packet| {
+        if packet.ts != first {
+            // The second packet must obtain its owner from the observed SYN.
+            return None;
+        }
+        let lookup = observed_lookups.fetch_add(1, Ordering::AcqRel);
+        if lookup == 1 {
+            publisher.publish_exact(vec![RoleBindingInterval {
+                pid: 42,
+                started: Some(Timestamp::from_nanos(800)),
+                exited: None,
+                role: Some("target".into()),
+                stage: Some(StageId::new("target")),
+            }]);
+        }
+        let evidence = stamper.resolve_tcp_sender_evidence(packet);
+        if lookup == 0 && matches!(evidence, Some(TcpSenderEvidence::WireOnly(_))) {
+            observed_wire_only.store(true, Ordering::Release);
+        }
+        if lookup >= 1 && matches!(evidence, Some(TcpSenderEvidence::Bound(_))) {
+            observed_bound.store(true, Ordering::Release);
+        }
+        evidence
+    }));
+    pipeline.set_write_gate(Arc::new(gate) as Arc<dyn WriteGate>);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    pipeline.add_sink(Box::new(RecordAndRelease(
+        Arc::clone(&written),
+        Arc::clone(&first_written),
+    )));
+    let report = pipeline.run();
+
+    assert!(wire_only_seen.load(Ordering::Acquire));
+    assert!(bound_seen.load(Ordering::Acquire));
+    assert!(syn_lookups.load(Ordering::Acquire) >= 2);
+    assert_eq!(report.stats.packets_captured, 2);
+    assert_eq!(report.stats.gate_dropped, 0);
+    assert_eq!(handle.scope_unresolved_admitted(), 0);
+    assert_eq!(handle.admitted(), 2);
+    let written = written.lock().unwrap();
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0].attribution.as_ref().unwrap().pid, 42);
+    assert_eq!(written[0].tcp_sender.as_ref().unwrap().pid, 42);
+    assert_eq!(written[1].attribution.as_ref().unwrap().pid, 42);
+    assert_eq!(
+        written[1].attribution.as_ref().unwrap().fidelity,
+        Fidelity::ConnectionOrigin
+    );
+}
+
 // S197: one real packet pipeline and both output files see the whole managed
 // chain, including the unprofiled helper after client observation has ended.
 #[cfg(feature = "deep-capture")]

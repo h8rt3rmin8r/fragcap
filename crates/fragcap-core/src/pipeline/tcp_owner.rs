@@ -54,7 +54,11 @@ impl TcpOwnerChain {
         };
         let originally_unknown = packet.attribution.is_none();
         if flow.local.ip().is_loopback() && flow.remote.ip().is_loopback() {
-            if let Some(sender) = packet.tcp_sender.as_ref() {
+            if let Some(sender) = packet
+                .tcp_wire_sender
+                .as_ref()
+                .or(packet.tcp_sender.as_ref())
+            {
                 packet.attribution = Some(sender.clone());
             } else if packet
                 .attribution
@@ -223,10 +227,14 @@ impl TcpOwnerChain {
             // or changing the terminal epoch.
             if earlier_pure_ack {
                 if let Some(origin) = epoch.owner.as_ref() {
-                    let conflicting_sender = packet.tcp_sender.as_ref().is_some_and(|sender| {
-                        sender.pid != origin.pid
-                            || sender.socket_created_at != origin.socket_created_at
-                    });
+                    let conflicting_sender = packet
+                        .tcp_wire_sender
+                        .as_ref()
+                        .or(packet.tcp_sender.as_ref())
+                        .is_some_and(|sender| {
+                            sender.pid != origin.pid
+                                || sender.socket_created_at != origin.socket_created_at
+                        });
                     let conflicting_owner = packet.attribution.as_ref().is_some_and(|current| {
                         current.fidelity != Fidelity::DirectRoute
                             && (current.pid != origin.pid
@@ -259,11 +267,17 @@ impl TcpOwnerChain {
             }) {
                 packet.attribution = None;
             }
-            if packet.tcp_sender.as_ref().is_some_and(|sender| {
-                epoch.owner.as_ref().is_some_and(|prior| {
-                    sender.pid != prior.pid || sender.socket_created_at != prior.socket_created_at
+            if packet
+                .tcp_wire_sender
+                .as_ref()
+                .or(packet.tcp_sender.as_ref())
+                .is_some_and(|sender| {
+                    epoch.owner.as_ref().is_some_and(|prior| {
+                        sender.pid != prior.pid
+                            || sender.socket_created_at != prior.socket_created_at
+                    })
                 })
-            }) {
+            {
                 if packet
                     .attribution
                     .as_ref()
@@ -272,7 +286,10 @@ impl TcpOwnerChain {
                     self.entries.remove(&flow);
                     return false;
                 }
-                packet.attribution = packet.tcp_sender.clone();
+                packet.attribution = packet
+                    .tcp_wire_sender
+                    .clone()
+                    .or_else(|| packet.tcp_sender.clone());
                 self.entries.remove(&flow);
                 return originally_unknown;
             }
@@ -1089,6 +1106,85 @@ mod tests {
         syn.attribution = Some(owner(99, 900));
         assert!(!chain.observe(&mut syn));
         assert!(syn.attribution.is_none());
+    }
+
+    #[test]
+    fn unrelated_loopback_wire_sender_labels_only_its_own_packets() {
+        let mut chain = TcpOwnerChain::default();
+        let unrelated = Attribution::new(99, "other.exe", Fidelity::Live)
+            .with_socket_created_at(Timestamp::from_nanos(900));
+        let mut syn = packet(1_000, CLIENT, 0x02);
+        syn.attribution = Some(owner(42, 900)); // Canonical flow names the receiver.
+        syn.tcp_wire_sender = Some(unrelated.clone());
+        assert!(!chain.observe(&mut syn));
+        assert_eq!(syn.attribution, Some(unrelated.clone()));
+        assert!(chain.entries[&syn.flow.unwrap()].owner.is_none());
+
+        let mut ack = packet(1_010, CLIENT, 0x10);
+        ack.attribution = Some(owner(42, 900));
+        ack.tcp_wire_sender = Some(unrelated.clone());
+        assert!(!chain.observe(&mut ack));
+        assert_eq!(ack.attribution, Some(unrelated));
+        assert!(chain.entries[&syn.flow.unwrap()].owner.is_none());
+
+        let peer = Attribution::new(88, "peer.exe", Fidelity::Live)
+            .with_socket_created_at(Timestamp::from_nanos(900));
+        let mut reverse = packet(1_020, PEER, 0x10);
+        reverse.attribution = Some(owner(42, 900));
+        reverse.tcp_wire_sender = Some(peer.clone());
+        assert!(!chain.observe(&mut reverse));
+        assert_eq!(reverse.attribution, Some(peer));
+    }
+
+    #[test]
+    fn later_bound_sender_can_seed_an_unowned_opening() {
+        let mut chain = TcpOwnerChain::default();
+        let target = owner(42, 900);
+        let mut syn = packet(1_000, CLIENT, 0x02);
+        syn.tcp_wire_sender = Some(target.clone());
+        assert!(chain.observe(&mut syn));
+        assert!(chain.entries[&syn.flow.unwrap()].owner.is_none());
+
+        let mut ack = packet(1_010, CLIENT, 0x10);
+        ack.tcp_wire_sender = Some(target.clone());
+        ack.tcp_sender = Some(target);
+        assert!(chain.observe(&mut ack));
+        assert_eq!(
+            chain.entries[&syn.flow.unwrap()]
+                .owner
+                .as_ref()
+                .unwrap()
+                .pid,
+            42
+        );
+
+        let mut close = packet(1_020, CLIENT, 0x11);
+        assert!(chain.observe(&mut close));
+        assert_eq!(
+            close.attribution.unwrap().fidelity,
+            Fidelity::ConnectionOrigin
+        );
+    }
+
+    #[test]
+    fn unrelated_wire_sender_retires_a_conflicting_target_origin() {
+        let mut chain = TcpOwnerChain::default();
+        let mut syn = packet(1_000, CLIENT, 0x02);
+        syn.tcp_sender = Some(owner(42, 900));
+        assert!(chain.observe(&mut syn));
+
+        let unrelated = Attribution::new(99, "other.exe", Fidelity::Live)
+            .with_socket_created_at(Timestamp::from_nanos(905));
+        let mut conflict = packet(1_010, CLIENT, 0x10);
+        conflict.attribution = Some(owner(42, 900));
+        conflict.tcp_wire_sender = Some(unrelated.clone());
+        assert!(!chain.observe(&mut conflict));
+        assert_eq!(conflict.attribution, Some(unrelated));
+        assert!(!chain.entries.contains_key(&syn.flow.unwrap()));
+
+        let mut tail = packet(1_020, CLIENT, 0x11);
+        assert!(!chain.observe(&mut tail));
+        assert!(tail.attribution.is_none());
     }
 
     #[test]

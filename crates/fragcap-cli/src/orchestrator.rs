@@ -930,8 +930,9 @@ fn spawn_pipeline(
         pipeline.set_pending_payload_budget(67_108_864);
         pipeline.set_filter_admission_mode(fragcap::FilterAdmissionMode::BroadIp);
         let sender = tcp_sender_stamper.expect("ordinary target has sender stamper");
-        pipeline
-            .set_tcp_sender_attributor(Arc::new(move |packet| sender.resolve_tcp_sender(packet)));
+        pipeline.set_tcp_sender_attributor(Arc::new(move |packet| {
+            sender.resolve_tcp_sender_evidence(packet)
+        }));
     }
     components.configure_pipeline_filters(&mut pipeline);
     #[cfg(all(windows, feature = "direct-route"))]

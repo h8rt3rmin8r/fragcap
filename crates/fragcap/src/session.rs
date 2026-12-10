@@ -1288,11 +1288,23 @@ impl RoleStampingAttributor {
         self.publisher.clone()
     }
 
-    /// Resolve the socket that sent this exact TCP packet, rather than the
-    /// canonical loopback conversation's preferred profiled endpoint. Only a
-    /// live socket row in the bound process generation can seed a connection
+    /// Resolve a bound socket that sent this exact TCP packet. Only a live
+    /// socket row in the bound process generation can seed a connection
     /// origin; a retained row or PID 0 cannot.
     pub fn resolve_tcp_sender(&self, packet: &CapturedPacket) -> Option<Attribution> {
+        match self.resolve_tcp_sender_evidence(packet)? {
+            fragcap_core::pipeline::TcpSenderEvidence::Bound(owner) => Some(owner),
+            fragcap_core::pipeline::TcpSenderEvidence::WireOnly(_) => None,
+        }
+    }
+
+    /// Resolve the exact wire sender even when it is outside the selected
+    /// process tree. An unbound sender labels only its own packet and cannot
+    /// seed inherited ownership for a later TCP frame.
+    pub fn resolve_tcp_sender_evidence(
+        &self,
+        packet: &CapturedPacket,
+    ) -> Option<fragcap_core::pipeline::TcpSenderEvidence> {
         let flow = packet.flow?;
         if flow.proto != fragcap_core::flow::Proto::Tcp || packet.tcp_flags.is_none() {
             return None;
@@ -1311,7 +1323,11 @@ impl RoleStampingAttributor {
             return None;
         }
         let snapshot = self.publisher.snapshot();
-        let binding = bound_at(&snapshot, owner.pid, packet.ts)?;
+        let Some(binding) = bound_at(&snapshot, owner.pid, packet.ts) else {
+            return Some(fragcap_core::pipeline::TcpSenderEvidence::WireOnly(owner));
+        };
+        // A same-PID binding without process-generation proof cannot classify
+        // this wire sender as either the bound target or an unrelated process.
         let started = binding.started?;
         if owner.socket_created_at? < started {
             return None;
@@ -1322,7 +1338,7 @@ impl RoleStampingAttributor {
         if let Some(stage) = &binding.stage {
             owner = owner.with_stage(stage.clone());
         }
-        Some(owner)
+        Some(fragcap_core::pipeline::TcpSenderEvidence::Bound(owner))
     }
 }
 
@@ -1633,8 +1649,9 @@ impl SessionGate {
     /// Ordinary target Capture may wait briefly for an exact socket owner.
     ///
     /// The packet stays in the pipeline's finite deferred lane while refreshed
-    /// attribution may prove a bound stage or role. If ownership remains unknown,
-    /// it reaches the sink explicitly unattributed after that bounded retry.
+    /// attribution may prove a bound stage or role. A known wire sender that
+    /// remains unbound is excluded; a genuinely unknown owner reaches the sink
+    /// explicitly unattributed after that bounded retry.
     /// Capture scope `All` has no ownership gate and therefore does not defer.
     pub fn new_capture_with_pending(
         config: &SessionConfig,
@@ -1897,10 +1914,18 @@ impl SessionGate {
         // existing short-flow or direct-route proof window merely because the
         // eventual fallback is an unattributed packet record.
         let owner_unknown = packet.attribution.is_none() && shared.scope == CaptureScope::Target;
-        if owner_unknown
-            && allow_pending
+        // The packet can have an exact wire sender before the process watcher
+        // publishes that sender's target binding. Keep this positive but
+        // unbound proof in the same finite retry lane: later binding may turn
+        // it into target traffic, while a still-unbound sender is rejected
+        // before it can consume the target's volume bound.
+        let wire_sender_awaiting_binding = shared.scope == CaptureScope::Target
+            && packet.tcp_wire_sender.is_some()
+            && packet.tcp_sender.is_none();
+        if allow_pending
             && packet.flow.is_some()
-            && (shared.capture_unresolved_pending || shared.causal.is_some())
+            && ((owner_unknown && (shared.capture_unresolved_pending || shared.causal.is_some()))
+                || (wire_sender_awaiting_binding && shared.capture_unresolved_pending))
         {
             return GateDecision::Pending;
         }
@@ -2273,7 +2298,7 @@ mod gate_tests {
     }
 
     #[test]
-    fn ordinary_target_capture_defers_only_flow_keyed_unknown_ownership() {
+    fn ordinary_target_capture_defers_unknown_and_unbound_wire_senders() {
         use fragcap_core::flow::{FlowKey, Proto};
         use fragcap_core::traits::{GateDecision, GateRejection};
 
@@ -2303,6 +2328,21 @@ mod gate_tests {
             "known unrelated ownership must not wait or reach target output"
         );
         assert_eq!(handle.scope_discarded(), 1);
+
+        let mut awaiting_binding = unrelated.clone();
+        awaiting_binding.tcp_wire_sender = awaiting_binding.attribution.clone();
+        assert_eq!(gate.decide(&awaiting_binding), GateDecision::Pending);
+        assert_eq!(
+            handle.scope_discarded(),
+            1,
+            "pending has no final scope count"
+        );
+        assert_eq!(
+            gate.finish_pending(&awaiting_binding, Duration::ZERO),
+            GateDecision::Reject(GateRejection::OutOfScope),
+            "a still-unbound wire sender cannot consume target volume"
+        );
+        assert_eq!(handle.scope_discarded(), 2);
 
         let mut target = unknown.clone();
         target.attribution = bound_packet(64, 10, "target").attribution;
@@ -3206,6 +3246,99 @@ mod stamping_tests {
         assert!(stamper.resolve_tcp_sender(&packet).is_none());
         publish(Some(Timestamp::from_nanos(10)));
         assert_eq!(stamper.resolve_tcp_sender(&packet).unwrap().pid, 7);
+    }
+
+    #[test]
+    fn tcp_sender_evidence_keeps_unrelated_wire_owner_separate_from_bound_receiver() {
+        use fragcap_core::pipeline::TcpSenderEvidence;
+
+        let target = addr("127.0.0.1:42000");
+        let unrelated = addr("127.0.0.1:41000");
+        let entries = vec![
+            crate::SocketTableEntry {
+                created: Some(Timestamp::from_nanos(12)),
+                ..crate::SocketTableEntry::tcp(target, unrelated, 7)
+            },
+            crate::SocketTableEntry {
+                created: Some(Timestamp::from_nanos(12)),
+                ..crate::SocketTableEntry::tcp(unrelated, target, 9)
+            },
+        ];
+        let inner = crate::SocketTableAttributor::new(
+            Box::new(crate::DeclaredTable::once(crate::SocketTable::new(
+                Timestamp::from_nanos(20),
+                entries,
+            ))),
+            Box::new(crate::DeclaredNames::from([
+                (7, "target.exe"),
+                (9, "unrelated.exe"),
+            ])),
+            Arc::new(crate::TestClock::at(Timestamp::from_nanos(20))),
+            crate::AttributorConfig::default(),
+        );
+        inner.refresh().unwrap();
+        let stamper = RoleStampingAttributor::new(Arc::new(inner));
+        stamper.publisher().publish_exact(vec![RoleBindingInterval {
+            pid: 7,
+            started: Some(Timestamp::from_nanos(10)),
+            exited: None,
+            role: Some(Arc::from("client")),
+            stage: Some(StageId::new("client")),
+        }]);
+
+        let flow = FlowKey::new(Proto::Tcp, target, unrelated);
+        assert_eq!(
+            stamper
+                .resolve(&flow, Timestamp::from_nanos(20))
+                .unwrap()
+                .pid,
+            7
+        );
+
+        let packet_from = |source: SocketAddr, destination: SocketAddr| {
+            let mut bytes = [0_u8; 40];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&40_u16.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 6;
+            bytes[12..20].copy_from_slice(&[127, 0, 0, 1, 127, 0, 0, 1]);
+            bytes[20..22].copy_from_slice(&source.port().to_be_bytes());
+            bytes[22..24].copy_from_slice(&destination.port().to_be_bytes());
+            bytes[32] = 5 << 4;
+            bytes[33] = 0x10;
+            let raw = fragcap_core::packet::RawPacket::new(
+                Timestamp::from_nanos(20),
+                fragcap_core::packet::Payload::copy_from_slice(&bytes),
+                40,
+            );
+            let mut packet =
+                CapturedPacket::from_raw(raw, fragcap_core::interface::InterfaceId::new(0));
+            packet.flow = Some(flow);
+            packet.network_offset = Some(0);
+            packet.tcp_flags = Some(0x10);
+            packet
+        };
+
+        let unrelated_packet = packet_from(unrelated, target);
+        assert!(stamper.resolve_tcp_sender(&unrelated_packet).is_none());
+        match stamper.resolve_tcp_sender_evidence(&unrelated_packet) {
+            Some(TcpSenderEvidence::WireOnly(owner)) => {
+                assert_eq!(owner.pid, 9);
+                assert_eq!(owner.fidelity, Fidelity::Live);
+                assert!(owner.role.is_none());
+            }
+            other => panic!("expected exact unrelated wire sender, got {other:?}"),
+        }
+
+        let target_packet = packet_from(target, unrelated);
+        match stamper.resolve_tcp_sender_evidence(&target_packet) {
+            Some(TcpSenderEvidence::Bound(owner)) => {
+                assert_eq!(owner.pid, 7);
+                assert_eq!(owner.role.as_deref(), Some("client"));
+                assert_eq!(owner.socket_created_at, Some(Timestamp::from_nanos(12)));
+            }
+            other => panic!("expected bound sender origin, got {other:?}"),
+        }
     }
 
     #[test]

@@ -361,9 +361,39 @@ impl Error for PipelineError {}
 /// Optional packet-specific owner proof consulted after flow attribution misses.
 pub type PacketAttributor = dyn Fn(&CapturedPacket) -> Option<Attribution> + Send + Sync;
 
-/// Optional exact live owner of a TCP frame's wire source. Kept separate from
-/// the canonical-flow answer because loopback has two local socket owners.
-pub type TcpSenderAttributor = dyn Fn(&CapturedPacket) -> Option<Attribution> + Send + Sync;
+/// Exact live owner of a TCP frame's wire source. A selected process binding
+/// is additional evidence; an unrelated sender must still be identified on
+/// this packet without being allowed to seed connection-origin inheritance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpSenderEvidence {
+    /// The sender's process generation is bound to a selected stage.
+    Bound(Attribution),
+    /// The sender is known on the wire but has no proved stage binding.
+    WireOnly(Attribution),
+}
+
+/// Optional packet-specific sender proof, separate from a canonical loopback
+/// flow answer that may name the receiving socket.
+pub type TcpSenderAttributor = dyn Fn(&CapturedPacket) -> Option<TcpSenderEvidence> + Send + Sync;
+
+fn attach_tcp_sender(packet: &mut CapturedPacket, evidence: TcpSenderEvidence) {
+    let (sender, bound) = match evidence {
+        TcpSenderEvidence::Bound(sender) => (sender, true),
+        TcpSenderEvidence::WireOnly(sender) => (sender, false),
+    };
+    // A later table refresh can see tuple reuse. Keep the first exact sender
+    // observed for this packet, but allow the same process generation to gain
+    // a stage binding when its process event arrives.
+    if packet.tcp_wire_sender.as_ref().is_some_and(|first| {
+        first.pid != sender.pid || first.socket_created_at != sender.socket_created_at
+    }) {
+        return;
+    }
+    packet.tcp_wire_sender = Some(sender.clone());
+    if bound {
+        packet.tcp_sender = Some(sender);
+    }
+}
 
 /// Everything one run owns.
 ///
@@ -537,8 +567,9 @@ impl Pipeline {
         self.packet_attributor = Some(attributor);
     }
 
-    /// Enable observed-SYN TCP connection-origin attribution. Only a uniquely
-    /// bound live sender socket may seed the bounded owner chain.
+    /// Enable observed-SYN TCP connection-origin attribution. Every exact live
+    /// sender can label its own packet; only a bound process generation may
+    /// seed the bounded owner chain.
     pub fn set_tcp_sender_attributor(&mut self, attributor: Arc<TcpSenderAttributor>) {
         self.tcp_sender_attributor = Some(attributor);
     }
@@ -1095,7 +1126,9 @@ fn acquire(
             }
         }
         if let Some(resolve_sender) = tcp_sender_attributor {
-            packet.tcp_sender = resolve_sender(&packet);
+            if let Some(evidence) = resolve_sender(&packet) {
+                attach_tcp_sender(&mut packet, evidence);
+            }
         }
         live.record_stage(Stage::Attribution, attribution_started.elapsed());
         live.record_packet_received(&packet);
@@ -1270,7 +1303,7 @@ fn retry_deferred(
         }
         if let Some(resolve_sender) = tcp_sender_attributor {
             if let Some(proved) = resolve_sender(&entry.packet) {
-                entry.packet.tcp_sender = Some(proved);
+                attach_tcp_sender(&mut entry.packet, proved);
             }
         }
         if let Some(chain) = tcp_owner.as_mut() {
@@ -3543,8 +3576,10 @@ mod tests {
                 None,
                 Some(Arc::new(move |packet| {
                     (ready.load(Ordering::Acquire) && packet.tcp_flags == Some(0x02)).then(|| {
-                        Attribution::new(42, "target.exe", Fidelity::Live)
-                            .with_socket_created_at(Timestamp::from_nanos(900))
+                        TcpSenderEvidence::Bound(
+                            Attribution::new(42, "target.exe", Fidelity::Live)
+                                .with_socket_created_at(Timestamp::from_nanos(900)),
+                        )
                     })
                 })),
                 8,
