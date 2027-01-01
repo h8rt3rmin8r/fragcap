@@ -12,8 +12,9 @@ use std::{
 use serde_json::{json, Value};
 
 use super::{
-    read_application_prefix_bytes, read_lifecycle_prefix, read_process_trace, read_route_prefix,
-    ApplicationPrefix, ApplicationStreamStatus, LifecycleStreamStatus,
+    operator_exclusion_evidence, read_application_prefix_bytes, read_lifecycle_prefix,
+    read_process_trace, read_route_prefix, route_events::OPERATOR_EXCLUDED, ApplicationPrefix,
+    ApplicationStreamStatus, LifecycleStreamStatus,
 };
 
 const MAX_SUMMARY_BYTES: u64 = 16 * 1024 * 1024;
@@ -344,6 +345,11 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
         optional_source(process_trace_source(&bundle.join("process-trace.jsonl")));
     let (route, route_source_state) =
         optional_source(read_route_prefix(&bundle.join("route.jsonl")));
+    let operator_exclusions = operator_exclusion_evidence(route.as_ref().filter(|prefix| {
+        !prefix.session_id.is_empty()
+            && manifest.as_ref().and_then(|m| m["session_id"].as_str())
+                == Some(prefix.session_id.as_str())
+    }));
     let mut proxy_pairs = BTreeMap::<(String, String), Vec<u64>>::new();
     if let Some(prefix) = &proxy {
         for record in &prefix.records {
@@ -365,6 +371,11 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
     let mut flows = BTreeMap::<u64, FlowSummary>::new();
     if let Some(prefix) = &route {
         for event in &prefix.events {
+            // Exclusion IDs may overlap selected flow IDs. No decision here
+            // should create a flow row or alter a selected flow's last clock.
+            if event.kind == OPERATOR_EXCLUDED {
+                continue;
+            }
             let flow = flows.entry(event.flow_id).or_default();
             flow.last_route_event_at_ns = Some(event.at_ns);
             flow.route_clock_error_ns = event.clock_error_ns;
@@ -612,7 +623,7 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
             "launch_case": manifest.as_ref().and_then(|value| value["launch"]["case"].as_str()),
             "failure_stages": manifest.as_ref().and_then(|value| value["failures"].as_array()).map(|failures| failures.iter().map(|failure| json!({"stage":failure["stage"],"code":failure["code"]})).collect::<Vec<_>>()),
         },
-        "route": {"state":route_state,"complete":route_complete,"dropped_events":route_loss,"events":route.as_ref().map_or(0, |prefix| prefix.events.len()),"selected_flows":selected_flows,"client_reachable_flows":client_reachable_flows,"bidirectional_flows":bidirectional_flows,"limited_flows":limited_flows,"zero_byte_connected_flows":zero_byte_connected_flows},
+        "route": {"state":route_state,"complete":route_complete,"dropped_events":route_loss,"events":route.as_ref().map_or(0, |prefix| prefix.events.len()),"selected_flows":selected_flows,"client_reachable_flows":client_reachable_flows,"bidirectional_flows":bidirectional_flows,"limited_flows":limited_flows,"zero_byte_connected_flows":zero_byte_connected_flows,"operator_exclusions":operator_exclusions},
         "proxy": proxy_summary,
         "application": {"state":application.as_ref().map(application_status).unwrap_or(application_source_state),"records":application.as_ref().map_or(0, |prefix| prefix.records.len())},
         "process_trace": {"state":process_trace_state,"completeness":process_trace.as_ref().and_then(|source| source.completeness),"events":process_trace.as_ref().map_or(0, |source| source.events)},
@@ -621,6 +632,7 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
         "cleanup": {"state":cleanup_source_state,"available":cleanup.is_some(),"status":manifest.as_ref().and_then(|value| value["cleanup"]["status"].as_str())},
         "flows": flow_rows,
         "transformations": [
+            {"source":"route.operator-excluded","operation":"count-candidates-and-omit-identities-and-rules","output":"route.operator_exclusions"},
             {"source":"route.selected.local,remote,pid,process_instance_id,endpoint_id","operation":"replace-with-session-ordinal","output":"flows[].flow"},
             {"source":"route.proxy-connected.helper_local,proxy_local","operation":"exact-join-then-omit-endpoints","output":"flows[].proxy_connection_id"},
             {"source":"application.correlation.connection_owner","operation":"compare-generation-then-omit-private-identity","output":"flows[].process_generation_join"},
@@ -633,7 +645,101 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::packet_omission_reason;
+    use super::{build_route_debug_report, packet_omission_reason, read_route_prefix};
+    use crate::deep_capture::{
+        RouteEvent, RouteEventKind, RouteEventLease, RouteRecordDisposition,
+    };
+
+    #[test]
+    fn exclusion_report_matches_session_without_disclosing_or_selecting_candidates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("route.jsonl");
+        let manifest = directory.path().join("manifest.json");
+        let mut lease = RouteEventLease::open(&path, "session-test", 8).unwrap();
+        let sink = lease.sink();
+        let timestamp = 1_798_761_600_123_456_789;
+        let events = [
+            RouteEventKind::OperatorExcluded {
+                protocol: fragcap_core::Proto::Udp,
+                local: "[2001:db8::1]:49999".parse().unwrap(),
+                remote: "[2001:db8::2]:443".parse().unwrap(),
+                pid: 57,
+                process_instance_id: "process-57-123".into(),
+                endpoint_id: 78,
+                open_qpc: 8_012_345,
+                first_packet_at_ns: timestamp,
+                first_packet_clock_error_ns: 200,
+                rule: "[2001:db8::2]:443".into(),
+                reinjected: false,
+            },
+            RouteEventKind::Selected {
+                protocol: "tcp",
+                local: "192.0.2.10:49152".parse().unwrap(),
+                remote: "198.51.100.20:443".parse().unwrap(),
+                pid: 57,
+                process_instance_id: "process-57-123".into(),
+                endpoint_id: 79,
+                first_packet_at_ns: timestamp + 500,
+                first_packet_clock_error_ns: 200,
+                tcp_flags: Some(2),
+                packet_flags: 0,
+                ip_checksum_valid: true,
+                if_idx: 2,
+                sub_if_idx: 0,
+                tcp_checksum_valid: true,
+            },
+        ];
+        for (index, kind) in events.into_iter().enumerate() {
+            assert_eq!(
+                sink.record(RouteEvent {
+                    flow_id: index as u64 + 1,
+                    at_ns: timestamp as u64 + 1_000 + index as u64,
+                    clock_error_ns: Some(200),
+                    kind,
+                }),
+                RouteRecordDisposition::Accepted
+            );
+        }
+        assert_eq!(lease.finish().unwrap().dropped_events, 0);
+        let prefix = read_route_prefix(&path).unwrap();
+        assert_eq!(prefix.events[0].fields["remote"], "[2001:db8::2]:443");
+        assert_eq!(prefix.events[0].fields["open_qpc"], 8_012_345);
+        let report = || build_route_debug_report(directory.path()).unwrap();
+        assert_eq!(
+            report()["route"]["operator_exclusions"]["state"],
+            "unavailable"
+        );
+        std::fs::write(&manifest, r#"{"session_id":"other"}"#).unwrap();
+        assert_eq!(
+            report()["route"]["operator_exclusions"]["state"],
+            "unavailable"
+        );
+        std::fs::write(&manifest, r#"{"session_id":"session-test"}"#).unwrap();
+        let value = report();
+        assert_eq!(value["route"]["operator_exclusions"]["lost"], 1);
+        assert_eq!(value["route"]["operator_exclusions"]["observed"], 1);
+        assert_eq!(value["route"]["selected_flows"], 1);
+        assert_eq!(value["flows"].as_array().unwrap().len(), 1);
+        assert_eq!(value["route"]["limited_flows"], 0);
+        assert_eq!(value["route"]["bidirectional_flows"], 0);
+        assert_eq!(value["route"]["dropped_events"], 0);
+        assert_eq!(value["proxy"]["events"], 0);
+        let text = value.to_string();
+        assert!(!text.contains("2001:db8"));
+        assert!(!text.contains("process-57-123"));
+
+        // A crash before the trailer preserves observed counts but cannot prove zero loss.
+        let journal = std::fs::read_to_string(&path).unwrap();
+        let (prefix, _) = journal.trim_end().rsplit_once('\n').unwrap();
+        std::fs::write(&path, format!("{prefix}\n")).unwrap();
+        assert_eq!(read_route_prefix(&path).unwrap().dropped_events, None);
+        let partial = report();
+        assert!(partial["route"]["dropped_events"].is_null());
+        let counts = &partial["route"]["operator_exclusions"];
+        assert_eq!(counts["state"], "partial");
+        assert_eq!(counts["observed"], 1);
+        assert!(counts.get("dropped_events").is_none());
+    }
 
     #[test]
     fn exact_post_close_control_reasons_survive_report_projection() {

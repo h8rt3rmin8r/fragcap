@@ -3,8 +3,8 @@
 #![cfg(feature = "deep-capture")]
 
 use fragcap::deep_capture::{
-    LaunchCase, LauncherProxyExposure, LoopbackEndpoint, PreparedTarget, RouteValueSource,
-    RoutingAvailability, RoutingPlan, RoutingStrategyKind,
+    BypassDecisionOutcome, BypassPolicy, LaunchCase, LauncherProxyExposure, LoopbackEndpoint,
+    PreparedTarget, RouteValueSource, RoutingAvailability, RoutingPlan, RoutingStrategyKind,
 };
 
 fn plan(inputs: &[String]) -> RoutingPlan {
@@ -66,6 +66,81 @@ fn child_routing_uses_distinct_http_and_proxy_resolved_socks_values() {
                 .value,
             RouteValueSource::SessionSocks5hUrl
         );
+    }
+}
+
+#[test]
+fn direct_socket_decisions_use_only_the_original_ip_and_port() {
+    let listener = "127.0.0.1:8080".parse().unwrap();
+    let rules = ["192.0.2.1:443,198.51.100.0/24,[2001:db8::1]:53,2001:db8:2::/48".into()];
+    BypassPolicy::validate_direct_inputs(&rules).unwrap();
+    let policy = BypassPolicy::parse(listener, &rules).unwrap();
+    for (address, rule) in [
+        ("192.0.2.1:443", "192.0.2.1:443"),
+        ("[::ffff:192.0.2.1]:443", "192.0.2.1:443"),
+        ("198.51.100.255:1", "198.51.100.0/24"),
+        ("[2001:db8::1]:53", "[2001:db8::1]:53"),
+        ("[2001:db8:2:ffff::1]:80", "2001:db8:2::/48"),
+    ] {
+        let decision = policy.decide_socket(address.parse().unwrap());
+        assert_eq!(decision.outcome, BypassDecisionOutcome::Bypassed);
+        assert_eq!(decision.authority, "operator-policy");
+        assert_eq!(decision.matching_rule.as_deref(), Some(rule));
+    }
+    for other in [
+        "192.0.2.1:444",
+        "198.51.101.0:1",
+        "[2001:db8::1]:54",
+        "[2001:db8:3::1]:80",
+    ] {
+        assert_eq!(
+            policy.decide_socket(other.parse().unwrap()).outcome,
+            BypassDecisionOutcome::Proxied
+        );
+    }
+    assert_eq!(
+        policy
+            .decide_socket("[::ffff:127.0.0.1]:8080".parse().unwrap())
+            .outcome,
+        BypassDecisionOutcome::Infrastructure
+    );
+    assert!(BypassPolicy::parse(listener, &["127.0.0.0/8".into()]).is_err());
+    let names = BypassPolicy::parse(listener, &[".2.1".into()]).unwrap();
+    assert_eq!(
+        names.decide("test.2.1", 443).outcome,
+        BypassDecisionOutcome::Bypassed
+    );
+    assert_eq!(
+        names
+            .decide_socket("192.0.2.1:443".parse().unwrap())
+            .outcome,
+        BypassDecisionOutcome::Proxied
+    );
+}
+
+#[test]
+fn direct_plans_refuse_hostname_rules_in_every_launcher_mode() {
+    let target = PreparedTarget {
+        id: 7,
+        handle: "game".into(),
+        launch_case: LaunchCase::DirectExeCold,
+    };
+    let listener = LoopbackEndpoint::new("127.0.0.1:8080".parse().unwrap()).unwrap();
+    for name in ["example.org", ".example.org:443", ".2.1"] {
+        let rules = [format!("192.0.2.1:443,{name}")];
+        assert!(BypassPolicy::validate_direct_inputs(&rules).is_err());
+        let child = RoutingPlan::child_environment(listener, &rules).unwrap();
+        for exposure in [
+            LauncherProxyExposure::Native,
+            LauncherProxyExposure::SocksOnly,
+            LauncherProxyExposure::HttpAndSocks,
+        ] {
+            let refusal = RoutingPlan::selected(listener, &rules, &target, exposure, true)
+                .expect_err("a direct endpoint cannot prove a requested hostname");
+            assert_eq!(refusal.code, "proxy-bypass-invalid");
+            assert!(refusal.detail.contains("IP"));
+        }
+        assert!(child.with_direct_socket(&target).is_err());
     }
 }
 

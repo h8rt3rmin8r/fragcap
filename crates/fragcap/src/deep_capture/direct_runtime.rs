@@ -38,7 +38,7 @@ use super::{
         RouteEvent, RouteEventKind, RouteEventLease, RouteEventSink, RouteStreamOutcome,
     },
     windivert::{sample_qpc_anchor, Address, Api, Handle, NETWORK_LAYER},
-    NativeObservationContext,
+    BypassDecisionOutcome, BypassPolicy, NativeObservationContext,
 };
 
 const PACKET_QUEUE: usize = 256;
@@ -1867,6 +1867,7 @@ struct ProcessRuntimeInputs {
     session_id: String,
     proxy: std::net::SocketAddr,
     password: Zeroizing<String>,
+    bypass: BypassPolicy,
     max_flows: usize,
     route_events: Option<RouteEventSink>,
 }
@@ -2221,6 +2222,7 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
         session_id,
         proxy,
         password,
+        bypass,
         max_flows,
         route_events,
     } = inputs;
@@ -2242,6 +2244,8 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
     let mut retired_udp = BTreeMap::<SelectedRoute, RetiredUdp>::new();
     let mut receipts = DirectReceiptLedger::new(session_id.clone(), max_flows);
     let mut issued_receipts = Vec::<RouteReceiptId>::new();
+    // One journal ID space for selected flows and individual exclusions.
+    // Only selected flows allocate helpers or issue receipts.
     let mut helper_id = 0u64;
     let mut last_ack_prune = Instant::now();
     let mut last_event_prune = Instant::now();
@@ -2989,6 +2993,37 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                     {
                         stats.record_bypass("candidate-owner-epoch-changed-or-ambiguous");
                         packet_finished(&stats, PacketDisposition::Lost)?;
+                        continue;
+                    }
+                    // Only an exact current owner can produce operator evidence.
+                    // Decide on the original peer before hashing or claiming the packet.
+                    let decision = bypass.decide_socket(flow.tuple.remote);
+                    if decision.outcome != BypassDecisionOutcome::Proxied {
+                        stats.record_bypass(decision.reason);
+                        let sent = reinject(&handle, &stats, &packet, &address);
+                        if decision.outcome == BypassDecisionOutcome::Bypassed {
+                            helper_id = helper_id.saturating_add(1);
+                            record_route(
+                                route_events.as_ref(),
+                                helper_id,
+                                RouteEventKind::OperatorExcluded {
+                                    protocol: flow.tuple.transport,
+                                    local: flow.tuple.local,
+                                    remote: flow.tuple.remote,
+                                    pid: flow.pid,
+                                    process_instance_id: flow.process_instance_id,
+                                    endpoint_id: flow.endpoint_id,
+                                    open_qpc: epoch.open_qpc,
+                                    first_packet_at_ns: flow.first_packet_at_ns,
+                                    first_packet_clock_error_ns: flow.first_packet_clock_error_ns,
+                                    rule: decision
+                                        .matching_rule
+                                        .expect("operator decision has a rule"),
+                                    reinjected: sent.is_ok(),
+                                },
+                            );
+                        }
+                        sent?;
                         continue;
                     }
                     // Exact socket and managed process ownership have already
@@ -4396,6 +4431,7 @@ impl DirectPacketRuntime {
         )
     }
 
+    #[cfg(test)]
     pub fn start_with_artifact(
         component: &Path,
         context: NativeObservationContext,
@@ -4404,6 +4440,29 @@ impl DirectPacketRuntime {
         password: Zeroizing<String>,
         max_flows: usize,
         route_path: Option<&Path>,
+    ) -> io::Result<Self> {
+        Self::start_with_policy(
+            component,
+            context,
+            session_id,
+            proxy,
+            password,
+            max_flows,
+            route_path,
+            &BypassPolicy::parse(proxy, &[]).expect("empty bypass policy"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_policy(
+        component: &Path,
+        context: NativeObservationContext,
+        session_id: String,
+        proxy: std::net::SocketAddr,
+        password: Zeroizing<String>,
+        max_flows: usize,
+        route_path: Option<&Path>,
+        bypass: &BypassPolicy,
     ) -> io::Result<Self> {
         if max_flows == 0 || max_flows > 256 || !proxy.ip().is_loopback() {
             return Err(io::Error::new(
@@ -4472,6 +4531,7 @@ impl DirectPacketRuntime {
                 })?
         };
         let process_worker = {
+            let bypass = bypass.clone();
             let process_handle = Arc::clone(&handle);
             let queued_candidates = Arc::clone(&queued_candidates);
             let queued_udp_candidates = Arc::clone(&queued_udp_candidates);
@@ -4502,6 +4562,7 @@ impl DirectPacketRuntime {
                         session_id,
                         proxy,
                         password,
+                        bypass,
                         max_flows,
                         route_events: route_sink,
                     });
@@ -4730,6 +4791,7 @@ impl Drop for DirectPacketRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod exclusions;
 
     #[test]
     fn candidate_deadline_and_selected_retirement_are_distinct_shared_values() {
@@ -6100,6 +6162,10 @@ mod tests {
         let mut gate = [0u8; 1];
         std::io::stdin().read_exact(&mut gate).unwrap();
         assert_eq!(gate, *b"g");
+        if let Some(control) = protocol.strip_prefix("s220:") {
+            exclusions::exchange_client(original, control.parse().unwrap());
+            return;
+        }
         if protocol == "tcp" || protocol == "tcp-roundtrip" {
             let mut client = TcpStream::connect_timeout(&original, Duration::from_secs(3)).unwrap();
             client

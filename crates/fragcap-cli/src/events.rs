@@ -240,6 +240,8 @@ pub enum Event {
         operator_rules: Vec<String>,
         infrastructure: String,
         environment_variables: Vec<String>,
+        dns_matching: &'static str,
+        direct_bypass: Option<serde_json::Value>,
     },
     /// The complete immutable Deep Capture plan offered for authorization.
     DeepCaptureAuthorizationPlan {
@@ -1180,6 +1182,8 @@ impl Event {
                 operator_rules,
                 infrastructure,
                 environment_variables,
+                dns_matching,
+                direct_bypass,
             } => {
                 line.push_str(",\"policy_version\":1,\"operator_rules\":[");
                 for (index, rule) in operator_rules.iter().enumerate() {
@@ -1197,7 +1201,13 @@ impl Event {
                     }
                     write_json_string(variable, &mut line);
                 }
-                line.push_str("],\"dns_matching\":\"requested-authority-before-resolution\",\"resolved_address_policy\":\"evaluate-every-answer-every-attempt\",\"fallback\":\"none\"");
+                line.push_str("],\"dns_matching\":");
+                write_json_string(dns_matching, &mut line);
+                if let Some(policy) = direct_bypass {
+                    line.push_str(",\"direct_bypass\":");
+                    line.push_str(&policy.to_string());
+                }
+                line.push_str(",\"resolved_address_policy\":\"evaluate-every-answer-every-attempt\",\"fallback\":\"none\"");
             }
             Event::DeepCaptureAuthorizationPlan {
                 plan_id,

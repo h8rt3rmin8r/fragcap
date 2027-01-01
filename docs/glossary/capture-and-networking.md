@@ -1227,6 +1227,8 @@ Bare and leading-dot domains both include descendants at a label boundary. The
 policy is shown before authorization and never inherits
 ambient proxy variables.
 
+Direct routing checks the original IP and port of a proven client socket. For example, `--proxy-bypass 192.0.2.7:443` leaves that destination on its original route while port 8443 remains eligible for the proxy. A direct route cannot establish the requested hostname, so it refuses DNS rules before launch. Routes that see the requested name and have no direct component retain domain matching.
+
 {: .matters }
 > A bypass is declared scope, not proxy loss. The exact proxy listener is
 > session infrastructure rather than an operator rule, and controlled local

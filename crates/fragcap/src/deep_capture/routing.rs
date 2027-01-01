@@ -107,24 +107,33 @@ impl BypassRule {
 
     /// Whether this rule selects the canonical requested authority.
     pub fn matches(&self, host: &str, port: u16) -> bool {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self.matches_socket(SocketAddr::new(ip, port));
+        }
         if self.port.is_some_and(|expected| expected != port) {
             return false;
         }
-        match &self.host {
-            BypassHost::DnsSuffix(expected) => canonical_dns(host).is_ok_and(|host| {
-                host == *expected
-                    || host
-                        .strip_suffix(expected)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            }),
-            BypassHost::Ip(expected) => host
-                .parse::<IpAddr>()
-                .map(canonical_ip)
-                .is_ok_and(|host| &host == expected),
-            BypassHost::Cidr { network, prefix } => host
-                .parse::<IpAddr>()
-                .map(canonical_ip)
-                .is_ok_and(|host| cidr_contains(*network, *prefix, host)),
+        let BypassHost::DnsSuffix(expected) = &self.host else {
+            return false;
+        };
+        canonical_dns(host).is_ok_and(|host| {
+            host == *expected
+                || host
+                    .strip_suffix(expected)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    /// A socket proves an IP and port, never a DNS suffix (even a numeric one).
+    pub fn matches_socket(&self, remote: SocketAddr) -> bool {
+        if self.port.is_some_and(|port| port != remote.port()) {
+            return false;
+        }
+        let ip = canonical_ip(remote.ip());
+        match self.host {
+            BypassHost::DnsSuffix(_) => false,
+            BypassHost::Ip(expected) => ip == expected,
+            BypassHost::Cidr { network, prefix } => cidr_contains(network, prefix, ip),
         }
     }
 }
@@ -184,11 +193,29 @@ impl BypassPolicy {
         parse_bypass_inputs(inputs).map(|_| ())
     }
 
+    /// Refuse rules a direct socket cannot enforce before any session effects.
+    pub fn validate_direct_inputs(inputs: &[String]) -> Result<(), PreflightRefusal> {
+        Self::validate_direct_rules(&parse_bypass_inputs(inputs)?)
+    }
+
+    fn validate_direct_rules(rules: &[BypassRule]) -> Result<(), PreflightRefusal> {
+        if let Some(rule) = rules
+            .iter()
+            .find(|r| matches!(r.host, BypassHost::DnsSuffix(_)))
+        {
+            return Err(PreflightRefusal::new(
+                "proxy-bypass-invalid",
+                format!("direct routing cannot verify hostname rule {rule} in --proxy-bypass; use an IP address, IP:port or CIDR network"),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn parse(listener: SocketAddr, inputs: &[String]) -> Result<Self, PreflightRefusal> {
         let listener = canonical_socket(listener);
         let rules = parse_bypass_inputs(inputs)?;
         for rule in &rules {
-            if rule.matches(&listener.ip().to_string(), listener.port()) {
+            if rule.matches_socket(listener) {
                 return Err(PreflightRefusal::new(
                     "proxy-bypass-infrastructure-collision",
                     format!("rule {rule} includes the session proxy listener"),
@@ -219,11 +246,15 @@ impl BypassPolicy {
     }
 
     pub fn decide(&self, host: &str, port: u16) -> BypassDecision {
-        let listener_host_matches = host
-            .parse::<IpAddr>()
-            .map(canonical_ip)
-            .is_ok_and(|host| host == self.listener.ip());
-        if listener_host_matches && port == self.listener.port() {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return self.decide_socket(SocketAddr::new(ip, port));
+        }
+        self.operator_decision(|rule| rule.matches(host, port))
+    }
+
+    /// Decide against the original socket without resolving or guessing a name.
+    pub fn decide_socket(&self, remote: SocketAddr) -> BypassDecision {
+        if canonical_socket(remote) == self.listener {
             return BypassDecision {
                 outcome: BypassDecisionOutcome::Infrastructure,
                 authority: "session-infrastructure",
@@ -231,11 +262,11 @@ impl BypassPolicy {
                 matching_rule: Some(self.infrastructure()),
             };
         }
-        if let Some(rule) = self
-            .operator_rules
-            .iter()
-            .find(|rule| rule.matches(host, port))
-        {
+        self.operator_decision(|rule| rule.matches_socket(remote))
+    }
+
+    fn operator_decision(&self, matches: impl Fn(&BypassRule) -> bool) -> BypassDecision {
+        if let Some(rule) = self.operator_rules.iter().find(|rule| matches(rule)) {
             return BypassDecision {
                 outcome: BypassDecisionOutcome::Bypassed,
                 authority: "operator-policy",
@@ -607,6 +638,9 @@ impl RoutingPlan {
                 "the routing plan lacks bypass policy or contains an invalid effect",
             ));
         }
+        if let (Some(_), Some(policy)) = (&self.direct_socket, &self.bypass) {
+            BypassPolicy::validate_direct_rules(policy.operator_rules())?;
+        }
         if self.direct_socket.as_ref().is_some_and(|direct| {
             direct.target_id <= 0
                 || direct.final_role != "client"
@@ -913,7 +947,14 @@ impl RoutingAdapter for NativeDirectRouting {
         let password = Zeroizing::new(password.to_string());
         let endpoint = proxy.endpoint().address();
         let applied = AppliedRoute::child_environment(&session.routing, proxy)?;
-        let runtime = super::direct_runtime::DirectPacketRuntime::start_with_artifact(
+        let bypass = session.routing.bypass.as_ref().ok_or_else(|| {
+            StageFailure::new(
+                Stage::Routing,
+                "routing-plan-invalid",
+                "the authorized direct route has no bypass policy",
+            )
+        })?;
+        let runtime = super::direct_runtime::DirectPacketRuntime::start_with_policy(
             &self.component_directory,
             self.observations.clone(),
             session.session_id.clone(),
@@ -921,6 +962,7 @@ impl RoutingAdapter for NativeDirectRouting {
             password,
             component.max_flows,
             self.route_path.as_deref(),
+            bypass,
         )
         .map_err(|error| {
             StageFailure::new(

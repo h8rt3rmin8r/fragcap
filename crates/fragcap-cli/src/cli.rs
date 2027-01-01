@@ -628,11 +628,13 @@ pub struct DeepCaptureArgs {
     )]
     pub proxy_family: DeepCaptureProxyFamilyArg,
 
-    /// Explicit target destinations that may bypass the session proxy.
+    /// Keep matching client destinations on their original route.
     ///
-    /// Repeat the option or separate rules with commas. Supports DNS domains,
-    /// IP literals, CIDRs, and optional authority ports. Bare and leading-dot
-    /// DNS inputs both include descendants. The complete-bypass wildcard is refused.
+    /// Repeat or comma-separate IP addresses, IP addresses with ports (use
+    /// brackets for IPv6), or CIDR networks. Direct routing sees the destination
+    /// IP and port and refuses DNS rules, including in launch-chain mode.
+    /// Without direct routing, DNS rules include the domain and its descendants.
+    /// The complete-bypass wildcard is refused.
     #[arg(long, value_name = "RULE", help_heading = "Networking")]
     pub proxy_bypass: Vec<String>,
 

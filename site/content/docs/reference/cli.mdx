@@ -156,7 +156,7 @@ fragcap deep-capture sample-target --launch --inspect-scope launch-chain --launc
 | `--max-bytes` | open | none | all | Stop after a byte count. |
 | `--max-packets` | open | none | all | Stop after this many captured packets. |
 | `--no-payload` | open | `false` | all | Write packet metadata without payload bytes. |
-| `--proxy-bypass` | open | none | all | Add an explicit target bypass rule. Repeat or comma-separate DNS domain, IP, CIDR, or port-qualified authority rules. Bare and leading-dot domains both include descendants. Ambient proxy variables are never inherited. |
+| `--proxy-bypass` | open | none | all | Keep matching destinations on their original route. Repeat or comma-separate IP addresses, IP addresses with ports (such as `[2001:db8::1]:443`) or CIDRs. Direct routing refuses hostnames, including with launcher proxy exposure. Without direct routing, DNS rules include the domain and descendants. Direct exclusions require a build with S220. Published v0.11.2 ignores them on direct sockets. |
 | `--proxy-allow-destination` | open | none | all | Authorize one exact upstream IP and port in the session plan, including a local peer. Repeat for more endpoints; the proxy listener remains refused. |
 | `--proxy-family` | `ipv4`, `ipv6` | `ipv4` | all | Bind the exact loopback family authorized by this session. No wildcard or automatic family fallback is used. |
 | `--target` | open | none | all | Explicit form of the stored-target selector. |
