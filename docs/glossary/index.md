@@ -11,6 +11,7 @@ the owning category page.
 - [Acquisition timeout](process-and-attribution.md#acquisition-timeout)
 - [Action layer](command-line-and-diagnostics.md#action-layer)
 - [Action outcome](command-line-and-diagnostics.md#action-outcome)
+- [Active plugin descriptor](platform-and-distribution.md#active-plugin-descriptor)
 - [Ambiguous image match](process-and-attribution.md#ambiguous-image-match)
 - [Ancestry provenance](process-and-attribution.md#ancestry-provenance)
 - [Anchor](process-and-attribution.md#anchor)
