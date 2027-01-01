@@ -9,10 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::{
-    compatibility_owner_role, observation_proves_final_client_ca_acceptance, ApplicationPrefix,
-    ApplicationStreamStatus, ClassificationStreamStatus, CompatibilityObservation,
-    CorrelationState, EvidenceWindow, InspectabilityState, LifecycleStreamStatus,
-    ProcessTraceSummary, RoutePrefix, RouteRecord,
+    compatibility_owner_role, ApplicationPrefix, ApplicationStreamStatus,
+    ClassificationStreamStatus, CompatibilityObservation, CorrelationState, EvidenceWindow,
+    InspectabilityState, LifecycleStreamStatus, ProcessTraceSummary, RoutePrefix, RouteRecord,
 };
 use crate::targets::CompatibilityRouteIdentity;
 
@@ -228,7 +227,6 @@ struct Connection<'a> {
     conflicted: bool,
     client_tls: bool,
     upstream_tls: bool,
-    ca_proof: bool,
     trust_refused: bool,
     client_refused: bool,
     upstream_refused: bool,
@@ -238,7 +236,7 @@ struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    fn observe(&mut self, obs: &'a CompatibilityObservation, controlled: bool) {
+    fn observe(&mut self, obs: &'a CompatibilityObservation) {
         if let Some(owner) = self.owner {
             self.conflicted |= owner.process_id != obs.process_id
                 || owner.flow_id != obs.flow_id
@@ -247,12 +245,6 @@ impl<'a> Connection<'a> {
         } else {
             self.owner = Some(obs);
         }
-        self.ca_proof |= observation_proves_final_client_ca_acceptance(obs)
-            || (controlled
-                && obs.classification.detection() == super::DetectionState::Identified
-                && obs.classification.family() == super::TrafficFamily::Https
-                && obs.classification.inspectability() == InspectabilityState::Full
-                && obs.classification.reason().is_none());
         self.opaque |= obs.classification.inspectability() == InspectabilityState::EncryptedOpaque;
         if let Some(reason) = &obs.reason {
             self.refusal(reason);
@@ -339,6 +331,10 @@ impl<'a> Connection<'a> {
             {
                 self.client_tls |= record["boundary"] == "client";
                 self.upstream_tls |= record["boundary"] == "upstream";
+            }
+            Some("quic.connection") if record["outcome"] == "established" => {
+                self.client_tls |= record["half"] == "client";
+                self.upstream_tls |= record["half"] == "upstream";
             }
             Some("application.error" | "quic.refusal") => {
                 if let Some(code) = record["code"].as_str() {
@@ -490,10 +486,7 @@ impl OutcomeSummary {
                     incomplete = true;
                     continue;
                 }
-                connections
-                    .entry(id)
-                    .or_default()
-                    .observe(obs, input.controlled);
+                connections.entry(id).or_default().observe(obs);
                 correlated |= obs.packet_observations > 0 && obs.flow_id.is_some();
                 incomplete |= obs.packet_observations_unretained > 0
                     || obs.direct_route.as_ref().is_some_and(|r| {
@@ -532,7 +525,7 @@ impl OutcomeSummary {
         let mut counts = OutcomeConnections::default();
         let mut exact_receipt = false;
         let mut transfer = TransferOutcome::Unknown;
-        let (mut client, mut upstream, mut accepted) = (false, false, false);
+        let (mut client, mut upstream) = (false, false);
         let (mut client_refused, mut upstream_refused, mut trust_refused) = (false, false, false);
         for connection in connections.values() {
             if connection.conflicted {
@@ -549,7 +542,6 @@ impl OutcomeSummary {
             client_refused |= connection.client_refused;
             upstream_refused |= connection.upstream_refused;
             trust_refused |= connection.trust_refused;
-            accepted |= connection.ca_proof && connection.client_tls;
             exact_receipt |= direct
                 && !input.controlled
                 && connection.owner.is_some_and(|owner| {
@@ -605,7 +597,10 @@ impl OutcomeSummary {
             transfer,
             client_tls: tls_state(client, client_refused),
             upstream_tls: tls_state(upstream, upstream_refused),
-            ca_acceptance: match (accepted, trust_refused) {
+            // These client-facing handshakes used the session authority.
+            // Acceptance on this connection is independent of HTTP classification
+            // and says nothing about trust on another connection.
+            ca_acceptance: match (client, trust_refused) {
                 (true, true) => CaAcceptanceOutcome::Mixed,
                 (true, false) => CaAcceptanceOutcome::Accepted,
                 (false, true) => CaAcceptanceOutcome::Refused,
@@ -906,6 +901,68 @@ mod tests {
             json!({"type":"tls.negotiation","proxy_connection_id":1,"tls_version":"TLS1.3","boundary":"client"}),
             json!({"type":"tls.negotiation","proxy_connection_id":1,"tls_version":"TLS1.3","boundary":"upstream"}),
         ]
+    }
+
+    #[test]
+    fn client_handshake_records_acceptance_without_an_https_exchange() {
+        let mut generic = client(1);
+        generic.protocol = "tls".into();
+        generic.classification = ProtocolClassification::new(
+            TrafficFamily::NonHttpTls,
+            DetectionState::Identified,
+            InspectabilityState::MetadataOnly,
+            None,
+        )
+        .unwrap();
+        let observations = [generic];
+        let app = application(vec![handshake().remove(0)]);
+        let summary = OutcomeSummary::derive(OutcomeInput {
+            application: Some(&app),
+            ..input(&observations)
+        });
+        assert_eq!(summary.client_tls, TlsOutcome::Negotiated);
+        assert_eq!(summary.ca_acceptance, CaAcceptanceOutcome::Accepted);
+        assert_eq!(summary.upstream_tls, TlsOutcome::Unknown);
+        assert_eq!(summary.inspection, InspectionOutcome::Unknown);
+    }
+
+    #[test]
+    fn only_timely_established_quic_halves_prove_their_respective_tls_legs() {
+        let mut http3 = client(1);
+        http3.protocol = "http3".into();
+        http3.classification = ProtocolClassification::new(
+            TrafficFamily::Http3,
+            DetectionState::Identified,
+            InspectabilityState::Full,
+            None,
+        )
+        .unwrap();
+        let mut launcher = client(2);
+        launcher.role = Some("launcher".into());
+        let observations = [http3, launcher];
+        let mut app = application(vec![
+            json!({"type":"quic.connection","proxy_connection_id":1,"half":"client","outcome":"established"}),
+            json!({"type":"quic.connection","proxy_connection_id":1,"half":"upstream","outcome":"established"}),
+            json!({"type":"quic.connection","proxy_connection_id":2,"half":"client","outcome":"established"}),
+        ]);
+        let derive = |app: &ApplicationPrefix| {
+            OutcomeSummary::derive(OutcomeInput {
+                application: Some(app),
+                ..input(&observations)
+            })
+        };
+        let both = derive(&app);
+        assert_eq!(both.client_tls, TlsOutcome::Negotiated);
+        assert_eq!(both.upstream_tls, TlsOutcome::Negotiated);
+        assert_eq!(both.ca_acceptance, CaAcceptanceOutcome::Accepted);
+        assert!(!both.inspection_succeeded());
+        app.records[1]["event_time_ns"] = json!(201);
+        let upstream = derive(&app);
+        assert_eq!(upstream.client_tls, TlsOutcome::Unknown);
+        assert_eq!(upstream.ca_acceptance, CaAcceptanceOutcome::Unknown);
+        assert_eq!(upstream.upstream_tls, TlsOutcome::Negotiated);
+        app.records[2]["outcome"] = json!("attempted");
+        assert_eq!(derive(&app).upstream_tls, TlsOutcome::Unknown);
     }
 
     #[test]

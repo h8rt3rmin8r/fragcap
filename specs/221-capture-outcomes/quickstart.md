@@ -12,3 +12,7 @@
 - The expanded site link test exposed a retired getting-started anchor. After correcting it, four unit tests, the 121-page static build and all 14 production browser tests passed.
 - `cargo xtask ci` completed with 3,768 passing and 23 ignored tests across the gate. Format, Clippy, the specification, documentation, package contract and controlled conformance checks passed. The default build still warns about the existing unused `stop_on_managed_volume_bound` helper.
 - [Audit and remaining scenarios](../../docs/audits/game-first-s221.md). Hosted checks belong to the proposed commit. No installed-game or release claim follows from these local checks.
+
+## Review follow-up on 2027-01-01
+
+Two regression tests first reproduced unknown results for established QUIC halves and client-facing non-HTTP TLS. After correcting the handshake projection, all 15 focused outcome and validation tests passed, including late, unrelated and unestablished QUIC cases. The controlled CLI bundle comparison, specification check and all-feature Clippy passed again. A client accepting the session certificate does not establish an application exchange.
