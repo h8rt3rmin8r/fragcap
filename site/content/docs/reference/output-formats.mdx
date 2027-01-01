@@ -33,6 +33,22 @@ The [published schema](https://github.com/h8rt3rmin8r/fragcap/blob/main/docs/sch
 
 A completed operation does not establish complete observation of every target flow. A partial operation can clean up successfully. A retained file can be useful despite an incomplete stream. Unknown and unavailable outcomes stay explicit rather than borrowing another artifact's success.
 
+### Capture outcomes
+
+Current source (S221) adds `outcomes` with `schema_version` 1 to `manifest.json`, `compatibility.json` and the `deep_capture.complete` event. The human report labels the same results **Capture outcomes**. Published v0.11.2 and older bundles lack this summary. Absence supplies no evidence.
+
+| Question | Fields and interpretation |
+| --- | --- |
+| Did the game start? | `dispatch` records the launch request. Check `acquisition` for a verified final game process. A request can succeed while acquisition fails. |
+| Did traffic flow? | `route_identity` identifies the strategy. Check `route` for selection, refusal, exclusion or a mixture. `transfer` requires verified client transfer on the direct route. |
+| Did TLS work? | Read `client_tls`, `upstream_tls` and `ca_acceptance` separately. An installed CA or successful upstream negotiation cannot establish client trust. |
+| Was content inspected? | `inspection` distinguishes inspected traffic, decrypted traffic of unknown protocol, opaque traffic, refusal, mixed evidence and unknown. `connections` counts distinct eligible connection IDs and IDs per class. Classes can overlap. |
+| How complete is the evidence? | `application_evidence` and `route_evidence` describe retained streams. Check `correlation` separately for packet and process evidence. |
+| Was the game playable? | `gameplay` records only an explicit `observed` or `not-observed` report for this session. Otherwise it stays `unknown`. |
+| What remains open? | `cleanup` summarizes resource release. Consult the cleanup journal for outstanding actions. |
+
+For example, a verified transfer and two negotiated TLS legs can coexist with unknown inspection if no application exchange was retained. An inspected launcher connection cannot fill in the game's missing result. Look up individual connections in the original artifacts before drawing conclusions about any one flow. A partial packet history stays partial even when cleanup succeeds.
+
 ## Artifact authority and lifetime
 
 | Artifact | Authority and limits |

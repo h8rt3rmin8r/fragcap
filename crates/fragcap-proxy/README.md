@@ -1,6 +1,8 @@
 # fragcap-proxy
 
-`fragcap-proxy` owns the native loopback runtime for fragcap Deep Capture.
+`fragcap-proxy` owns the native loopback runtime for fragcap Deep Capture. The ordinary CLI scopes inspection to the final game. The facade evaluates connection ownership, packet evidence and protocol observations separately. A selected route or negotiated TLS leg alone cannot establish an inspected exchange.
+
+## Implementation history
 
 S102 provides the library boundary and bounded listener, connection, task, and
 shutdown ownership. S103 adds authenticated admission, upstream policy,
@@ -17,9 +19,7 @@ immutable client endpoint pinning, fixed family sockets, bounded exact peer
 mappings, policy-checked proxy DNS, explicit fragmentation refusal,
 metadata-only events, and complete drop accounting. S116 adds bounded
 directional generic TCP chunks with plaintext, opaque TLS, and intercepted TLS
-provenance while retaining the existing HTTP and refusal boundaries. Later
-milestones own broader transports, launch
-coverage, richer artifacts, and final completion.
+provenance while retaining the existing HTTP and refusal boundaries.
 
 S117 adds one bounded generic UDP record for each accepted ingress datagram on
 the S115 association. Directional sequence, exact endpoints, timing, observed

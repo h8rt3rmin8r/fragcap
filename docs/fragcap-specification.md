@@ -1,7 +1,7 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.145-draft \
+**Version:** 0.1.146-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
@@ -52,7 +52,7 @@ without further design negotiation.
 
 Published baseline: [v0.11.2](https://github.com/h8rt3rmin8r/fragcap/releases/tag/v0.11.2).
 
-Two version fields mean different things. **Applies-To** tracks the workspace package version, bound by `cargo xtask spec` so specification and prepared artifact cannot drift (P-11); it does not prove publication. **Version** is this document's revision, recorded below. Published software runs from the nonfunctional v0.1.0 namespace stub through v0.11.2, published 2026-11-18 UTC from `20c027130db0b51151844c7ced4ba6430325b0f8`. The reviewed `docs/published-release.json` and fifteen current baseline markers bind actual publication independently from candidate version. v0.11.0 added managed launch-chain inspection and cleanup, clearer TLS failure reporting, and the signed direct final-client TCP and supported UDP route. v0.11.1 added the S203 through S206 direct-route and evidence fixes. v0.11.2 makes ordinary Deep Capture game-scoped without separate calibration and adds S207 through S211 launch-history and route evidence and reliability work. Earlier publication lineage remains in section 27.3. The shipped protocol and artifact contract is documented; broader first-run guidance and test-framework alignment remain open under #622. Independent security review and universal live-title compatibility are not claimed; failures observed in an active release become concrete defects against that release.
+Two version fields mean different things. **Applies-To** tracks the workspace package version, bound by `cargo xtask spec` so specification and prepared artifact cannot drift (P-11); it does not prove publication. **Version** is this document's revision, recorded below. Published software runs from the nonfunctional v0.1.0 namespace stub through v0.11.2, published 2026-11-18 UTC from `20c027130db0b51151844c7ced4ba6430325b0f8`. The reviewed `docs/published-release.json` and fifteen current baseline markers bind actual publication independently from candidate version. v0.11.0 added managed launch-chain inspection and cleanup, clearer TLS failure reporting, and the signed direct final-client TCP and supported UDP route. v0.11.1 added the S203 through S206 direct-route and evidence fixes. v0.11.2 makes ordinary Deep Capture game-scoped without separate calibration and adds S207 through S211 launch-history and route evidence and reliability work. Earlier publication lineage remains in section 27.3. The [S221 audit](audits/game-first-s221.md) distinguishes current instructions, controlled source checks and the remaining platform and TLS gaps under #622. Independent security review and universal live-title compatibility are not claimed; failures observed in an active release become concrete defects against that release.
 
 The v0.11.2 public release includes accepted S197 through S211 and the ordinary game-scoped direct final-client TCP and supported UDP route. Its tagged packages and registry crates were independently checked before v0.11.2 became the current-version record. The final-head nine-case physical WinDivert/Npcap packet matrix and a separate installed default-path ESO game-only observation remain unverified.
 
@@ -235,19 +235,15 @@ enforcement.
 | 0.1.143-draft | 2026-12-08 | Codex | S217 adds an unreleased TCP-only connection-origin attribution contract to sections 7.3, 11, 13, and 28. An observed payload-free initial SYN and exact same-epoch proof of its sender's process generation may carry that owner to later continuous packets from the same side, including its close frames, with distinct fidelity. Peer-side packets remain independent. New SYN, conflict, incompatible continuity, completed close, and expiry reset the authority. Missing proof remains unattributed; UDP and Deep Capture route selection are unchanged. Native acceptance remains open. |
 | 0.1.144-draft | 2026-12-31 | Codex | S218 documents per-user active plugin discovery, generation ownership and independent v2 subscribers in sections 8.7 and 28. This remains unreleased. |
 | 0.1.145-draft | 2027-01-01 | Codex | S220 applies direct destination exclusions and records observed decisions in sections 17.2.1 and 26.3. This remains unreleased. |
+| 0.1.146-draft | 2027-01-01 | Codex | S221 reports independent launch, traffic, gameplay and cleanup outcomes. Aligns game-first guidance, the API reference and executable examples with current behavior. |
 
 ## 2. Purpose and Problem Statement
 
 ### 2.1 What fragcap Is
 
-fragcap is a Rust library and command line tool for game-network
-observability on Windows. Its shipped **Capture** mode captures network
-traffic belonging to a specific game client and attributes every captured
-packet to the process that produced it. It writes attributed captures to disk
-in a pcapng-compatible format, and streams them live to downstream consumers
-over named pipes, Unix domain sockets, or TCP.
+fragcap is a Rust library and command line tool for game-network observability on Windows. Its passive **Capture** mode uses external evidence to attribute packets to processes. Missing or conflicting ownership stays unresolved. The tool writes pcapng-compatible captures and can stream them over named pipes, Unix domain sockets or TCP.
 
-The shipped **Deep Capture** mode adds explicit, scoped local proxy inspection for targets whose traffic can be routed through a proxy. Deep Capture makes supported application-layer traffic inspectable for game developers and researchers without process injection, function hooking, target memory reads, or in-place changes to installed game files. S199 packages an official signed direct-route component. S200 adds a feature-gated library adapter for controlled direct TCP and selected UDP routes, while the public CLI and calibration selection are introduced by S201 as one explicit composite plan in v0.11.0. The child-environment route remains available.
+The shipped **Deep Capture** mode adds explicitly authorized local proxy inspection. An ordinary managed launch routes eligible direct TCP and supported UDP traffic of the exact final game through the signed component. Launchers retain native networking unless the plan explicitly broadens scope. Traffic can remain opaque or be refused. No process injection, function hooks, target memory reads or in-place game-file edits are involved.
 
 The library is the product. The command line tool is one consumer of it, and
 the shell wrappers are consumers of the command line tool. Deep Capture's
@@ -373,10 +369,7 @@ retention. Only selected eligible flows may be consumed for direct routing,
 with exact ownership, loss accounting, isolation and cleanup evidence.
 Capture handles are opened for reading.
 
-**NG-3. No ambient traffic interception.** Ordinary Capture uses Npcap
-packet copying. Deep Capture may later use the official signed WinDivert
-component only under an explicit, bounded target-scoped session plan.
-Section 19 defines the technique boundaries.
+**NG-3. No ambient traffic interception.** Ordinary Capture uses Npcap packet copying. Deep Capture uses the official signed WinDivert component only under an explicit, bounded target-scoped plan. Section 19 defines the technique boundaries.
 
 **NG-4. No game-specific protocol logic in core.** Protocol dissection
 is a declared plugin seam, deferred to the roadmap (section 28). No
@@ -1093,7 +1086,7 @@ a sibling at its own level.
 Deep Capture orchestration lives in the `fragcap::deep_capture` facade module,
 not in `fragcap-core` and not in the binary. Side-effect-free preflight resolves
 one target, launch case, ordinary Capture preparation, proxy descriptor, bundle
-destination, effective deadlines, loopback scope, and compatibility prerequisites
+destination, effective deadlines, loopback scope, and applicable routing requirements
 into one immutable prepared plan. Caller authorization names that plan identifier;
 a declined, stale, or mismatched authorization causes no proxy, trust, launch,
 bundle, or fact effect.
@@ -1147,6 +1140,8 @@ switches the CLI to that native path and adds authenticated HTTP/1.1, CONNECT,
 and separately verified HTTPS inspection. No production external adapter remains.
 
 S132 stabilizes the first completion-line Rust integration boundary at `fragcap::deep_capture::api` under the `deep-capture` feature. A reviewed version-one inventory covers session intent, side-effect-free preparation, immutable plans, plan-bound authorization, checked lifecycle control, routing, native proxy selection, observations, classification, calibration, artifacts, recovery, and terminal truth without exporting proxy protocol engines or writer implementations. `SessionConfigBuilder` and `AdapterSetBuilder` are the additive construction paths. The coordinator and injected adapters remain serial and thread-confined, while the cloneable `CancellationToken` is `Send` and `Sync`; cancellation is monotonic, cooperative, checked before effects and between adapter calls, and cannot preempt an in-flight bounded call. Legacy top-level exports remain compatible during the pre-1.0 line but do not create a second stability contract.
+
+The current curated API is version 2. S210 added optional direct-route correlation to compatibility observations. The API inventory, the outer bundle schema and the S221 outcomes schema are versioned independently.
 
 ### 8.4 Core Types
 
@@ -2393,7 +2388,9 @@ session with no packet truth reports that absence rather than creating a
 fabricated capture. A requested TLS key log is declared only when the proxy
 produced non-empty proxy-owned key material.
 
-For compatibility calibration, `compatibility.json` also owns the displayed plan, declared phase, phase outcome, observation summaries, omissions, proposed fact rows, and the result of each attempted local-store append. The plan is emitted before confirmation and names the target, launch case, loopback proxy action, bundle destination, finite launch, observation, shutdown, and cleanup deadlines, possible fact families, trust action, and cleanup obligations. `cleanup.jsonl` is authoritative for individual cleanup resources, `cleanup.json` is its derived compatibility projection, and `manifest.json` remains the bundle index. A phase outcome is not a target compatibility verdict.
+New sessions record observations and separate fact-write results in `compatibility.json`. S221 adds the optional `outcomes` summary described in section 26.3 to the manifest and compatibility record. A proposal alone cannot establish a durable write.
+
+In historical calibration bundles, `compatibility.json` also owns the displayed plan, declared phase, phase outcome, observation summaries, omissions, proposed fact rows, and the result of each attempted local-store append. The plan is emitted before confirmation and names the target, launch case, loopback proxy action, bundle destination, finite launch, observation, shutdown, and cleanup deadlines, possible fact families, trust action, and cleanup obligations. `cleanup.jsonl` is authoritative for individual cleanup resources, `cleanup.json` is its derived compatibility projection, and `manifest.json` remains the bundle index. A phase outcome is not a target compatibility verdict.
 
 ## 14. Sinks and Streaming
 
@@ -3155,7 +3152,7 @@ to a later executable. A row can be retained as stale, but no refresh that would
 require launching a target, changing trust state, or altering proxy routing is
 performed silently.
 
-Guided calibration workflow checkpoints are also target-owned rows in the local
+Historical guided calibration workflow checkpoints are also target-owned rows in the local
 store, but they are not compatibility facts. Store version 11 adds one positive
 store-local workflow identifier, record version, complete immutable target-authority
 snapshot, canonical requested, observed, completed, and remaining protocol sets,
@@ -3179,11 +3176,11 @@ and title metadata never create compatibility facts or an aggregate compatible
 or incompatible verdict. Free-form notes and final executable names remain out
 of this display because they can carry local details unrelated to the verdict.
 
-An unknown target can produce local facts only through an explicitly selected compatibility calibration. One invocation measures one stored target, one declared launch case, one target-scoped routing strategy, one loopback address family, and either routing or one exact shipped protocol family. Reachability never changes certificate trust. TLS is a separate invocation and is refused before side effects unless the latest applicable `proxy-routing=reached-client` row exactly matches the target, launch case, routing strategy, address family, backend and version, product version, and current target version when that version is available. Protocol-specific facts must additionally match the selected protocol; route facts store explicit protocol inapplicability. Legacy rows with absent case dimensions remain readable history but cannot authorize work. Routing to the final client does not prove how proxy configuration propagated through a launcher, so `proxy-propagation=confirmed` is written only from independent non-invasive evidence such as a controlled target reporting its own environment. Repeated, conflicting, partial, negative, stale, and mismatched observations remain individual rows or phase outcomes rather than an aggregate title verdict.
+Ordinary Deep Capture begins from a stored target with a valid managed launch and declared game executable. No previous routing or inspection fact is required. Each attempt records its own measurements, including failures and omissions. Compare observations only across applicable target, launch, scope, route, family, protocol, backend and product versions. Legacy, partial, negative, conflicting and stale observations remain readable. Neither a past success nor a recommendation grants authorization.
 
-S194 adds requested inspection scope, effective inspection scope, middleware handling, and inspection-policy identity to that exact case. The public requested vocabulary is `auto`, `game`, and `launch-chain`; `auto` resolves before effects. S197 resolves `auto` to launch-chain inspection for every launch topology. Explicit `game` selects exact-game inspection with blind middleware relay where that relay is available. The policy identity advances to version 2, so version 1 facts remain readable but cannot qualify the current default. A scope recommendation is not observed compatibility. Only exact owner-correlated observations within the applicable window may append positive exact-game facts. Successful relay, listener acceptance, packet-only evidence, HTTP status, and unresolved ownership cannot substitute. Legacy rows keep absent scope dimensions and remain readable but inapplicable to scope-specific work.
+The requested scope is `auto`, `game` or `launch-chain`. Since S207, `auto` selects exact-game inspection, direct socket routing and native launcher networking. Only explicit launch-chain scope broadens inspection. Record requested and effective scope, middleware handling and policy identity alongside each applicable fact. Proxy acceptance, launcher traffic and unresolved ownership alone cannot establish a positive game fact.
 
-S207 supersedes the preceding calibration prerequisite and auto-scope rules for new sessions. Ordinary Deep Capture begins from current target and launch feasibility without a historical positive routing fact; it selects exact-game inspection, direct-socket routing, and native launcher network exposure. A capture records exact current observations and compatibility facts as it runs, including failures and omissions. Historical calibration rows and bundles remain readable but never block a new ordinary attempt. Full launch-chain inspection and SOCKS-only launcher exposure require explicit selection in the same reviewed plan.
+**Historical guided calibration through v0.11.1.** The following proposal and checkpoint rules describe the retired workflow. S207 removed its public commands and first-run prerequisite. Retained workflow rows do not govern ordinary capture.
 
 A guided calibration proposal is a deterministic read-only projection over one resolved stored target, one caller-supplied complete-or-unavailable process-image snapshot, the exact native and product version context, optional route and family overrides, concrete observed protocol candidates, and retained compatibility facts. It recognizes only a valid Steam client declaration, one direct client declaration, or an ordered publisher chain with unique roles from launcher to client. Only a complete snapshot with every required image absent may produce a cold runnable case. A warm case requests operator-owned normal application closure, and ambiguous or unavailable state produces no runnable work. Child-environment routing and IPv4 are conservative defaults. Missing, stale, legacy-incomplete, mismatched, negative, and conflicting exact routing evidence each propose only reachability and defer every protocol candidate. Current unconflicted `proxy-routing=reached-client` evidence permits only protocol candidates without current unconflicted `inspectability=full` evidence. The proposal enumerates no processes, starts nothing, changes no trust, opens no listener, writes no artifact or fact, and does not alter ordinary Deep Capture eligibility.
 
@@ -3319,63 +3316,44 @@ name an external publisher installation. A relative path resolves beneath the
 canonical game install root and cannot escape it. Missing, duplicate, reordered,
 ambiguous, or escaping declarations refuse before effects.
 
-Deep Capture replaces the ordinary Steam protocol effect with an owned cold
-platform plan. Preparation resolves the canonical Steam root and exact
-`steam.exe`, retains the selected application identifier as a separate dispatch,
-and refuses a warm or uncertain same-named process before any bundle, proxy,
-trust, routing, launch, or fact effect. The root alone receives the session
-environment. Title dispatch is withheld until the process identifier returned by
-root creation is observed and bound to the exact path-anchored `platform` stage.
-Dispatch is one-shot. The declared terminal client must bind beneath that owned
-platform ancestry; a matching identity outside it is an escaped client and never
-acquires terminal ownership. Platform start failure, dispatch failure, platform
-exit before client acquisition, escaped ancestry, ambiguity, watcher loss, and
-deadline expiry are distinct non-success outcomes. Capture mode continues to use
-the existing Steam protocol launch unchanged.
+Deep Capture prepares the canonical Steam executable and a separate title dispatch. A cold root must bind to the exact created process before dispatch. For ordinary game scope, the watcher can bind one existing Steam instance verified by path, creation time, account and desktop session. Only a proven final game generation after dispatch can qualify. A warm platform and its game remain running when observation ends, although routed connections can close.
+
+When a cold root cannot be created, an authorized alternate may start one verified game executable only before title dispatch and with no matching game process present. A created root, failed or uncertain dispatch, ambiguous owner or running game forbids that alternate. Escaped ancestry, watcher loss and acquisition timeout remain distinct failures. Passive Capture retains its Steam protocol path.
 
 ### 16.5 Environment Inheritance
 
-Steam sets application identifier variables in the environment of
-processes it starts, and child processes inherit them. This offers an
-independent means of associating a process with a Steam title, without
-reference to process ancestry.
-
-fragcap reads process environment blocks only for processes not bound
-to a stage marked `protected`. Reading another process's environment on
-Windows requires a handle carrying memory-read rights, which section 19
-prohibits against protected clients.
-
-The technique is therefore used opportunistically on launchers and
-platform services, and never on game clients. It is a corroborating
-signal, never the primary mechanism, because section 10 already
-provides reliable ancestry through creation events.
+For ordinary game scope the launcher keeps its native networking. A managed child can receive the explicitly authorized proxy environment when the plan selects launcher inspection. A warm process cannot inherit new environment values retroactively. Process creation events, exact launch receipts and bounded identity queries support attribution. Fragcap does not read target process memory or inspect another process's environment block to establish propagation.
 
 ## 17. Command Line Interface
 
-S207 current command contract: `fragcap deep-capture <SELECTOR> --launch` is the first-run path. `auto` inspection scope resolves to the exact final game. The direct-socket route is selected for ordinary managed sessions, and the platform or publisher launcher receives no Fragcap proxy environment by default. `--inspect-scope launch-chain --launcher-proxy socks-only` is an explicit advanced route. `fragcap calibrate`, `--calibrate`, and embedded calibration phase, protocol, and launch-case controls are retired. The older command examples below document the historical delivery sequence and are superseded by this contract.
+S207 current command contract: `fragcap deep-capture <SELECTOR> --launch` is the first-run path. `auto` inspection scope resolves to the exact final game. The direct-socket route is selected for ordinary managed sessions, and the platform or publisher launcher receives no Fragcap proxy environment by default. `--inspect-scope launch-chain --launcher-proxy socks-only` is an explicit advanced route. `fragcap calibrate`, `--calibrate`, and embedded calibration phase, protocol, and launch-case controls are retired. Current source adds optional `--report-gameplay` after session cleanup. Published v0.11.2 does not include this input.
 
 ### 17.1 Command Surface
 
-One capture verb, grouped under four presentational headings that hide
-nothing. The retired `run`, `tap`, and `watch` are gone with no aliases.
+The current source groups commands under four headings. The retired `run`, `tap` and `watch` have no aliases.
 
 ```text
 Capture:
   fragcap capture       Capture a target's traffic (--target or --process)
-  fragcap replay        Run a capture file back through the pipeline
+  fragcap deep-capture  Launch and inspect a stored target with an authorized plan
+  fragcap replay        Reserved command, not implemented
 
 Targets:
   fragcap targets       Manage capture targets in the local store (local.db)
   fragcap technologies  Detect engines, anti-cheat, and DRM in an install dir
   fragcap steam         Enumerate installed Steam titles
+  fragcap plugins       Manage separately installed local plugins (unreleased)
 
 Environment:
   fragcap doctor        Report environment readiness
+  fragcap ca            Manage the installation certificate authority
   fragcap extcap        Analyzer integration interface
 
 Data:
   fragcap catalog       Maintain the shipped catalog store (catalog.db)
   fragcap schema        Validate JSON artifacts against the master schema
+  fragcap bundle        Inspect, collect, clean or export session evidence
+  fragcap fresh-start   Preview or remove canonical fragcap user data
 ```
 
 A bare `fragcap` with no subcommand lists the registered targets and prints
@@ -3476,10 +3454,12 @@ fragcap deep-capture (<SELECTOR> | --target <SELECTOR> | --id <ID>) --launch [OP
       --no-payload           Write packet metadata without payload bytes
       --authorize-stdin      Read the exact emitted plan identifier from standard input
       --restart-warm         Wait for normal shutdown and prepare a new cold launch
-      --calibrate <PHASE>    Measure compatibility: reachability or tls
-      --calibration-protocol <PROTOCOL>
-                             Exact routing or shipped protocol case to measure
-      --launch-case <CASE>   Declare the launch case being measured
+      --inspect-scope <SCOPE>   auto (default), game, or launch-chain
+      --launcher-proxy <MODE>   native, socks-only, or http-and-socks
+      --direct-route            Select direct routing explicitly
+      --retry-game-scope        Allow one separately authorized game-scope retry
+      --fallback-capture        Allow a packet-only fallback
+      --report-gameplay         Request optional interactive input after cleanup
       --har                  Write HAR when HTTP semantics are observable
       --key-log              Write a proxy-owned analyzer key log
       --proxy-bypass <RULE>  Add an explicit target bypass rule; repeatable
@@ -3504,12 +3484,7 @@ compatibility prerequisites, lifecycle order, observation classification, fact
 selection, cleanup ordering, snapshot authority, and terminal outcome belong to
 the library coordinator and are directly testable without invoking the binary.
 
-The MVP requires `--launch`. The command must own the launch environment so
-scoped proxy configuration can be applied to that session only. It refuses real
-targets whose local compatibility facts do not show scoped proxy routing reaching
-the final client. One complete plan authorization includes any exact current-user
-trust action before mutation. It never silently promotes an unknown launch path
-to system-wide proxy settings.
+`--launch` selects a managed launch and a complete, target-specific plan. The operator reviews the effective scope, exact owner policy, installation CA identity, routing, storage and cleanup before authorizing effects. A target with no previous measurement can run. A missing executable or unsupported launch requires correction before a run. No plan silently changes system proxy settings.
 
 The CLI parser, short usage, and long help all mark `--launch` as required for
 Deep Capture. The option starts the selected target under the session-scoped
@@ -3554,20 +3529,7 @@ permission. Plans and bundles expose the canonical policy and routing-decision
 authority. An intentional bypass is scoped exclusion and advances no proxy
 loss counter; traffic absent from proxy evidence is not invented as observed.
 
-Compatibility calibration is the deliberate evidence-producing path for an unknown stored target:
-
-```text
-fragcap deep-capture <SELECTOR> --launch --inspect-scope game --calibrate reachability --calibration-protocol routing --launch-case steam-protocol-cold
-fragcap deep-capture <SELECTOR> --launch --inspect-scope game --calibrate tls --calibration-protocol https --launch-case steam-protocol-cold
-```
-
-The calibration phase, launch case, and protocol flags form one explicit case and are absent from an ordinary Deep Capture invocation. Reachability accepts only `routing`; TLS requires one concrete protocol from the closed shipped classification set. Real calibration supports an exact owned cold Steam platform client, a cold direct-executable, and an exact cold publisher-chain launch over one explicit IPv4 or IPv6 loopback family. The existing `steam-protocol-cold` compatibility token names the Steam launch case and remains stable, but Deep Capture executes it through the owned root and observe-before-dispatch path. Warm Steam, warm direct executable, warm publisher launcher, a declared-versus-observed case mismatch, an unavailable routing strategy, and any unowned path are refused before bundle, proxy, trust, launch, or fact mutation. The controlled verification target may declare its synthetic direct launch case.
-
-The stable library proposal operation supplies the policy for the bounded guided front door:
-
-```text
-fragcap calibrate ((<SELECTOR> | --target <SELECTOR> | --id <ID>) [--candidate <CANDIDATE_ID>] [--launch-case <CASE>] [--routing-strategy <STRATEGY>] [--proxy-family <FAMILY>] [--inspect-scope <auto|game|launch-chain>] [--retry-game-scope] [--fallback-capture] [--protocol <PROTOCOL>]... | --resume <WORKFLOW_ID>) [OPTIONS]
-```
+**Historical calibration commands and storage.** Through v0.11.1 a separate `calibrate` command and embedded calibration switches measured explicit reachability and TLS cases. The following checkpoint, setup and readiness rules explain legacy history only. They are outside the current operator command tree.
 
 `calibrate` resolves or separately confirms one exact target, obtains complete query-only process image snapshots, reads retained compatibility facts, and consumes the proposal with workflow-bound routing, loopback family, inspection scope, middleware handling, and fallback intent. Child-environment, IPv4, and `auto` remain defaults. Repeatable `--protocol` values use the closed concrete calibration vocabulary and are normalized before the proposal; they request measurement and never constitute evidence. Missing or non-positive exact-scope routing evidence selects reachability first. After every successful case, concrete final-client observations may add bounded candidates, but only a fresh current positive fact for the same scope and handling policy permits progression. Generated Deep Capture handoff commands carry the exact requested scope that owns those facts. The command reopens the store, re-resolves the durable target, snapshots process state, and rebuilds the proposal before every later attempt. Each selected case delegates independently to the existing low-level executor, including a fresh complete plan, separate confirmation, deadlines, visible session trust when required, lifecycle, artifacts, terminal exit, cleanup, and append-only directly observed facts.
 
@@ -3589,11 +3551,11 @@ On a stored selector miss, `calibrate` may discover and register one exact insta
 
 When that exact Steam row has no launch value, `calibrate` labels appinfo's executable as a launch hint. Interactive setup offers a separately confirmed, bounded owned cold launch to observe descendant socket ownership through ETW and IP Helper. A complete unique observation proposes one executable; no evidence, ambiguity, watcher or socket loss, or interruption proposes none. `--client-executable EXE` is a manual declaration fallback whose plan explicitly says it was not observed. `calibration.steam_client_plan` retains its `steam-client-setup-v1` identifier, complete canonical target and discovery authority, proposed executable, selected evidence source, and no-effect authoring boundary. The human prompt asks whether to save that client declaration, without asking the operator to attest to socket ownership. `calibration.steam_client` records the terminal decision, including a failed terminal record before any target re-read, persistence, or post-update verification error returns. Positive confirmation is followed by fresh target and discovery reproduction plus a complete-row conditional store update; declined or stale authority leaves the row untouched. On success, the durable target is re-resolved with one authored client and setup exits. The operator closes the title and Steam normally before a fresh cold reachability workflow. Neither socket observation nor declaration authorizes the later Deep Capture session.
 
-After a bounded read-only inspection proves that no prior session has pending recovery actions, and after read-only target, launch-state, compatibility, bundle, and routing validation, fragcap reads the healthy machine installation CA identity and emits the complete plan in human or structured form. Pending prior recovery refuses with `fragcap doctor --fix` guidance; a new plan never replays older trust, artifact, journal, or owner-registry effects. The version-one plan identifier is `plan-v1:` followed by the lowercase BLAKE3 digest of the canonical plan. Interactive execution accepts one affirmative answer naming that plan on a complete LF-terminated line. Prompt-free and JSON execution require `--authorize-stdin`; the caller must return the exact identifier plus one LF on standard input while the process remains running. Plan or prompt write failure, whitespace, case changes, stale identifiers, extra input, malformed input, incomplete-line EOF, and I/O failure refuse before effects. Stored target authority is revalidated immediately after approval. The facade's final target resolver then independently prepares and compares the fully resolved profile, client executable, platform root, dispatch, and managed launch before endpoint selection, retaining that exact Capture preparation for execution. An authority whose displayed certificate validity has expired also refuses and requires a fresh plan. Only then may fragcap reserve the listener, create or protect bundle artifacts, route or launch the child, or append facts. Reachability refuses HAR and key-log options; both reachability and TLS prove exact installation-root trust and signer use before session effects without adding a session root. TLS requires current same-case final-client routing and binds the exact CA thumbprint and fingerprint into the authorized plan.
+**Current session authorization.** After a bounded read-only inspection proves that no prior session has pending recovery actions, and after read-only target, launch-state, compatibility, bundle, and routing validation, fragcap reads the healthy machine installation CA identity and emits the complete plan in human or structured form. Pending prior recovery refuses with `fragcap doctor --fix` guidance; a new plan never replays older trust, artifact, journal, or owner-registry effects. The version-one plan identifier is `plan-v1:` followed by the lowercase BLAKE3 digest of the canonical plan. Interactive execution accepts one affirmative answer naming that plan on a complete LF-terminated line. Prompt-free and JSON execution require `--authorize-stdin`; the caller must return the exact identifier plus one LF on standard input while the process remains running. Plan or prompt write failure, whitespace, case changes, stale identifiers, extra input, malformed input, incomplete-line EOF, and I/O failure refuse before effects. Stored target authority is revalidated immediately after approval. The facade's final target resolver then independently prepares and compares the fully resolved profile, client executable, platform root, dispatch, and managed launch before endpoint selection, retaining that exact Capture preparation for execution. An authority whose displayed certificate validity has expired also refuses and requires a fresh plan. Only then may fragcap reserve the listener, create or protect bundle artifacts, route or launch the child, or append facts. The authorized plan identifies the installation CA. Session preparation verifies its health and signer without installing a session root.
 
 S186 makes read-only installation health a public-resource verdict: an ordinary account can verify the public identity, cutover receipt, validity, and exact `LocalMachine/Root` certificate while the protected signer remains intentionally inaccessible. A denied private metadata probe reports signing as unverified, not installation damage or a repair action. A confirmed missing or malformed signer remains a distinct failure when observable. Elevated Deep Capture still reloads the signer and proves exact trust and signing before any session effect.
 
-Each phase has finite launch, observation, route-owner release, proxy-shutdown, and cleanup deadlines. An explicit `--wait` or `--duration` becomes the effective launch or observation bound without truncation when within the published five-minute launch and ten-minute observation ceilings; values outside those ceilings refuse before effects. Route-owner release has a separate finite bound. The authorization plan binds requested and effective values at exact millisecond precision, the bundle reports its operational deadlines, proxy shutdown and cleanup enforce their displayed bounds, and no advertised deadline is merely descriptive. Structured events include one `deep_capture.authorization_plan` before input, one `deep_capture.authorization` terminal decision for the same identifier, and `deep_capture.calibration_phase` for transitions and the terminal phase outcome. Existing proxy, trust, launch, application, bundle, cleanup, and completion events remain authoritative for their resources. Outcomes distinguish reached client, launcher only, escaped tree, proxy not reached, no relevant traffic, inconclusive, local CA accepted, explicitly observed certificate pinning, unknown trust, metadata only, unsupported protocol, interruption, and failure. Silence alone never proves a negative routing or pinning fact. Local CA acceptance additionally requires a full HTTPS observation correlated to the final client; launcher traffic cannot establish the selected target's trust behavior.
+Each phase has finite launch, observation, route-owner release, proxy-shutdown, and cleanup deadlines. An explicit `--wait` or `--duration` becomes the effective launch or observation bound without truncation when within the published five-minute launch and ten-minute observation ceilings; values outside those ceilings refuse before effects. Route-owner release has a separate finite bound. The authorization plan binds requested and effective values at exact millisecond precision, the bundle reports its operational deadlines, proxy shutdown and cleanup enforce their displayed bounds, and no advertised deadline is merely descriptive. The CLI emits `deep_capture.authorization_plan` before input and `deep_capture.authorization` for the same identifier. Session, route, application, fact, cleanup and completion events remain separate. Silence alone cannot establish a negative routing or pinning result. Launcher activity cannot establish the game's trust behavior.
 
 Observation duration governs ordinary Capture execution. Capture stop, proxy stop and terminal proxy observation drain consume the one displayed shutdown ceiling from a shared shutdown origin. The drain returns explicit complete or incomplete structured authority and retains any partial evidence. Complete cached terminal evidence remains complete even when collection occurs after the earlier Capture duration; incomplete, failed or over-budget terminal work remains a distinct failure. No hidden grace period or restarted shutdown budget is permitted.
 
@@ -3622,31 +3584,9 @@ route-capable processes exit, watcher closure drains the final queued events and
 requires a fresh complete descendant check before claiming release. A live late
 descendant, watcher loss, or missing ownership evidence leaves cleanup partial.
 
-The supported real-target managed paths are an exact owned Steam launch from a
-cold Steam state, a cold direct-executable launch, and an exact cold publisher chain
-whose current facts prove routing reaches its terminal client. A publisher chain
-is prepared from ordered stored roles through the same Capture path, starts only
-the root launcher, and binds each declared descendant by an anchored,
-case-insensitive canonical executable path plus creation-time ancestry. One
-process may bind each declared role in that publisher session. A competing
-match ends with explicit ambiguity and cannot become terminal ownership.
-Generated profile stages use descendant-first matching precedence, while the
-prepared launch plan retains stored root-to-client order, so roles may reuse an
-executable. The publisher session's acquisition deadline stays active after the
-launcher appears until the exact terminal client binds; an omitted
-publisher-chain `--wait` uses a finite two-minute default. Ordinary profiles
-retain multi-process roles and watching-only acquisition timeout behavior.
-Explicitly stored absolute stages may name an external publisher installation;
-relative stages remain confined beneath the selected game's install root. A
-running Steam process cannot
-inherit environment changes made in fragcap, so a warm Steam protocol launch is
-refused even when older facts exist for that case. A warm direct target is also
-refused because fragcap cannot retroactively change its environment. Deep Capture
-resolves and retains the effective target launch authority during authorization
-preparation, reads the installation CA identity for exact review, and starts
-no proxy, listener, Capture, bundle, or trust effect. For a direct launch, it adds the selected loopback proxy variables to that
-exact child configuration. The run consumes the prepared path, working directory,
-arguments, and environment rather than resolving them again afterward.
+The managed paths include direct executable, Steam and ordered publisher launches. Validate the canonical paths, arguments, working directory and effective launch authority before effects. For a publisher chain start the root launcher and bind each declared descendant by canonical path and creation-time ancestry. Competing identities are ambiguous. Retain descendant-first matching precedence and root-to-client launch order for reused executables. Relative stages remain confined beneath the install root. Explicitly stored absolute stages may identify an external publisher installation.
+
+Keep the acquisition deadline active until the exact terminal game binds, even when the launcher has appeared. Use the multistage defaults above. Steam dispatch and the pre-dispatch alternate follow section 16. A previous success never establishes the current owner.
 
 A running publisher launcher remains warm even when its game client is absent,
 because child-scoped routing cannot be applied retroactively. Existing launcher,
@@ -3654,21 +3594,7 @@ intermediate, or client images therefore refuse the cold path. Same-named
 unrelated processes produce a conservative refusal, and escaped, ambiguous,
 missing, failed, or timed-out descendants never acquire terminal-client identity.
 
-For the owned Steam path, Deep Capture prepares the canonical platform root and
-the application dispatch before effects. It starts only that root with the
-child-scoped route, observes the exact created process as `platform`, and then
-issues the retained application dispatch once. The client becomes terminal only
-when its declared identity binds beneath the owned platform ancestry. Routing
-reachability and platform-to-client propagation remain separate compatibility
-facts: platform traffic cannot confirm final-client routing, and final-client
-propagation is confirmed only by a proxy observation attributed to that owned
-terminal client. Silence, loss, or incomplete ancestry remains inconclusive.
-
-The no-handle startup snapshot exposes executable image names, not full paths.
-When any process already has the selected direct client's image name, preflight
-therefore refuses because it cannot prove cold ownership. It does not claim that
-the same-named process is the selected target. Exact path disambiguation would
-require the target-process handle the project deliberately does not open.
+Platform and launcher traffic cannot establish final-client routing or inspection. A same-name direct-client startup snapshot alone cannot establish the selected executable or prove it is absent. The cold direct path refuses when ownership cannot be established. The verified warm Steam case is distinct.
 
 `--restart-warm` adds an explicit ordinary Deep Capture preflight workflow for
 warm direct, Steam, and publisher observations. It does not claim the same-named
@@ -3689,9 +3615,7 @@ resolution and cold launch preparation. The selector must resolve to the same
 stored target and the observed result must be the corresponding supported cold
 case. fragcap then presents one newly prepared complete session plan and requires
 its interactive authorization before bundle, proxy, trust, routing, launch, or compatibility effects. The ordinary managed
-session and cleanup authorities own every later result. The option conflicts
-with compatibility calibration and the controlled target; #317 retains
-calibration expansion.
+session and cleanup authorities own every later result.
 
 S104 removes the backend selector and makes the library-owned native proxy the
 sole production path. Continuous verification launches a controlled child process
@@ -3704,15 +3628,7 @@ The controlled packet artifact is synthetic test truth because continuous
 integration has no capture driver; real sessions reuse the ordinary Capture
 pipeline and its packet-side flow registry.
 
-A successfully verified Steam client write reports `setup-complete` in the
-human and structured final calibration verdict, with the durable target
-identifier and a PowerShell-quoted `calibrate --id` continuation against the
-same effective local store. This result creates no workflow or compatibility
-fact and does not claim routing or protocol reachability. Declined, stale,
-failed, and unverified writes retain their existing non-success outcomes. For
-structured authorization in PowerShell, redirected standard input must send
-the exact emitted plan identifier followed by one LF (`[char]10`); CRLF is
-not silently normalized into a valid authorization.
+For structured authorization in PowerShell, redirected standard input must supply the exact emitted plan identifier followed by one LF (`[char]10`). CRLF is not silently normalized into valid authorization.
 
 S182 computes the real Capture adapter's duration from the observation budget
 remaining immediately before Capture starts and reserves a finite return
@@ -3733,9 +3649,9 @@ S187 supersedes the S184 duration ceilings for new sessions. Explicit calibratio
 #### 17.2.2 Embedded Workflow Help
 
 The root long-help page and the long-help pages for Doctor, target discovery and
-registration, calibration, Deep Capture, and bundle cleanup and export form one
+registration, Deep Capture, and bundle cleanup and export form one
 complete first-session journey. They lead from `fragcap doctor` through target
-discovery, stored-target inspection or registration, exact-case calibration,
+discovery, stored-target inspection or registration,
 and `fragcap deep-capture <target> --launch`. Steam and direct or publisher
 examples use complete commands whose argument vectors are parsed by the CLI's
 own command tree in tests.
@@ -3747,14 +3663,9 @@ is not universal, and certificate pinning is not bypassed. It also identifies
 HAR, TLS key logs, client identities, and retained plaintext as sensitive where
 their commands are introduced. Short help stays concise.
 
-Examples that an operator should copy as one command remain on one display
-line at 80 columns, including output-recipient selection. Calibration help
-shows a PowerShell standard-input expression that supplies the exact emitted
-plan identifier plus LF without making a CRLF prompt look acceptable.
+Copyable examples, including output-recipient selection, fit on one display line at 80 columns. Structured authorization uses the exact emitted plan identifier plus LF.
 
-Every post-parse pre-session refusal in the closed environment, target, launch,
-process, compatibility, recovery, bundle, authorization, and calibration
-inventory gives a human operator one bounded `Next command`. Destructive bundle
+Every post-parse pre-session refusal in the closed environment, target, launch, process, compatibility, recovery, bundle and authorization inventory gives a human operator one bounded `Next command`. Destructive bundle
 cleanup reports its exact confirmed retry before execution and retains the
 manifest, cleanup journal, resources journal, and session-owner record for
 Doctor recovery after failure. Structured event and JSON error contracts do not
@@ -3778,8 +3689,11 @@ fragcap capture --process unknown.exe --wait 5m --mode ring --ring 10m \
 fragcap capture --target div2 --mode stream --roles client --sink pipe:fragcap
 
 # Register an installed Steam title as a target, then capture it
-fragcap targets add --steam 306130 --db local.db
+fragcap targets add --steam 306130
 fragcap capture --target eso --duration 5m --out capture.fcapng
+
+# Inspect a stored game with its declared launch and the default game scope
+fragcap deep-capture sample-target --launch
 ```
 
 ### 17.4 Exit Codes
@@ -3830,7 +3744,7 @@ depends on it.
 
 S179 current source closes #488 at the command-result boundary. With `--json`, non-capture commands emit typed newline-delimited results on standard output. Targets report stable identity and selection status; catalog import and seed report observed counts and skipped-tier reasons; technologies report findings and incomplete coverage. `schema validate` emits one `schema.diagnostic` record per defect with code, JSON pointer path, message, and nullable line and column, followed by `schema.summary` with validity and count. A malformed JSON source carries the parser's observed position; structural defects have null positions. Invalid validation keeps usage exit 2. Doctor keeps its existing per-check JSON records.
 
-Commands whose output is itself the artifact keep that grammar under `--json`: target and catalog export, schema print, build identity, and extcap analyzer declarations do not receive a result envelope. Capture, Deep Capture, and calibration keep lifecycle events on standard error, isolated from capture sinks. An unsupported interactive combination is refused before effects with usage exit 2; `doctor --fix --json` remains refused, and an interactive `targets add --exe --json` requires an explicit socket-holder answer. JSON errors and warnings use structured standard-error diagnostics.
+Commands whose output is itself the artifact keep that grammar under `--json`: target and catalog export, schema print, build identity, and extcap analyzer declarations do not receive a result envelope. Capture and Deep Capture keep lifecycle events on standard error, isolated from capture sinks. An unsupported interactive combination is refused before effects with usage exit 2; `doctor --fix --json` remains refused, and an interactive `targets add --exe --json` requires an explicit socket-holder answer. JSON errors and warnings use structured standard-error diagnostics.
 
 ### 17.6 Output Conventions
 
@@ -4125,13 +4039,13 @@ and the child is not opened for inspection after creation. A process-creation
 failure after proxy or trust acquisition produces a non-complete session and
 bounded cleanup attempts for every acquired resource.
 
-Compatibility calibration is subject to the same gate. Its target, phase, launch case, bounded effects, possible fact writes, and cleanup obligations are displayed before confirmation. Reachability performs no trust mutation, TLS requires prior same-case final-client routing, and neither phase publishes local evidence or changes system proxy settings.
+The review covers the exact game, any additional launch roles, destination rules, bounded effects, possible fact writes and cleanup obligations. Ordinary Deep Capture needs no previous positive measurement. No session publishes local evidence or changes system proxy settings.
 
 ### 19.5 Privilege Handling
 
 Published v0.10.6/S170 separates the elevated producer from the intended retained-output recipient and used a linked-token acquisition path. The S173 correction published in v0.10.7 retains an already ordinary token or obtains the exact desktop shell's genuine ordinary token for same-account elevation. GetShellWindow and its window owner select the shell without process scanning; the only process handle requests literal PROCESS_QUERY_LIMITED_INFORMATION and the source token requests TOKEN_QUERY | TOKEN_DUPLICATE. Exact producer/WTS account and session association, ordinary elevation/integrity, token duplication and a fresh shell identity check precede effects. The source handles close after retaining only the ordinary token. Identification-only linked tokens cannot be promoted into impersonation authority, and acquisition failures name their stage with the original platform error. This is a recorded exception to the historical blanket no-process-handle implementation choice, with a narrow mechanical lint allowance; P-1's target memory and instrumentation prohibitions remain absolute.
 
-Same-account elevated deep-capture and calibrate require no self-SID flag, explicit destination or second terminal. Genuinely different-account output retains explicit --output-recipient with --bundle and a finite authenticated ordinary helper through bundle access-authorize. Its request binds recipient and destination, refuses elevated/mismatched helpers, and expires after sixty seconds. Recipient and destination remain in the approved plan and are revalidated before effects.
+Same-account elevated Deep Capture requires no self-SID flag, explicit destination or second terminal. Genuinely different-account output retains explicit --output-recipient with --bundle and a finite authenticated ordinary helper through bundle access-authorize. Its request binds recipient and destination, refuses elevated/mismatched helpers, and expires after sixty seconds. Recipient and destination remain in the approved plan and are revalidated before effects.
 
 Filesystem verification impersonates only the retained recipient context on dedicated synchronous threads and checks restoration before those threads end. This does not drop the producer's privilege, read target process memory, change a target's token or discover an arbitrary desktop account. Library-controlled restricted equivalents remain explicitly labeled test evidence rather than production desktop identity proof.
 
@@ -4544,7 +4458,7 @@ rather than a repository subpath.
 /docs/contributing       Development setup, standards, workflow
 ```
 
-Getting started follows the actual first-run sequence: install digest-verified published bytes and separate driver prerequisites, observe readiness, resolve a target, record passive Capture, and open packet truth. The optional continuation uses guided calibration with separate registration/setup/session authorizations, resumable operator pauses, fresh exact-case applicability and a complete Deep Capture plan. Documentation distinguishes prepared candidate from published baseline.
+Getting started covers digest-verified published bytes, separate driver prerequisites, readiness, target selection and passive Capture. The optional Deep Capture continuation checks one stored target and reviews the plan for one game-scoped launch. Current source additions are labeled separately from the published baseline.
 
 Getting started also sets three expectations that users otherwise form
 incorrectly and spend time disproving. Each comes from a measured
@@ -4914,19 +4828,19 @@ Installed-product behavior is observed after release. A defect found there
 returns as a GitHub issue with its observed evidence. S189 adds no separate
 pre-release live-run requirement for the S188 basename-path correction.
 
-Compatibility calibration adds a controlled target path to Tier 1. The target reports its own inherited proxy variables, sends synthetic loopback traffic, and can drive routing, TLS, partial-evidence, and cleanup outcomes through the production bundle and fact-store paths. This proves orchestration and contract behavior without a game account, capture driver, remote service, or real trust-store mutation. It does not prove how a real Steam or publisher launch behaves; that remains a private Tier 3 manual measurement whose public summary must be scrubbed.
+Tier 1 includes a controlled Deep Capture target. The target reports its own inherited proxy variables, sends synthetic loopback traffic, and can drive routing, TLS, partial-evidence, and cleanup outcomes through the production bundle and fact-store paths. This proves orchestration and contract behavior without a game account, capture driver, remote service, or real trust-store mutation. It does not prove how a real Steam or publisher launch behaves; that remains a private Tier 3 manual measurement whose public summary must be scrubbed.
 
 Published-package replay is a disposable hosted Windows evidence tier over immutable user-downloadable bytes rather than a locally rebuilt candidate. The workflow verifies all six v0.11.2 file sizes and digests before effects, then reuses package certification to run distinct portable and installed controlled native smoke under exact-program firewall containment. Report schema 4 preserves executable identity, exact ordered structured native proxy-start and same-session terminal reached-client evidence, distinct session identity digests across surfaces, zero unexpected process or non-loopback observations, bounded socket diagnostics and cleanup reconciliation for each surface. Rust validates the bounded event sequence, owns the predicate codes and projects the closed session summary before the PowerShell orchestrator builds the report. Socket polling remains negative evidence when it observes a violation but is not positive authority, because absence from a bounded polling snapshot does not establish absence from the execution. This is reproducible implementation-authored evidence, not independent whole-product acceptance. The immutable candidate includes the complete correction lineage through S211; independent whole-product review remains unperformed.
 
 S207 changes candidate package certification to exercise ordinary Deep Capture instead of invoking retired public calibration controls. The current smoke reader requires one authorized exact-game capture plan, native loopback proxy start, controlled managed launch, proxied application observation, and complete terminal cleanup within one session. Its session-evidence schema is version 3; historical calibration summaries under version 2 remain readable. The installed slow test retains a 50-second launcher handoff and measures a full two-minute observation after final-client acquisition. The package report remains schema 4, with the same exact-byte and installer lifecycle authority.
 
-Guided calibration tests additionally freeze repeatable candidate normalization, content-derived candidate identity, evidence-order independence, explicit ambiguous target, Steam metadata, and stored non-Steam client selection, duplicate and stale refusal, reachability-first ordering, deterministic multi-session execution, separate plan responses, exact case non-repetition across processes, the closed fourteen-attempt bound, distinct bundle destinations, final-client candidate eligibility, launcher and unknown exclusion, strongest same-session inspectability selection, exact fact reassessment before progression, every stop boundary, warm preservation, structured attempt and coverage fields, and parseable durable continuation commands. Store tests cover migrations through version 13, checkpoint and exact-case intent round trip, closed vocabulary and canonical-set refusal, bounded exact attempt history, target cascade, revision races, complete-row stored-client selection, and unsupported record versions. Controlled command tests cover fresh identity, second-process resume, current-fact suppression, completed no-effect resume, in-flight interruption, target drift, every explicit pause including update and anti-cheat, durable bundle ordinals, distinct fresh plans, IPv6 propagation, unsupported routing, launch assertion mismatch, inferred direct, Steam, and publisher cases, and complete plan visibility. Controlled reachability and TLS runs must prove that a requested protocol remains distinct from observed traffic and from the current exact fact that alone suppresses future work.
+Historical guided calibration coverage through v0.11.1 used the following checks. Guided calibration tests additionally freeze repeatable candidate normalization, content-derived candidate identity, evidence-order independence, explicit ambiguous target, Steam metadata, and stored non-Steam client selection, duplicate and stale refusal, reachability-first ordering, deterministic multi-session execution, separate plan responses, exact case non-repetition across processes, the closed fourteen-attempt bound, distinct bundle destinations, final-client candidate eligibility, launcher and unknown exclusion, strongest same-session inspectability selection, exact fact reassessment before progression, every stop boundary, warm preservation, structured attempt and coverage fields, and parseable durable continuation commands. Store tests cover migrations through version 13, checkpoint and exact-case intent round trip, closed vocabulary and canonical-set refusal, bounded exact attempt history, target cascade, revision races, complete-row stored-client selection, and unsupported record versions. Controlled command tests cover fresh identity, second-process resume, current-fact suppression, completed no-effect resume, in-flight interruption, target drift, every explicit pause including update and anti-cheat, durable bundle ordinals, distinct fresh plans, IPv6 propagation, unsupported routing, launch assertion mismatch, inferred direct, Steam, and publisher cases, and complete plan visibility. Controlled reachability and TLS runs must prove that a requested protocol remains distinct from observed traffic and from the current exact fact that alone suppresses future work.
 
 The former issue #380 guided-calibration registry was retired by S207 with its command and workflow. Historical S147 acceptance remains recorded in its slice; the current game-first path is verified by S207 route, scope, fact, and proxy tests. Neither controlled suite proves compatibility with a real game or independent whole-product review.
 
-The controlled Steam setup-to-fresh-calibration regression uses a finite seven-second launch allowance, matching adjacent controlled calibration cases, and retains a one-second observation duration. This allowance belongs only to the end-to-end test adapter so hosted runner scheduling does not decide the result. Production defaults and an operator's explicit shorter launch deadline remain unchanged, and the existing exact deadline tests continue to require that shorter value.
+Before S207, the following timing check applied to the retired setup workflow. The controlled Steam setup-to-fresh-calibration regression uses a finite seven-second launch allowance, matching adjacent controlled calibration cases, and retains a one-second observation duration. This allowance belongs only to the end-to-end test adapter so hosted runner scheduling does not decide the result. Production defaults and an operator's explicit shorter launch deadline remain unchanged, and the existing exact deadline tests continue to require that shorter value.
 
-Embedded workflow-help tests render every audited root, Doctor, targets, calibration, Deep Capture, and bundle page from the production Clap tree. They verify command order, ordinary-before-advanced grouping, security language, concise short help, semantic preservation at 40, 60, and 80 columns, and parseability of every registered command example. Refusal and cleanup tests exercise only controlled argument, store, and adapter boundaries. They do not launch a game, open a listener, mutate trust, or retain sensitive traffic.
+Embedded workflow-help tests render every audited root, Doctor, targets, Deep Capture, and bundle page from the production Clap tree. They verify command order, ordinary-before-advanced grouping, security language, concise short help, semantic preservation at 40, 60, and 80 columns, and parseability of every registered command example. Refusal and cleanup tests exercise only controlled argument, store, and adapter boundaries. They do not launch a game, open a listener, mutate trust, or retain sensitive traffic.
 
 Guided proposal policy is fully Tier 1 testable because resolved target declarations, process-image snapshots, exact version contexts, protocol candidates, and compatibility facts are values. Controlled permutations cover every supported topology and readiness branch, every S121 case dimension, all six retest reasons, reachability-first deferral, positive suppression, duplicate and reordered input stability, conservative defaults, and zero-step limitations without process enumeration or any external effect.
 
@@ -5129,6 +5043,15 @@ consumer is visible while the capture is running rather than discovered
 in the final drop count.
 
 ### 26.3 Diagnostics
+
+S221 adds [Capture outcomes](glossary/capture-and-networking.md#capture-outcomes) to the human terminal report. The corresponding `outcomes` object in `deep_capture.complete`, `manifest.json` and `compatibility.json` uses `schema_version` 1. Validate the object when present. Older bundles may omit it. The object does not change the outer manifest version or the meaning of stored compatibility facts.
+
+- `dispatch` and `acquisition` distinguish a launch request from a verified final game instance.
+- `route_identity`, `route` and `transfer` separate policy, selection or refusal, operator exclusion and verified direct client transfer. Transfer does not recreate a missing passive packet.
+- `client_tls`, `upstream_tls`, `ca_acceptance` and `inspection` preserve independent evidence. Count each negotiated TLS leg or established QUIC half separately. A successful client-facing handshake under the session authority shows acceptance on that connection, including for non-HTTP traffic. A handshake alone cannot prove an exchange. `connections` counts distinct eligible proxy connections and distinct IDs per evidence class. Classes may overlap. Mixed observations preserve failures. A launcher exchange cannot qualify the final game.
+- `correlation`, `application_evidence` and `route_evidence` retain separate coverage results. Missing, late, mismatched or partial evidence cannot acquire a stronger result from successful cleanup.
+- `gameplay` defaults to unknown. Only explicit session-bound input supplies `observed` or `not-observed`. Interactive `--report-gameplay` requests one optional answer after resource cleanup and conflicts with `--authorize-stdin`. Empty or unavailable input leaves the result unknown.
+- `cleanup` reports resource release independently of dispatch, inspection, gameplay and artifact finalization. Consult the exact cleanup journal for obligations.
 
 S203 records selected direct TCP and supported UDP route stages in a bounded, protected `route.jsonl` stream. Each selected flow has a session-local identity, source sequence and timestamp, first-packet clock uncertainty, proxy attempt, synthetic response generation and send outcome, client response or datagram evidence, directional transfer counts, and terminal reason. TCP reachability requires an observed client acknowledgment covering successfully injected returned payload, in addition to two-way transfer; a handshake acknowledgment or bytes queued in the local bridge cannot establish it. The UDP proxy connection stage names the SOCKS5 control connection, while a separate private event names the relay tuple. Queue loss and crash prefixes remain explicit. The stream is sensitive bundle content and is omitted from ordinary share copies. A successful upstream proxy connection or WinDivert send is not proof of a client-visible exchange.
 
@@ -5947,10 +5870,10 @@ The protocol and launch matrix is normative:
 | Generic UDP | Bounded exact routed datagrams with direction, sequence, endpoints, timing, retention outcomes, and no inferred semantics; unrouted traffic remains packet-only | S117, #313 |
 | QUIC and HTTP/3 | Scoped TLS 1.3 termination and independently verified upstream pairing with bounded ALPN-selected HTTP/3 evidence; 0-RTT, active migration, and unknown ALPN refused | S118, #314 |
 | IPv6 | Exact family-selected loopback planning and routing, scoped literal handling, mapped-address canonical identity, one-winner dual-stack TCP selection, supported transport evidence, correlation, and separate Doctor readiness | S119, #315 |
-| Cold direct executable | Shipped managed path | Native routing strategy #306 and calibration #317 |
-| Exact cold Steam platform client | Shipped when local facts prove reachability and the created platform root is observed before title dispatch | S112, #308 and calibration #317 |
-| Exact cold publisher launcher chain | Shipped when stored roles and current local facts prove final-client routing | S111, #307 |
-| Warm client | Explicit bounded operator-owned close-and-retry, otherwise refused | S113, #309 |
+| Cold direct executable | Managed exact game, no prior fact required | S207 |
+| Steam platform client | Bind an exact created or verified running platform before one dispatch. A cold creation failure may qualify for the authorized direct alternate. | S209 |
+| Exact cold publisher launcher chain | Bind declared stages through the terminal client. A launcher alone cannot qualify. | S111, S207 |
+| Existing client requiring cold start | Explicit bounded operator-owned close and fresh preparation | S113 |
 | Target process hooks, memory reads, in-place game-file edits, memory-derived key extraction, pinning bypass, silent global proxying | Permanently refused | Constitution P-1, no implementation issue |
 | Official signed direct-route component | Packaged by S199; S200 adds the feature-gated library route and authenticated native bridge; S201 adds an explicit public composite environment/direct route, exact route-identity facts, and the operator journey | #577 through #579, #581 through #584, #587 |
 

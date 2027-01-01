@@ -22,12 +22,10 @@ recommendation provenance. These additive fields describe the authorized
 session decision. They do not convert a relay, listener acceptance, packet-only
 fallback, or incomplete owner correlation into positive game inspection.
 
-Target-store version 14 adds exact scope dimensions to compatibility facts and
-calibration workflows. Existing facts retain absent scope dimensions and are
-therefore historical but inapplicable to new exact cases. Existing workflows
-migrate to launch-chain inspection with retry and fallback authority disabled.
-The game-scope successor checkpoint is monotonic so a resumed workflow cannot
-silently return to its predecessor scope.
+Current source (S221) adds optional `outcomes` version 1 to manifest version 2. The same session summary appears in `compatibility.json` and `deep_capture.complete`. Read dispatch, acquisition, route, direct transfer, TLS, inspection, correlation, gameplay and cleanup independently. A legacy bundle may lack the summary. An absent summary supplies no evidence. See [Capture outcomes](../../site/content/docs/reference/output-formats.mdx#capture-outcomes).
+
+Target-store schema versions are separate. Version 14 added scope dimensions to facts and historical calibration checkpoints. S207 retired public calibration and widened route identity in version 16. S209 added bounded attempt history in version 17. Old rows stay readable and never gate an ordinary first capture.
+
 Emit the embedded target schema with `fragcap schema print`, and validate target documents with `fragcap schema validate <file>`. These commands do not select the manifest or application contract. Native manifest specimens are validated by the same `ManifestDocument` reader used for bundles through the `published_examples_match_the_versioned_reader` workspace test. Application streams and HAR projections use dedicated product readers and projection checks, not target schema validation.
 
 The schema governs every machine-readable targeting and attribution artifact.

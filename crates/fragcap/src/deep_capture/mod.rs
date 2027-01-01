@@ -41,6 +41,7 @@ mod lifecycle;
 mod manifest;
 mod model;
 mod native;
+mod outcomes;
 mod policy;
 mod process;
 mod proposal;
@@ -79,6 +80,7 @@ pub use native::{
     NativeProxyAdapter, NativeProxyLimits, PreparedNativeAuthority, TrustController, TrustError,
     TrustMutation, TrustState, CURRENT_USER_ROOT, LOCAL_MACHINE_ROOT,
 };
+pub use outcomes::*;
 pub use policy::{
     calibration_outcome, calibration_outcome_reason, compatibility_fact_candidates,
     compatibility_fact_candidates_in_windows, compatibility_owner_role,

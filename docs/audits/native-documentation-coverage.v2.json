@@ -323,6 +323,16 @@
           "path": "crates/fragcap-cli/tests/cli_reference.rs",
           "function": "current_command_corpus_owns_readme_and_every_current_site_page",
           "features": []
+        },
+        {
+          "path": "crates/fragcap-cli/tests/cli_reference.rs",
+          "function": "first_run_guide_launches_once_with_the_ordinary_game_defaults",
+          "features": []
+        },
+        {
+          "path": "crates/fragcap-cli/tests/cli_reference.rs",
+          "function": "library_reference_tracks_the_curated_api",
+          "features": []
         }
       ]
     },

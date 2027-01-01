@@ -525,6 +525,7 @@ pub enum Event {
         bundle_verification_reason: Option<String>,
         status: String,
         cleanup_status: String,
+        outcomes: serde_json::Value,
         requested_launch_duration_ms: Option<u64>,
         launch_duration_ms: u64,
         requested_observation_duration_ms: Option<u64>,
@@ -1902,6 +1903,7 @@ impl Event {
                 bundle_verification_reason,
                 status,
                 cleanup_status,
+                outcomes,
                 requested_launch_duration_ms,
                 launch_duration_ms,
                 requested_observation_duration_ms,
@@ -1935,6 +1937,8 @@ impl Event {
                 write_json_string(status, &mut line);
                 line.push_str(",\"cleanup_status\":");
                 write_json_string(cleanup_status, &mut line);
+                line.push_str(",\"outcomes\":");
+                line.push_str(&outcomes.to_string());
                 line.push_str(",\"requested_launch_duration_ms\":");
                 line.push_str(&serde_json::to_string(requested_launch_duration_ms).unwrap());
                 line.push_str(",\"launch_duration_ms\":");

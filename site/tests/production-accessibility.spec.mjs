@@ -300,14 +300,11 @@ test.describe('production accessibility contract', () => {
   });
 
   test('current native guidance internal links resolve to exported pages and anchors', async ({ page }) => {
-    const currentRoutes = [
-      '/docs', '/docs/architecture', '/docs/getting-started', '/docs/contributing',
-      '/docs/reference/cli', '/docs/reference/deep-capture-compatibility',
-      '/docs/reference/output-formats', '/docs/reference/library-api',
-      '/docs/reference/native-documentation',
-      '/docs/guides/doctor-and-troubleshooting', '/docs/guides/security-and-privacy',
-      '/docs/guides/packaging-and-migration',
-    ];
+    const currentRoutes = expectedPublicRoutes().filter(
+      (route) => route.startsWith('/docs') && !/^\/docs\/(changelog|glossary)(\/|$)/.test(route),
+    );
+    expect(currentRoutes).toContain('/docs/guides/capture-modes');
+    expect(currentRoutes).toContain('/docs/reference/target-schema');
     const links = new Set();
     for (const route of currentRoutes) {
       await page.goto(route);

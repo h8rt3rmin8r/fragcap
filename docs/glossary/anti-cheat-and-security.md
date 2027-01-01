@@ -140,16 +140,10 @@ A certificate authority created or managed for Deep Capture so the local
 inspection proxy can present certificates to a selected target during authorized
 TLS inspection.
 
-It is local because it belongs to the operator's machine and fragcap session
-model, not to a public trust hierarchy. It is a development certificate
-authority because it exists for inspection in a controlled development or
-research workflow.
+The machine installation CA belongs to the operator's Windows installation. The MSI or an explicit elevated `fragcap ca install` provisions it. Sessions verify the exact CA identity and use its signer for client-facing TLS.
 
 {: .matters }
-> Trusting a local development certificate authority is a security-relevant
-> machine change. Deep Capture must make that change explicit, log it, and
-> provide cleanup through `doctor`; silent trust changes are outside the
-> constitution.
+> Installation changes machine trust for all users. Review `fragcap ca status` before use. Session cleanup preserves the CA. Removing that exact root and signer is a separate action under `fragcap ca remove`.
 
 **See also:** [Deep Capture](capture-and-networking.md#deep-capture),
 [Local inspection proxy](capture-and-networking.md#local-inspection-proxy),

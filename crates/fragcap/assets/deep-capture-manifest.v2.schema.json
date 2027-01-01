@@ -15,6 +15,45 @@
       "properties": {"name": {"const": "fragcap"}, "version": {"type": "string", "minLength": 1}}
     },
     "session_id": {"type": "string", "minLength": 1},
+    "outcomes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version", "dispatch", "acquisition", "route_identity", "route", "transfer",
+        "client_tls", "upstream_tls", "ca_acceptance", "inspection", "correlation", "gameplay",
+        "cleanup", "application_evidence", "route_evidence", "connections"
+      ],
+      "properties": {
+        "schema_version": {"const": 1},
+        "dispatch": {"enum": ["unknown", "not-applicable", "not-attempted", "withheld", "failed", "issued"]},
+        "acquisition": {"enum": ["unknown", "not-acquired", "acquired"]},
+        "route_identity": {"enum": ["unknown", "child-environment-v1", "child-environment+direct-socket-v1", "direct-socket-v1", "socks-only+direct-socket-v1"]},
+        "route": {"enum": ["unknown", "selected", "refused", "excluded", "mixed"]},
+        "transfer": {"enum": ["unknown", "verified"]},
+        "client_tls": {"enum": ["unknown", "negotiated", "refused", "mixed"]},
+        "upstream_tls": {"enum": ["unknown", "negotiated", "refused", "mixed"]},
+        "ca_acceptance": {"enum": ["unknown", "accepted", "refused", "mixed"]},
+        "inspection": {"enum": ["unknown", "inspected", "decrypted-unknown", "opaque", "refused", "mixed"]},
+        "correlation": {"enum": ["unknown", "partial", "complete"]},
+        "gameplay": {"enum": ["unknown", "observed", "not-observed"]},
+        "cleanup": {"enum": ["unknown", "not-needed", "succeeded", "failed", "partial"]},
+        "application_evidence": {"enum": ["unknown", "partial", "complete"]},
+        "route_evidence": {"enum": ["unknown", "partial", "complete"]},
+        "connections": {
+          "type": "object",
+          "description": "Distinct eligible proxy connections per observation class. A connection can appear in more than one class.",
+          "additionalProperties": false,
+          "required": ["eligible", "inspected", "decrypted_unknown", "opaque", "refused"],
+          "properties": {
+            "eligible": {"type": "integer", "minimum": 0, "maximum": 65536},
+            "inspected": {"type": "integer", "minimum": 0, "maximum": 65536},
+            "decrypted_unknown": {"type": "integer", "minimum": 0, "maximum": 65536},
+            "opaque": {"type": "integer", "minimum": 0, "maximum": 65536},
+            "refused": {"type": "integer", "minimum": 0, "maximum": 65536}
+          }
+        }
+      }
+    },
     "state": {"enum": ["complete", "partial", "failed", "interrupted", "crash-prefix"]},
     "artifacts": {
       "type": "array",

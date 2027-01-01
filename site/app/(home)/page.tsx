@@ -85,10 +85,10 @@ export default function HomePage() {
 
       <p style={{ lineHeight: 1.6 }}>
         <strong>Capture</strong> passively records packets and process attribution.
-        {' '}<strong>Deep Capture</strong> runs that same capture alongside an
-        explicit, target-scoped local proxy for compatible targets, adding
-        correlated application records and optional proxy-owned TLS key logs when
-        the proxy can inspect the traffic.
+        {' '}<strong>Deep Capture</strong> adds an explicitly authorized local proxy.
+        The default launch keeps platform networking native and inspects the
+        verified final game. Each flow can provide application evidence, remain
+        opaque or report a refusal.
       </p>
 
       <aside

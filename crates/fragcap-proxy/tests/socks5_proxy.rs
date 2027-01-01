@@ -310,6 +310,17 @@ fn uninspected_direct_owner_tls_stays_opaque_and_reaches_origin() {
 
 #[test]
 fn direct_owner_socks_tls_reconnects_to_original_ip_with_dns_identity() {
+    direct_owner_tls_exchange(Duration::ZERO);
+}
+
+#[test]
+fn direct_owner_tls_can_start_after_the_short_general_classification_window() {
+    // This fixture supplies the direct owner decision. Acquiring that decision
+    // from a platform-launched game under both inspection scopes is separate.
+    direct_owner_tls_exchange(Duration::from_millis(75));
+}
+
+fn direct_owner_tls_exchange(first_byte_delay: Duration) {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 
     let generated = rcgen::generate_simple_self_signed(vec!["game.invalid".to_string()]).unwrap();
@@ -376,6 +387,9 @@ fn direct_owner_socks_tls_reconnects_to_original_ip_with_dns_identity() {
         lease.capability_proof().proxy_password().as_bytes(),
     );
     connect_ipv4(&mut tcp, address);
+    if !first_byte_delay.is_zero() {
+        std::thread::sleep(first_byte_delay);
+    }
     let mut client_roots = rustls::RootCertStore::empty();
     client_roots
         .add(CertificateDer::from(lease.ca_der().to_vec()))

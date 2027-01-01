@@ -25,7 +25,7 @@ v0.10.10 makes a deliberate clean break. Its first MSI installation inventories 
 
 ## Upgrade without losing research
 
-Ordinary upgrade and uninstall preserve writable catalogs, local targets, profiles, captures, settings, logs, and Deep Capture bundles. The v0.11.0 release's local-store schema version 15 added a route identity to facts and guided workflow intent. S207 store version 16 widens the fact route vocabulary for direct-socket and SOCKS-only routes while retaining prior rows. Back up writable stores and bundles before upgrading; migration does not turn historical evidence into proof for a new route or product version. S207 captures measure their own compatibility without a separate calibration command.
+Ordinary upgrade and uninstall preserve writable catalogs, local targets, profiles, captures, settings, logs, and Deep Capture bundles. The v0.11.0 release's local-store schema version 15 added a route identity to facts and guided workflow intent. S207 store version 16 widens the fact route vocabulary for direct-socket and SOCKS-only routes while retaining prior rows. S209 store version 17 adds bounded chronological history for each target. Back up writable stores and bundles before upgrading; migration does not turn historical evidence into proof for a new route or product version. S207 captures measure their own compatibility without a separate calibration command.
 
 Published baseline: [v0.11.2](https://github.com/h8rt3rmin8r/fragcap/releases/tag/v0.11.2).
 
@@ -33,7 +33,7 @@ Follow documentation matching the installed published version. v0.11.2 is publis
 
 ## Fresh start is irreversible and explicit
 
-The interactive uninstall option **Remove all fragcap application and user data for my account for a fresh start** is unchecked by default and displays the exact `%APPDATA%\fragcap` and `%LOCALAPPDATA%\fragcap` roots. Exact recorded current-user Deep Capture obligations are reconciled first. Accepted entries are deleted without following links or reparse points. Custom paths, exports, Npcap, Wireshark configuration, and independently managed extcap registrations are excluded.
+The interactive uninstall option **Remove all fragcap application and user data for my account for a fresh start** is unchecked by default and displays the exact `%USERPROFILE%\.fragcap\roaming` and `%USERPROFILE%\.fragcap\local` roots. Exact recorded current-user Deep Capture obligations are reconciled first. Accepted entries are deleted without following links or reparse points. Custom paths, exports, Npcap, Wireshark configuration, and independently managed extcap registrations are excluded.
 
 Silent current-user removal requires both `FRAGCAP_FRESH_START=1` and `FRAGCAP_FRESH_START_SCOPE=current-user`. All-users removal requires a separate preview-bound administrative flow:
 

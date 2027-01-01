@@ -47,6 +47,13 @@ Review each named action and exact identity before its individual confirmation. 
 
 Published builds offer the official Npcap acquisition page after confirmation. Optional source-build `net` support may fetch and launch the vendor's signed installer after confirmation. Neither path silently installs or redistributes the driver. Wireshark/extcap remediation is optional for command-line Capture.
 
+## The game launched but nothing was inspected
+
+1. Inspect `fragcap targets show sample-target` with the stored handle. Verify the final game executable and launch association. An already-running Steam client can be used when its identity is verified. If a cold launch is required, close the indicated application normally before preparing a fresh plan.
+2. Check dispatch and acquisition separately. A launcher window does not establish a final game process. If a request may already have been dispatched, check for the game before trying again.
+3. Look for a selected direct route, actual client transfer and an application exchange. A missing original packet may coexist with verified transfer. A handshake or opaque relay alone cannot prove an inspected request. Read [Capture outcomes](/docs/reference/output-formats#capture-outcomes) in builds with S221.
+4. Compare the target, scope, version and route with previous attempts. A previous success cannot resolve a new refusal. Keep the failed bundle and inspect cleanup before retrying.
+
 ## Proxy traffic without client packet ownership
 
 The corrections shipped in v0.10.6 (S169) address several loopback acquisition gaps: Deep Capture includes its required loopback adapter even with named physical interfaces, recognizes Npcap loopback descriptions, provides the exact listener IP when adapter addresses are absent, and keeps the exact TCP listener in loopback filters during narrowing. The observed stage-bound client can own either canonical TCP endpoint orientation. Competing owners remain unresolved, and the existing acquisition gate and finite history bounds remain active.

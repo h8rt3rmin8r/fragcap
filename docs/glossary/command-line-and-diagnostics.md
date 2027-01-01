@@ -190,7 +190,7 @@ verdict reflects what actually changed.
 
 ## Lifecycle event
 
-One record in the machine-readable event stream `fragcap` emits on standard error under `--json`, over a capture's life. Capture lifecycle records cover arming, stage matching and exit, filter narrowing, live progress, streaming consumers, ring eviction, and completion. Deep Capture adds preflight, compatibility calibration, proxy, trust, launch, application, bundle, cleanup, and completion records. Each carries an RFC3339 `Z` timestamp and a stable `event` discriminator.
+One record in the machine-readable event stream `fragcap` emits on standard error under `--json`, over a capture's life. Capture lifecycle records cover arming, stage matching and exit, filter narrowing, live progress, streaming consumers, ring eviction, and completion. Deep Capture adds preflight, proxy, trust, launch, application, bundle, cleanup and completion records. The S221 `deep_capture.complete` event includes [Capture outcomes](capture-and-networking.md#capture-outcomes). Each carries an RFC3339 `Z` timestamp and a stable `event` discriminator.
 
 {: .matters }
 > The event stream is what lets a wrapper react to a capture without parsing

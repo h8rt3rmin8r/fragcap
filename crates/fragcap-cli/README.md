@@ -11,18 +11,11 @@ extcap integration.
 
 ## About fragcap
 
-fragcap is a passive, process-attributed network capture tool for Windows,
-written in Rust. Packet capture is a solved problem; attribution is not.
-Standard tooling captures at the network driver, below the socket layer, where
-the association between a packet and the process that produced it has already
-been discarded. fragcap reconstructs that association for game clients
-launched indirectly through platform and publisher launchers, and writes it
-into an extended pcapng profile that unmodified analyzers still read as
-ordinary pcapng.
+Fragcap observes Windows game traffic from outside the target process. Passive Capture records packets and process attribution in standard-readable pcapng. Deep Capture adds an explicitly authorized local proxy. By default the launchers use native networking and inspection applies to the verified final game.
 
-Capture observes traffic without reaching inside the processes it names. Explicit Deep Capture adds scoped local proxy inspection as documented in the master specification. Separately packaged plugins run as external processes, not as Fragcap core code.
+## Local plugin host integration (unreleased source)
 
-## Local plugin host integration
+S214 adds the separately packaged host. S218 adds discovery for independent local subscribers. Neither capability ships in v0.11.2. A capture session alone does not start a plugin host.
 
 The first local integration supports `fragcap plugins install`, `list`, `doctor`, `run`, and exact-identity `stop`. It requires an absolute Python 3.12+ interpreter where the separate shared host wheel and its pinned dependency are already installed. Fragcap copies only declared package files under the current user's canonical plugin store, then runs the host through that interpreter. `doctor` distinguishes package validity from an unavailable optional plugin preflight. The run command reports the host-generated session and run IDs, an authenticated loopback consumer URL, and the token file path; it does not print the token value or create a default bulk archive. See the [S214 local integration quickstart](../../specs/214-external-plugin-host/quickstart.md).
 
@@ -38,8 +31,6 @@ this tool's output means a missing capability in the library.
 
 Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
-npcap is required at runtime but is never bundled, downloaded, or installed by
-fragcap, and its Software Development Kit is never vendored. Obtain it from
-[npcap.com](https://npcap.com) and review its license terms there.
+Live packet capture requires Npcap. Fragcap does not bundle the driver or SDK. See [Npcap](https://npcap.com) for licensing and the [setup guide](https://fragcap.com/docs/getting-started) for installation options.
 
 [repo]: https://github.com/h8rt3rmin8r/fragcap

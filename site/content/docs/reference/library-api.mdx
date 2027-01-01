@@ -1,16 +1,16 @@
 ---
 title: Library API
-description: Stable version-one Deep Capture contracts, exact authorization, adapters, cancellation, and controlled evidence.
+description: Version 2 of the curated Deep Capture API, authorization, adapters, cancellation, and controlled evidence.
 ---
 
 ## Stable entry point
 
-Import the curated `fragcap::deep_capture::api` surface. `DEEP_CAPTURE_API_VERSION` is 1, and `STABLE_API_EXPORTS` records its exact sorted inventory. Older top-level `deep_capture` exports remain for compatibility, but the curated module carries the explicit stability policy. API version is independent from product version and artifact schema versions.
+Import the curated `fragcap::deep_capture::api` surface. `DEEP_CAPTURE_API_VERSION` is 2, and `STABLE_API_EXPORTS` records its exact sorted inventory. Older top-level `deep_capture` exports remain for compatibility, but the curated module carries the explicit stability policy. API version is independent from product version and artifact schema versions.
 
 ```rust
 use fragcap::deep_capture::api::{DEEP_CAPTURE_API_VERSION, STABLE_API_EXPORTS};
 
-assert_eq!(DEEP_CAPTURE_API_VERSION, 1);
+assert_eq!(DEEP_CAPTURE_API_VERSION, 2);
 assert!(STABLE_API_EXPORTS.contains(&"SessionConfigBuilder"));
 ```
 
@@ -24,13 +24,13 @@ Evolvable public enums require fallback handling; do not exhaustively match the 
 
 ## Optional phase diagnostics
 
-Version-one `CompatibilityObservation` and `TerminalSnapshot` keep their existing readable and constructible fields. Phase metadata is additive: a `PhaseQualifiedObservation` pairs an unchanged observation with its `EvidenceWindow`; an optional `ProxyLease::drain_phase_observations` returns a `PhaseObservationDrain`. Native adapters provide exact semantic timing against the sealed observation cutoff. Late or unavailable native timing never authorizes the earlier calibration case, even though the raw observation remains retained.
+Version 2 adds optional direct-route correlation to compatibility observations. Preserve the distinction between a confirmed transfer and an unavailable original packet. A `PhaseQualifiedObservation` pairs an observation with its `EvidenceWindow`. The optional `ProxyLease::drain_phase_observations` returns a `PhaseObservationDrain`. Native adapters measure semantic timing against the sealed observation cutoff. A late observation can be retained without qualifying an earlier result.
 
 The default optional method returns `None`, preserving the original adapter drain contract and its raw-observation policy. Legacy and controlled producers remain responsible for the evidence they supply under that contract; this fallback does not claim that native timing was measured. An adapter supplying explicit phase metadata must classify unknown timing as unavailable. The new `*_in_windows` pure policy helpers require index-aligned windows and treat missing indices as unavailable; the existing raw policy signatures retain their version-one semantics.
 
 The non-exhaustive `DeepCaptureEvent::Diagnostics` carries `TerminalDiagnostics` before fact and artifact finalization. Its `observation_windows` vector indexes the retained raw observations in their original order; `evidence_windows` gives exact lifecycle cutoffs, and `proxy` independently reports bounded connection causes and completed exchanges. Consumers retain this additive payload alongside the unchanged terminal report. Shared current-case readiness selects the greatest durable row ID for each exact applicable measurement key; older differing measurements remain history, while contradictory same-ID values or absent durable chronology cannot authorize readiness. Missing diagnostics remain explicitly unavailable rather than being inferred from cleanup text.
 
-Native proxy diagnostics also report a frozen inspection decision per retained connection or UDP association, plus directional bytes and datagrams forwarded by an uninspected relay. Aggregate relay totals survive bounded connection-detail eviction. An injected exact-game decider can select blind relay before TLS or application handling; the public Deep Capture CLI continues to select launch-chain inspection until its operator-facing scope control ships. Destination policy and session capability authentication apply to either action.
+The native proxy records the inspection decision for each retained connection or UDP association. Blind relay exposes directional byte and datagram counts without decrypted application records. The CLI defaults to the exact final game, with native launcher networking. Only explicit `--inspect-scope launch-chain` requests wider inspection. Destination policy and session capability authentication apply in either scope.
 
 ## Reproducible examples, not operator execution
 

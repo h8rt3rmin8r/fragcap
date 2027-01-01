@@ -35,6 +35,7 @@ the owning category page.
 - [Candidate target](process-and-attribution.md#candidate-target)
 - [Capability feature](platform-and-distribution.md#capability-feature)
 - [Capture mode](capture-and-networking.md#capture-mode)
+- [Capture outcomes](capture-and-networking.md#capture-outcomes)
 - [Capture readiness](command-line-and-diagnostics.md#capture-readiness)
 - [Capture scope](capture-and-networking.md#capture-scope)
 - [Capture session](process-and-attribution.md#capture-session)

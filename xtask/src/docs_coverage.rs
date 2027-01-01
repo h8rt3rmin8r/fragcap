@@ -30,10 +30,13 @@ const EXAMPLE_AUTHORITIES: [&str; 5] = [
 ];
 const CURRENT_SOURCE_BOUNDARY: [&str; 4] = ["S154", "S155", "S156", "S157"];
 const COMPLETION_BOUNDARY: [u64; 0] = [];
-const OBSOLETE_CURRENT_TEXT: [&str; 3] = [
+const OBSOLETE_CURRENT_TEXT: &[&str] = &[
     "S154's coverage inventory and regression improvements are candidate",
     "mitmdump",
     "external proxy backend",
+    "known-compatible stored targets",
+    "public Deep Capture CLI continues to select launch-chain inspection",
+    "unknown targets can produce initial evidence only through an explicit compatibility calibration",
 ];
 
 pub fn run(root: &Path) -> io::Result<Vec<String>> {
@@ -137,7 +140,11 @@ fn current_documentation_pages(root: &Path) -> Result<Vec<String>, String> {
 }
 
 fn obsolete_text_problems(page: &str, source: &str) -> Vec<String> {
-    let folded = source.to_ascii_lowercase();
+    let folded = source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     OBSOLETE_CURRENT_TEXT
         .iter()
         .filter(|obsolete| folded.contains(&obsolete.to_ascii_lowercase()))
@@ -645,6 +652,10 @@ mod tests {
 
     #[test]
     fn obsolete_language_scan_owns_every_nonhistorical_site_page() {
+        assert_eq!(
+            obsolete_text_problems("current", "For KNOWN-COMPATIBLE\nstored targets").len(),
+            1
+        );
         let pages = current_documentation_pages(root()).unwrap();
         for required in [
             "site/content/docs/index.mdx",

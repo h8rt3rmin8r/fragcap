@@ -216,6 +216,15 @@ pub fn validate_v2(value: &Value) -> io::Result<()> {
             "invalid version 2 manifest",
         ));
     }
+    if object
+        .get("outcomes")
+        .is_some_and(|outcomes| !super::outcomes::valid_outcomes(outcomes))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid capture outcomes",
+        ));
+    }
     let product = product.expect("validated product object");
     if !has_only_keys(product, &["name", "version"]) {
         return Err(io::Error::new(
@@ -623,6 +632,43 @@ mod tests {
         assert!(ManifestDocument::parse(&serde_json::to_vec(&value).unwrap()).is_err());
         value["session_id"] = Value::String(String::new());
         assert!(ManifestDocument::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_manifests_need_no_outcomes_but_new_evidence_is_validated() {
+        let mut manifest: Value = serde_json::from_slice(include_bytes!(
+            "../../../../docs/schema/examples/deep-capture-manifest-v2-complete.json"
+        ))
+        .unwrap();
+        manifest.as_object_mut().unwrap().remove("outcomes");
+        validate_v2(&manifest).unwrap();
+        manifest["outcomes"] = json!({
+            "schema_version":1, "dispatch":"issued","acquisition":"acquired",
+            "route_identity":"direct-socket-v1","route":"selected","transfer":"verified",
+            "client_tls":"unknown","upstream_tls":"unknown","ca_acceptance":"unknown",
+            "inspection":"opaque","correlation":"partial","cleanup":"succeeded",
+            "gameplay":"unknown","route_evidence":"complete","application_evidence":"complete",
+            "connections":{"eligible":1,"inspected":0,"decrypted_unknown":0,"opaque":1,"refused":0}
+        });
+        validate_v2(&manifest).unwrap();
+        for (field, invalid) in [
+            ("schema_version", json!(2)),
+            ("gameplay", json!("inferred")),
+            ("cleanup", Value::Null),
+            ("connections", json!({})),
+            ("unknown", json!(true)),
+            ("route_identity", json!("other")),
+        ] {
+            let mut copy = manifest.clone();
+            copy["outcomes"][field] = invalid;
+            assert!(validate_v2(&copy).is_err(), "{field}");
+        }
+        for invalid in [json!(0), json!(2), json!(65537)] {
+            manifest["outcomes"]["connections"]["opaque"] = invalid;
+            assert!(validate_v2(&manifest).is_err());
+        }
+        manifest["outcomes"]["connections"]["opaque"] = json!(-1);
+        assert!(validate_v2(&manifest).is_err());
     }
 
     #[test]

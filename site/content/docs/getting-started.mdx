@@ -84,51 +84,38 @@ Open `first-capture.fcapng` with an unmodified pcapng-aware analyzer. Process im
 
 This completes the passive first-run path. Continue only for deliberately selected, authorized local inspection.
 
-## 6. Start Deep Capture
+## 6. Check the game target
 
-Select a stored target whose final game executable and managed launch are known:
+Choose a stored target with a managed launch and a declared final game executable. Replace `sample-target` with its handle.
 
 ```powershell
 fragcap targets show sample-target
-fragcap deep-capture sample-target --launch --duration 5m --har
 ```
 
-The ordinary v0.11.2 path prepares one exact plan, then waits for authorization before effects. It launches through the stored platform or publisher chain, gives those launchers no Fragcap proxy URL, and routes eligible final-game sockets through the direct route. `--inspect-scope auto` resolves to the final game. It requires Administrator and the packaged direct-route component on Windows. No prior positive calibration fact is required; each capture records routing, protocol, process, loss, and cleanup evidence.
+If the target is missing, use `fragcap targets scan --help` or `fragcap targets add --help`. A launch hint alone cannot identify the game process. For a moved Steam installation, review `fragcap targets relocate --steam <APP_ID>`. No prior calibration or successful run is required.
 
-If the target is missing or has no reliable final-client declaration, use `fragcap targets add --help`, `fragcap targets scan --help`, or `fragcap targets show` to inspect and author it. A title or launch hint alone does not prove which executable is the game. If a stored Steam root moved, `fragcap targets relocate --steam <APP_ID>` supplies an exact relocation plan.
+Open an Administrator shell for the ordinary Windows direct route. Check the packaged direct-route component and the installation CA with Doctor. You can leave Steam open when Fragcap can verify the exact running platform. If preparation requires a cold start, close the indicated application normally. The optional `--restart-warm` workflow waits for you to close it and prepares a fresh plan.
 
-Explicit `--inspect-scope launch-chain` broadens inspection to managed launch roles. It uses authenticated SOCKS for launcher network traffic by default. `--launcher-proxy http-and-socks` deliberately exposes both proxy protocols. Keep the resulting launcher evidence separate from final-game evidence. A failed run remains a recorded attempt with its own bundle; it does not block a later capture because of an absent positive calibration fact.
 
-Warm applications remain yours to close normally. `--restart-warm` observes an operator-owned close, then requires a fresh preparation and authorization. Read [Deep Capture compatibility](/docs/reference/deep-capture-compatibility) for route and traffic limits.
 ## 7. Review the Deep Capture plan
 
 ```powershell
-fragcap deep-capture sample-target --launch --inspect-scope auto --duration 5m --har
+fragcap deep-capture sample-target --launch
 ```
 
-Review the complete plan: target and managed launch authority, requested and effective inspection scope, blind middleware handling, exact loopback and routing policy, installation CA fingerprint and trust verification, sensitive artifacts, millisecond deadlines, fact writes, cleanup obligations, and refusal boundaries. Exact-game scope retains middleware and unresolved-owner traffic as blind relay metadata without decrypted application records or proxy-owned TLS keys. v0.10.10 requires a healthy installation CA before session effects. No listener, bundle, launch, Capture, or fact effect occurs until exact authorization. Output failure, target drift, plan mismatch, expiry, or pending prior-session recovery refuses rather than broadening scope.
+The command pauses for authorization. Check the managed launch, exact final game, loopback and destination policy, installation CA fingerprint, sensitive files, deadlines, fact writes and cleanup obligations. The default `--inspect-scope auto` keeps the launchers on native networking and routes eligible final-game sockets. Middleware and unresolved owners on a blind relay provide metadata only. No listener, bundle, launch, Capture or fact write starts before exact authorization.
 
-When capture ends, fragcap first asks exact session-created route owners to
-close through their ordinary window controls. It watches their exits and the
-exits of observed helper processes while keeping the session proxy available.
-The plan shows a two-minute route-owner release limit. After the shorter grace
-period in the plan, fragcap can terminate only an exact owner created by this
-session and proven again at the time of control. Save work before authorizing:
-an automatic close or bounded termination can end the selected application.
-Helpers, warm processes, and unrelated processes never receive that control.
-You normally do not need to close the application yourself. If an owner or
-helper remains, its identity cannot be verified, or fragcap ends unexpectedly,
-the session reports partial cleanup. Close the remaining application normally,
-then launch it outside the ended session before using its networked features.
-The published v0.10.9 plan authorizes this automatic close sequence and
-corrects a defect that could prevent its graceful request when ordinary
-platform helpers remained live in v0.10.8.
+To inspect managed launch roles too, request `--inspect-scope launch-chain` explicitly. That broader scope exposes authenticated SOCKS to launchers by default. `--launcher-proxy http-and-socks` also exposes HTTP. Keep launcher evidence separate from game evidence. Read [Deep Capture compatibility](/docs/reference/deep-capture-compatibility) before changing scope.
+
+Save work before agreeing to automatic shutdown. On an existing verified Steam launch, the platform and game stay open when capture ends, although routed connections can close. Where the plan authorizes shutdown, Fragcap first requests an ordinary close and can then terminate only a proven session-created owner after the stated grace period. Helpers, existing applications and unrelated processes receive no such control. Partial cleanup calls for checking the remaining obligations in Doctor.
 
 Interactive execution requires a complete response line. Structured execution requires `--authorize-stdin`: read the emitted plan event and return its exact identifier plus one LF in the same process. `--quiet` and `--silent` never hide required consent output or authorize effects. Retired trust booleans do not authorize a run. Omit optional HAR or key logging when unnecessary.
 
 Supported paths include HTTP/1.1, HTTP/2, HTTPS, WebSocket, SSE, schema-free gRPC envelopes, generic TCP/UDP, separately verified non-HTTP TLS, and scoped QUIC/HTTP/3. Support is route-, trust-, and traffic-specific, not universal. Pinning is never bypassed. See the [traffic matrix](/docs/reference/deep-capture-compatibility) and [CLI reference](/docs/reference/cli#deep-capture).
 
 ## 8. Review the bundle and cleanup
+
+In builds with S221, use [Capture outcomes](/docs/reference/output-formats#capture-outcomes) to check game acquisition, transfer and inspection separately. Optional `--report-gameplay` asks after cleanup whether you observed gameplay. If you skip the question the answer remains unknown. Published v0.11.2 predates this feature.
 
 Read `manifest.json` first. Session outcome, cleanup outcome, artifact finalization/completeness, loss, and traffic inspectability are independent. A complete operation does not prove every flow was inspectable. Partial evidence must not be silently relabeled complete. [Output formats](/docs/reference/output-formats) explains manifest version 2, packet truth, application JSON Lines version 2, bounded HAR, proxy-owned client-facing TLS key logs, post-collection correlation, durable cleanup streams, sensitivity, and omissions.
 

@@ -6,6 +6,8 @@
 //! real games, read local install paths, or require an installed proxy backend.
 
 mod common;
+#[path = "common/outcomes.rs"]
+mod outcomes;
 
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -17,8 +19,33 @@ use fragcap::targets::{
     CompatibilityEvidenceSource, CompatibilityFact, CompatibilityFactKey,
     CompatibilityInspectionScope, CompatibilityLaunchCase, CompatibilityMiddlewareHandling,
     CompatibilityProtocol, CompatibilityRequestedInspectionScope, CompatibilityRouteIdentity,
-    CompatibilityRoutingStrategy, Selection, Store, TargetClassification, TargetEntry,
+    CompatibilityRoutingStrategy, HistoryComparison, Selection, Store, TargetClassification,
+    TargetEntry,
 };
+use serde_json::Value;
+
+fn bundle_json(bundle: &Path, name: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(bundle.join(name)).unwrap()).unwrap()
+}
+
+fn events_named(stderr: &str, name: &str) -> Vec<Value> {
+    stderr
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON event"))
+        .filter(|event| event["event"] == name)
+        .collect()
+}
+
+fn assert_human_answer(stderr: &str, label: &str, expected: &str) {
+    assert!(
+        stderr.lines().any(|line| line
+            .trim_start()
+            .strip_prefix(label)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|value| value.trim() == expected)),
+        "{label} should report {expected}: {stderr}"
+    );
+}
 
 #[test]
 fn auto_inspection_help_matches_exact_game_default() {
@@ -80,6 +107,28 @@ impl fragcap_cli::DeepCaptureAuthorizationInput for DriftingAuthorization {
 #[derive(Default)]
 struct CountingAuthorization {
     reads: usize,
+}
+
+struct GameplayInput {
+    prompts: Vec<String>,
+    answer: Option<&'static str>,
+}
+
+impl fragcap_cli::DeepCaptureAuthorizationInput for GameplayInput {
+    fn is_terminal(&self) -> bool {
+        true
+    }
+
+    fn read_response(&mut self, challenge: &str, exact: bool) -> std::io::Result<Vec<u8>> {
+        assert!(!exact, "interactive responses only");
+        self.prompts.push(challenge.to_owned());
+        let response = if self.prompts.len() == 1 {
+            "yes\n"
+        } else {
+            self.answer.take().expect("unexpected gameplay prompt")
+        };
+        Ok(response.as_bytes().to_vec())
+    }
 }
 
 impl fragcap_cli::DeepCaptureAuthorizationInput for CountingAuthorization {
@@ -615,10 +664,8 @@ fn controlled_deep_capture_writes_a_bundle_and_compatibility_facts() {
             && err.contains("\"event\":\"deep_capture.complete\""),
         "JSON events include Deep Capture lifecycle:\n{err}"
     );
-    let completion: serde_json::Value = err
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .find(|line: &serde_json::Value| line["event"] == "deep_capture.complete")
+    let [completion]: [Value; 1] = events_named(&err, "deep_capture.complete")
+        .try_into()
         .unwrap();
     assert!(completion["inspectable"]
         .as_u64()
@@ -662,6 +709,30 @@ fn controlled_deep_capture_writes_a_bundle_and_compatibility_facts() {
     assert!(manifest["phase_timing"]["observation"]["elapsed_ms"].is_number());
     assert!(manifest["phase_timing"]["observation"]["remaining_ms"].is_number());
     assert_eq!(manifest["trust"]["state"], "simulated-current-user");
+    let compatibility = bundle_json(&bundle, "compatibility.json");
+    outcomes::assert_session(&completion, &manifest, &compatibility);
+    let answers = &completion["outcomes"];
+    let debug = || fragcap::deep_capture::build_route_debug_report(&bundle).unwrap();
+    assert_eq!(&debug()["outcomes"], answers);
+    let compatibility_path = bundle.join("compatibility.json");
+    let original = std::fs::read(&compatibility_path).unwrap();
+    let mut mismatched = compatibility.clone();
+    mismatched["session_id"] = serde_json::json!("unrelated-session");
+    std::fs::write(&compatibility_path, mismatched.to_string()).unwrap();
+    assert!(debug().get("outcomes").is_none());
+    std::fs::write(&compatibility_path, original).unwrap();
+    assert_eq!(answers["acquisition"], "acquired");
+    assert_eq!(answers["inspection"], "inspected");
+    assert_eq!(answers["client_tls"], "negotiated");
+    assert_eq!(answers["upstream_tls"], "negotiated");
+    assert_eq!(answers["ca_acceptance"], "accepted");
+    assert_eq!(answers["transfer"], "unknown");
+    assert_eq!(answers["correlation"], "unknown");
+    let [history]: [Value; 1] = events_named(&err, "deep_capture.history")
+        .try_into()
+        .unwrap();
+    assert_eq!(history["report"]["session_id"], completion["session_id"]);
+    assert_eq!(history["report"]["drift"]["state"], "first-attempt");
     assert!(
         manifest["artifacts"]
             .as_array()
@@ -903,6 +974,14 @@ fn controlled_deep_capture_writes_a_bundle_and_compatibility_facts() {
     let facts = store
         .compatibility_facts_for_target(target_id)
         .expect("facts");
+    outcomes::assert_facts(&compatibility, &facts);
+    let attempts = store.capture_history_for_target(target_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].session_id.as_deref(),
+        completion["session_id"].as_str()
+    );
+    assert_eq!(answers["cleanup"], attempts[0].cleanup);
     assert!(
         facts.iter().any(|fact| {
             fact.key == CompatibilityFactKey::Inspectability && fact.value == "full"
@@ -956,6 +1035,22 @@ fn controlled_human_summary_reports_shared_classification_counts() {
     std::env::remove_var("FRAGCAP_CONTROLLED_TARGET_EXECUTABLE");
 
     assert_eq!(code, 0, "stderr:\n{err}");
+    let manifest = bundle_json(&bundle, "manifest.json");
+    let answers = &manifest["outcomes"];
+    assert_eq!(
+        answers,
+        &bundle_json(&bundle, "compatibility.json")["outcomes"]
+    );
+    assert!(err.contains("Capture outcomes"), "{err}");
+    for (label, field) in [
+        ("Platform dispatch", "dispatch"),
+        ("Game acquisition", "acquisition"),
+        ("Client transfer", "transfer"),
+        ("Application inspection", "inspection"),
+        ("Gameplay", "gameplay"),
+    ] {
+        assert_human_answer(&err, label, answers[field].as_str().unwrap());
+    }
     let application = std::fs::read_to_string(bundle.join("application.jsonl")).unwrap();
     let lost =
         serde_json::from_str::<serde_json::Value>(application.lines().last().unwrap()).unwrap();
@@ -973,6 +1068,77 @@ fn controlled_human_summary_reports_shared_classification_counts() {
             && err.contains(&format!("unclassified_lost={lost}")),
         "human summary reconciles classification counts:\n{err}"
     );
+}
+
+#[test]
+fn optional_gameplay_report_belongs_to_one_authorized_attempt() {
+    let _environment = controlled_environment().lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local.db");
+    let target_id = seed_target(&local, false);
+    let mut session_ids = Vec::new();
+    for (answer, expected) in [
+        (Some("observed\n"), "observed"),
+        (None, "unknown"),
+        (Some("not-observed\n"), "not-observed"),
+        (Some("\n"), "unknown"),
+    ] {
+        let bundle = dir.path().join(format!("attempt-{}", session_ids.len()));
+        let mut args = vec![
+            "deep-capture",
+            "sample-target",
+            "--launch",
+            "--controlled-target",
+            "--local-db",
+            local.to_str().unwrap(),
+            "--bundle",
+            bundle.to_str().unwrap(),
+        ];
+        if answer.is_some() {
+            args.push("--report-gameplay");
+        }
+        let mut input = GameplayInput {
+            prompts: Vec::new(),
+            answer,
+        };
+        std::env::set_var(
+            "FRAGCAP_CONTROLLED_TARGET_EXECUTABLE",
+            env!("CARGO_BIN_EXE_fragcap"),
+        );
+        let (code, _, err) = run_with_authorization(&args, &mut input);
+        std::env::remove_var("FRAGCAP_CONTROLLED_TARGET_EXECUTABLE");
+        assert_eq!(code, 0, "{err}");
+        let manifest = bundle_json(&bundle, "manifest.json");
+        let compatibility = bundle_json(&bundle, "compatibility.json");
+        let session_id = manifest["session_id"].as_str().unwrap();
+        assert_eq!(input.prompts.len(), 1 + usize::from(answer.is_some()));
+        assert!(input.prompts[0].starts_with("plan-v1:"));
+        if answer.is_some() {
+            assert_eq!(input.prompts[1], session_id);
+        }
+        assert_eq!(compatibility["session_id"], session_id);
+        assert_eq!(manifest["outcomes"], compatibility["outcomes"]);
+        assert_eq!(manifest["outcomes"]["gameplay"], expected);
+        assert_eq!(manifest["outcomes"]["transfer"], "unknown");
+        assert_human_answer(&err, "Gameplay", expected);
+        assert!(!session_ids.iter().any(|prior| prior == session_id));
+        session_ids.push(session_id.to_owned());
+    }
+    let history = Store::open(&local)
+        .unwrap()
+        .capture_history_for_target(target_id)
+        .unwrap();
+    assert_eq!(history.len(), session_ids.len());
+    for (row, id) in history.iter().zip(&session_ids) {
+        assert_eq!(row.session_id.as_ref(), Some(id));
+        assert_eq!(row.requested_scope, "auto");
+        assert_eq!(row.effective_scope, "exact-game");
+        assert_eq!(row.selected_route, "child-environment-v1");
+    }
+    assert!(history.windows(2).all(|pair| matches!(
+        pair[0].compare(&pair[1]),
+        HistoryComparison::Comparable { .. }
+    )));
 }
 
 #[cfg(windows)]
@@ -1110,6 +1276,15 @@ fn controlled_session_ux_preserves_human_quiet_silent_and_json_contracts() {
                 .lines()
                 .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()));
             assert!(!err.contains("Deep Capture outcome:") && !err.contains("Native proxy ready"));
+            assert!(!err.contains("Capture outcomes"));
+            let [terminal]: [Value; 1] = events_named(&err, "deep_capture.complete")
+                .try_into()
+                .unwrap();
+            outcomes::assert_session(
+                &terminal,
+                &bundle_json(&bundle, "manifest.json"),
+                &bundle_json(&bundle, "compatibility.json"),
+            );
             assert!(
                 err.contains("deep_capture.authorization_plan")
                     && err.contains("deep_capture.complete")
@@ -1121,6 +1296,7 @@ fn controlled_session_ux_preserves_human_quiet_silent_and_json_contracts() {
             );
             assert!(err.contains("Deep Capture authorization plan") && err.contains("plan-v1:"));
             assert_eq!(err.contains("Native proxy ready"), mode == "normal");
+            assert_eq!(err.contains("Capture outcomes"), mode != "silent");
             assert_eq!(
                 err.contains("Observed application counters:"),
                 mode == "normal"
@@ -1292,6 +1468,15 @@ fn partial_controlled_session_writes_observed_facts_and_manifest() {
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["state"], "partial");
+    let [completion]: [Value; 1] = events_named(&err, "deep_capture.complete")
+        .try_into()
+        .unwrap();
+    let compatibility = bundle_json(&bundle, "compatibility.json");
+    outcomes::assert_session(&completion, &manifest, &compatibility);
+    assert_eq!(completion["status"], "partial");
+    assert_eq!(completion["outcomes"]["acquisition"], "acquired");
+    assert_eq!(completion["outcomes"]["cleanup"], "succeeded");
+    assert_eq!(completion["outcomes"]["transfer"], "unknown");
     assert_eq!(
         manifest["sensitive_artifacts"]["tls_key_log"]["state"],
         "not-requested"
@@ -1306,12 +1491,79 @@ fn partial_controlled_session_writes_observed_facts_and_manifest() {
     assert_eq!(trailer["writer_status"], "complete");
 
     let store = Store::open(&local).unwrap();
+    let attempts = store.capture_history_for_target(target_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].observed_launch, attempts[0].selected_launch);
     let facts = store
         .compatibility_facts_for_target(target_id)
         .expect("partial facts");
+    outcomes::assert_facts(&compatibility, &facts);
     assert!(facts.iter().any(|fact| {
         fact.key == CompatibilityFactKey::ProtocolBehavior && fact.value == "https"
     }));
+}
+
+#[test]
+fn controlled_launch_failure_preserves_unknown_evidence_after_cleanup() {
+    let _environment = controlled_environment().lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local.db");
+    let target_id = seed_target(&local, false);
+    let bundle = dir.path().join("no-client");
+    // An absent executable fails before the callback that records acquisition.
+    std::env::set_var(
+        "FRAGCAP_CONTROLLED_TARGET_EXECUTABLE",
+        dir.path().join("missing-client.exe"),
+    );
+    let (code, _out, err) = run(&[
+        "--json",
+        "deep-capture",
+        "sample-target",
+        "--launch",
+        "--authorize-stdin",
+        "--controlled-target",
+        "--local-db",
+        local.to_str().unwrap(),
+        "--bundle",
+        bundle.to_str().unwrap(),
+    ]);
+    std::env::remove_var("FRAGCAP_CONTROLLED_TARGET_EXECUTABLE");
+    assert_eq!(code, 1, "{err}");
+    let [terminal]: [Value; 1] = events_named(&err, "deep_capture.complete")
+        .try_into()
+        .unwrap();
+    let manifest = bundle_json(&bundle, "manifest.json");
+    let compatibility = bundle_json(&bundle, "compatibility.json");
+    outcomes::assert_session(&terminal, &manifest, &compatibility);
+    assert_ne!(terminal["status"], "complete");
+    assert!(manifest["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|failure| failure["code"] == "controlled-target"));
+    let answers = &terminal["outcomes"];
+    assert!(matches!(
+        answers["acquisition"].as_str(),
+        Some("unknown" | "not-acquired")
+    ));
+    assert_eq!(answers["cleanup"], "succeeded");
+    for field in [
+        "transfer",
+        "client_tls",
+        "upstream_tls",
+        "ca_acceptance",
+        "inspection",
+        "correlation",
+    ] {
+        assert_eq!(answers[field], "unknown", "{field}");
+    }
+    let store = Store::open(&local).unwrap();
+    let facts = store.compatibility_facts_for_target(target_id).unwrap();
+    outcomes::assert_facts(&compatibility, &facts);
+    assert!(!facts.iter().any(|fact| matches!(
+        fact.value.as_str(),
+        "reached-client" | "accepts-local-ca" | "full"
+    )));
 }
 
 #[test]
@@ -1415,4 +1667,26 @@ fn completed_session_without_inspection_still_uses_declared_scope_recovery() {
     );
     assert!(bundle.join("manifest.json").is_file());
     assert!(successor_bundle.join("manifest.json").is_file());
+    let terminals = events_named(&events, "deep_capture.complete");
+    let history = events_named(&events, "deep_capture.history");
+    assert_eq!(terminals.len(), 2);
+    assert_eq!(history.len(), 2);
+    assert_ne!(terminals[0]["session_id"], terminals[1]["session_id"]);
+    for (index, path) in [bundle, successor_bundle].iter().enumerate() {
+        let terminal = &terminals[index];
+        outcomes::assert_session(
+            terminal,
+            &bundle_json(path, "manifest.json"),
+            &bundle_json(path, "compatibility.json"),
+        );
+        assert_eq!(terminal["outcomes"]["acquisition"], "acquired");
+        assert_eq!(terminal["outcomes"]["inspection"], "unknown");
+        assert_eq!(terminal["outcomes"]["ca_acceptance"], "unknown");
+        assert_eq!(
+            history[index]["report"]["session_id"],
+            terminal["session_id"]
+        );
+    }
+    assert_eq!(history[0]["report"]["drift"]["state"], "first-attempt");
+    assert_eq!(history[1]["report"]["drift"]["reason"], "scope-changed");
 }

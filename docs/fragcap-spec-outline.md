@@ -227,16 +227,15 @@ from the original brief.
 
 ## 15. Targets And Compatibility Evidence
 
-The single local target store, source and fidelity model, resolution order, discovery signatures, and append-only Deep Capture compatibility facts. Compatibility calibration and reuse are exact over launch, route, address family, protocol, backend and product versions, and available target version; legacy and conflicting rows remain visible history. A pure guided proposal authority derives strict stored launch topology, requires caller-proven cold state, and selects only useful exact reachability or protocol measurements without effects. Guided protocol candidates are requests until concrete final-client observations and current exact fact reassessment prove otherwise. Unknown targets can produce initial evidence only through an explicit compatibility calibration, while `targets show` remains read-only and never selects an aggregate verdict.
+The local target store, source and fidelity model, resolution order, discovery signatures, attempt history and append-only compatibility facts. Ordinary Deep Capture measures an exact case without prior calibration. Historical workflows and conflicting observations stay readable. `targets show` exposes bounded history and advisory drift without authorizing any action.
 
 ## 16. Steam Integration
 
-Scoped to its own crate so core stays platform-neutral. Covers library
-folder and app manifest parsing, installed-title enumeration, its display-cell-aware aligned or vertical human listing and stable JSON interface, target registration from an installed game, and managed launch via either the Steam protocol handler or one exact stored direct executable. Direct launch retains its path, working directory, argument vector, and child-only environment before effects; Steam environment handoff remains compatibility-dependent.
+The platform crate parses Steam metadata and lists installed titles. Deep Capture can dispatch one title through a verified existing platform or a prepared cold root. The reviewed alternate requires a failed root creation before dispatch, an exact executable and no running game. A verified final game is separate from launcher activity.
 
 ## 17. Command Line Interface
 
-Full command surface, argument grammar, exit-code contract, and the machine-readable output mode that makes thin wrappers possible. Includes Capture, the library-backed Deep Capture adapter, exact interactive and structured plan-bound authorization with authoritative output, complete-line input, exact millisecond deadlines, expiry refusal, fully resolved profile and managed-launch drift checks before endpoint selection, prior-recovery delegation to Doctor, embedded first-session workflow help with complete parse-checked examples and human-only bounded refusal guidance, the two-phase compatibility calibration contract, the ready-first hero target listing with continuous snapshot-backed row indexes, high-precision automatic target registration, non-persistent detailed and count-only discovery, confirmed historical target reconciliation, doctor, and integration commands.
+Full command surface, argument grammar, exit-code contract, and the machine-readable output mode that makes thin wrappers possible. Includes Capture, the library-backed Deep Capture adapter, exact interactive and structured plan-bound authorization with authoritative output, complete-line input, exact millisecond deadlines, expiry refusal, fully resolved profile and managed-launch drift checks before endpoint selection, prior-recovery delegation to Doctor, embedded first-session workflow help with complete parse-checked examples and human-only bounded refusal guidance, the ordinary exact-game launch and explicit broader scope, the ready-first hero target listing with continuous snapshot-backed row indexes, high-precision automatic target registration, non-persistent detailed and count-only discovery, confirmed historical target reconciliation, doctor, and integration commands.
 
 ## 18. Shell Wrappers
 
@@ -252,7 +251,7 @@ binary and translates paths across the boundary.
 
 ## 19. Security Posture and Anti-Cheat Interaction
 
-Framed as engineering constraint rather than policy. Documents the mode-specific allowlist and absolute denylist. Capture remains passive. Deep Capture and compatibility calibration are explicit, target-scoped, plan-visible, confirmed, reversible, and audited local proxy inspection with no system-proxy fallback or pinning bypass. Managed direct launch creates an explicit child with scoped environment but performs no target inspection or memory access.
+The mode-specific allowlist and absolute denylist. Capture remains passive. Deep Capture requires an explicit target-scoped plan, confirmation, bounded cleanup and evidence of effects. Neither mode permits target memory reads, pinning bypass or a system-wide proxy fallback.
 
 S125 adds one versioned native threat registry spanning trust boundaries,
 sensitive assets, abuse cases, controls, evidence, and exact executable negative
@@ -312,7 +311,7 @@ site deployment and the custom-domain configuration.
 
 ## 25. Testing Strategy
 
-**(gate)** The replay and scripted seams that keep the packet pipeline offline-testable, plus the controlled Deep Capture target that proves calibration orchestration, local fact persistence, bundle contracts, and cleanup without a game account, remote service, or real trust mutation. Real launcher inheritance remains a manual evidence tier.
+**(gate)** Replay and scripted attribution exercise packet capture offline. Controlled Deep Capture tests cover dispatch, evidence, fact persistence, bundles and cleanup. Real-title and published-package observations remain separate from source tests. The [game-first audit](audits/game-first-s221.md) lists coverage limits.
 
 The portable native threat-model gate validates complete control ownership,
 exact non-ignored test references, and reviewed protocol and direct dependency
@@ -333,7 +332,7 @@ and transition rows prove the named edge in the terminal trace.
 
 ## 26. Observability and Diagnostics
 
-Structured lifecycle events, human progress, capture statistics, calibration phase outcomes, and the diagnostic command that reports Capture and Deep Capture readiness, exact CA trust state, target stores, interfaces, ETW, proxy support, and owned cleanup residue. Native residue uses stable plain-language human guidance with 40-column compact rendering while additive JSON fields preserve exact session, resource, lifecycle, ownership, and recovery eligibility.
+Structured lifecycle events, human progress, capture statistics, independent capture outcomes, and the diagnostic command that reports Capture and Deep Capture readiness, exact CA trust state, target stores, interfaces, ETW, proxy support, and owned cleanup residue. Native residue uses stable plain-language human guidance with 40-column compact rendering while additive JSON fields preserve exact session, resource, lifecycle, ownership, and recovery eligibility.
 
 ## 27. Spec Kit Decomposition
 
@@ -345,6 +344,8 @@ slice ordering and the dependency edges between slices. This section is
 what turns the specification into executable work.
 
 ## 28. Roadmap Beyond the Current Release
+
+**Historical delivery sequence.** The milestone descriptions below retain their original scope. For current operation see sections 15 to 17 and 26. The published v0.11.2 default inspects the game, leaves launcher networking native and requires no calibration. S221 adds separate outcomes in current source.
 
 Explicitly deferred capability and the native Deep Capture completion
 contract. Issue #278 owns four ordered milestones. S102 establishes the owned
