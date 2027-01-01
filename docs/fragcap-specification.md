@@ -1,11 +1,11 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.144-draft \
+**Version:** 0.1.145-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
-**Date:** 2026-12-31 \
+**Date:** 2027-01-01 \
 **Repository:** `github.com/h8rt3rmin8r/fragcap` \
 **License:** Apache-2.0 \
 **Supersedes:** `fragcap-v0.1.0-Spec-Outline.md`
@@ -234,6 +234,7 @@ enforcement.
 | 0.1.142-draft | 2026-12-08 | Codex | S217 revises sections 6.2, 11.1-11.4, 12.2-12.4, 25.6, 28, and 29 after a short-flow counterexample and managed-buffer loss. Ordinary target Capture's broad admission, finite owner retry, owner-directed unknown-packet admission across target-scoped packet outputs, cross-owner ambiguity handling, byte-bounded managed queue, and truthful source-stat availability are unreleased candidate behavior; source tests and native qualification retain separate evidence. |
 | 0.1.143-draft | 2026-12-08 | Codex | S217 adds an unreleased TCP-only connection-origin attribution contract to sections 7.3, 11, 13, and 28. An observed payload-free initial SYN and exact same-epoch proof of its sender's process generation may carry that owner to later continuous packets from the same side, including its close frames, with distinct fidelity. Peer-side packets remain independent. New SYN, conflict, incompatible continuity, completed close, and expiry reset the authority. Missing proof remains unattributed; UDP and Deep Capture route selection are unchanged. Native acceptance remains open. |
 | 0.1.144-draft | 2026-12-31 | Codex | S218 documents per-user active plugin discovery, generation ownership and independent v2 subscribers in sections 8.7 and 28. This remains unreleased. |
+| 0.1.145-draft | 2027-01-01 | Codex | S220 applies direct destination exclusions and records observed decisions in sections 17.2.1 and 26.3. This remains unreleased. |
 
 ## 2. Purpose and Problem Statement
 
@@ -3529,22 +3530,24 @@ return, exact owner release, proxy shutdown, and cleanup have separate finite
 allowances. The live event clock is translated to the monotonic phase clock;
 process and packet evidence keep their original timestamps.
 
-`--proxy-bypass` is the only operator bypass input. Repeated values and
-comma-delimited tokens accept ASCII DNS domains, IP literals, canonical CIDRs,
-and optional ports on DNS or IP authorities. Bare and leading-dot DNS inputs
-share one domain-boundary meaning that includes the apex and descendants.
+`--proxy-bypass` is the only operator bypass input. Repeat the option or separate rules with commas. All routes accept IP literals with optional ports and canonical CIDRs. Use brackets for an IPv6 address with a port. IPv4-mapped addresses use their canonical IPv4 identity.
+
+Any plan with direct socket routing, including ordinary game scope and combined launcher routing, refuses DNS rules before effects. An IP and port cannot prove which hostname the client requested. Routes with requested-name support and no direct component still accept ASCII DNS domains with optional ports. Bare and leading-dot domains include the apex and descendants at a label boundary.
+
+The authorization plan shows the numeric rules. The direct runtime rechecks socket ownership and the final client's process generation before applying the policy to the original destination. It returns a matching TCP opening packet or UDP candidate unchanged to its original route before proxy selection, receipt issuance or passive packet reconciliation. A different port on the same IP remains eligible unless another rule covers it. Unrelated traffic and passive Capture retain their existing handling.
+
 Rules are canonicalized, deduplicated, and ordered before authorization.
 Wildcard-all, schemes, paths, credentials, ambiguous authorities, invalid
 ports, CIDR host bits, and rules that include the exact selected listener are
 refused before effects.
 
-An empty explicit policy means no target destination bypasses. The plan owns
+An empty explicit policy means no target destination bypasses. When child proxy exposure is enabled, the plan owns
 uppercase and lowercase HTTP, HTTPS, all-proxy, and no-proxy environment
 variables, so ambient values are never merged or inherited. The exact listener
 is separately identified session infrastructure and can never be an upstream
 target. Controlled loopback origins stay on the proxy path through exact
 session-owned grants; unrelated local and private destinations remain refused.
-Bypass matches a requested DNS authority before resolution. Every proxied DNS
+Where supported, bypass matches a requested DNS authority before resolution. Every proxied DNS
 answer is re-evaluated by the native destination policy on every attempt, with
 no transparent fallback, so mixed answers and rebinding cannot carry earlier
 permission. Plans and bundles expose the canonical policy and routing-decision
@@ -5138,6 +5141,8 @@ S206 retains the managed-chain gate's finite proof wait and packet conservation 
 For a single cold direct executable, the exact managed process-object receipt may select the first socket packet before ETW delivers the start event. The receipt must match the launching account and session, canonical executable, creation interval, socket owner, and live process; launcher-mediated ancestry retains its separate proof. Once a socket owner is known to be another PID, the direct receive worker immediately passes that traffic through. Its driver filter observes outbound packets used by selection and client acknowledgements; synthetic inbound replies are injected. An explicit, session-plan-bound exact IP:port grant can admit a local upstream peer, while the listener and other local addresses remain refused by default. The debug report verifies a route-selected generation against the corresponding compatibility observation and keeps process-trace, passive packet, and route receipt authority separate. Recovery can resume an already synchronized cleanup-pending action without duplicating its state transition.
 
 `fragcap bundle debug-report <bundle> --out <file>` derives a separate bounded JSON report from complete or partial route, proxy, compatibility, manifest, and cleanup sources. It does not modify the source bundle. The report replaces exact endpoints and process identity with opaque flow labels, records source gaps and packet-correlation availability, and distinguishes a connected zero-byte tunnel from client transfer. Direct-route calibration may accept an exact final-client receipt with observed bidirectional TCP bytes even when WinDivert consumed the original packet before Npcap retained it; packet evidence stays independently unavailable. A handshake without transfer is not a positive TCP fact.
+
+The bounded native `route.jsonl` journal records each observed operator exclusion as `operator-excluded`, with the rule, original tuple, owner generation, socket epoch and reinjection result. A successful reinjection establishes a return to the network stack. Only a peer observation can confirm delivery. Failed reinjection counts as packet loss. Terminal, compatibility, manifest and debug summaries count candidate decisions separately from selected flows and proxy losses. Missing or partial evidence remains explicit. Proxy silence alone proves no exclusion.
 
 Terminal diagnostics JSON projects `http_head_bytes_before_failure` only when the in-memory connection diagnostic retained an actual head-read failure count. The separate `bundle debug-report` command reads bounded native `proxy.jsonl` and emits `proxy.head_read_failures[]` only when valid counted head-read failures are present. Each row contains numeric connection ID, allowlisted code and boundary, and the exact count from that native record; it omits raw detail, endpoints, head content, and payload. A successful head, clean zero-byte EOF, or unrelated terminal produces no count or bundle failure row, and an empty `head_read_failures` array is omitted. Native artifact and report readers continue to accept earlier records without this optional field.
 

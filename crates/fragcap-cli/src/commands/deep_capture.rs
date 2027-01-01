@@ -187,6 +187,15 @@ fn effective_direct_route(args: &DeepCaptureArgs) -> bool {
     args.direct_route || (!args.controlled_target && args.calibrate.is_none())
 }
 
+fn validate_proxy_bypass(args: &DeepCaptureArgs) -> Result<(), CliError> {
+    if effective_direct_route(args) {
+        deep_capture_api::BypassPolicy::validate_direct_inputs(&args.proxy_bypass)
+    } else {
+        deep_capture_api::BypassPolicy::validate_inputs(&args.proxy_bypass)
+    }
+    .map_err(cli_error_from_library_refusal)
+}
+
 fn launcher_exposure(args: &DeepCaptureArgs) -> deep_capture_api::LauncherProxyExposure {
     match args.launcher_proxy {
         Some(LauncherProxyArg::Native) => deep_capture_api::LauncherProxyExposure::Native,
@@ -488,9 +497,25 @@ impl AuthorizationPlan {
             })?;
         let rendered = serde_json::to_string_pretty(&self.canonical)
             .expect("the authorization plan contains only serializable values");
+        let proxy = &self.canonical["proxy"];
+        let exclusions = if proxy["direct_socket"]["bypass"].is_object() {
+            proxy["normalized_bypass_rules"]
+                .as_array()
+                .filter(|rules| !rules.is_empty())
+                .map(|rules| {
+                    let destinations = rules.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                    format!(
+                        "Final-client traffic matching {} stays on its original route without proxy inspection.\n",
+                        destinations.join(", ")
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         emitter
             .required_human_checked(&format!(
-                "{}Deep Capture authorization plan\n{}{}\n",
+                "{}{exclusions}Deep Capture authorization plan\n{}{}\n",
                 session_ux::authorization_summary(
                     &self.canonical,
                     crate::display::selected_stderr_width(std::io::stderr().is_terminal()),
@@ -2298,6 +2323,7 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
         };
         let context = BundleContext {
             session: &session,
+            direct_route: DirectRouteEvidence::read(&session),
             controlled: snapshot.controlled,
             har_requested: snapshot.artifacts.har,
             key_log_requested: snapshot.artifacts.key_log,
@@ -3006,7 +3032,7 @@ fn build_authorization_plan(
     let bypass = routing
         .bypass
         .as_ref()
-        .expect("child environment routing has a bypass policy");
+        .expect("implemented routing plan carries bypass policy");
     let operator_rules = bypass
         .operator_rules()
         .iter()
@@ -3155,7 +3181,7 @@ fn build_authorization_plan(
             "address_family": compatibility_address_family(args.proxy_family).as_str(),
             "backend": "fragcap-native",
             "backend_version": env!("CARGO_PKG_VERSION"),
-            "dns_policy": "match requested authority before resolution and check every answer",
+            "dns_policy": dns_policy(&routing),
             "environment_variables": environment_variables,
             "environment_effects": environment_effects,
             "inspection": {
@@ -3208,9 +3234,35 @@ fn build_authorization_plan(
     }))
 }
 
+fn dns_policy(plan: &deep_capture_api::RoutingPlan) -> &'static str {
+    if plan.direct_socket.is_some() {
+        "direct routing refuses DNS bypass rules. The proxy checks every resolved answer"
+    } else {
+        "match requested authority before resolution and check every answer"
+    }
+}
+
+fn bypass_dns_matching(plan: &deep_capture_api::RoutingPlan) -> &'static str {
+    if plan.direct_socket.is_some() {
+        "refused-for-direct-bypass"
+    } else {
+        "requested-authority-before-resolution"
+    }
+}
+
+fn direct_bypass_policy() -> Value {
+    json!({
+        "scope": "exact-final-client",
+        "matching": "destination-ip-and-port",
+        "action": "keep-original-route",
+        "dns_rules": "refused",
+    })
+}
+
 fn direct_component_authority(component: &fragcap::deep_capture::DirectSocketComponent) -> Value {
     json!({
         "target_id": component.target_id,
+        "bypass": direct_bypass_policy(),
         "final_role": component.final_role,
         "tcp": component.tcp,
         "udp": component.udp,
@@ -3590,6 +3642,7 @@ pub(crate) fn run_with_outcome(
         ));
     }
     validate_requested_deadlines(args)?;
+    validate_proxy_bypass(args)?;
     if calibration == Some(CalibrationPhase::Reachability) && (args.har || args.key_log) {
         return Err(CliError::usage(
             "reachability calibration does not change trust or produce HAR or TLS key logs",
@@ -3633,8 +3686,6 @@ pub(crate) fn run_with_outcome(
     let bundle = bundle_root(args.bundle.as_deref(), &pending_session_id)?;
     validate_bundle_root(&bundle)?;
     require_prior_recovery_settled()?;
-    deep_capture_api::BypassPolicy::validate_inputs(&args.proxy_bypass)
-        .map_err(cli_error_from_library_refusal)?;
     let mut target_authority =
         validate_authorization_target(&store.borrow(), args, mode, selected_protocol)?;
     let resolved_inspection_scope = target_authority.inspection_scope;
@@ -3997,6 +4048,11 @@ pub(crate) fn run_with_outcome(
         operator_rules: operator_rules.clone(),
         infrastructure: bypass.infrastructure(),
         environment_variables,
+        dns_matching: bypass_dns_matching(routing),
+        direct_bypass: routing
+            .direct_socket
+            .as_ref()
+            .map(|_| direct_bypass_policy()),
     });
     let environment_summary = if routing.effects.is_empty() {
         "none (managed launcher uses its native environment)".to_string()
@@ -4019,7 +4075,7 @@ pub(crate) fn run_with_outcome(
             .join(", ")
     };
     emitter.borrow_mut().required_human(&format!(
-        "Deep Capture routing plan\n  proxy bypass rules: {}\n  session infrastructure: {}\n  managed environment: {}\n  DNS policy: requested name before resolution; every proxied answer checked on every attempt\n  fallback: {}\n",
+        "Deep Capture routing plan\n  proxy bypass rules: {}\n  session infrastructure: {}\n  managed environment: {}\n  DNS policy: {}\n  fallback: {}\n",
         if operator_rules.is_empty() {
             "none".to_string()
         } else {
@@ -4027,6 +4083,7 @@ pub(crate) fn run_with_outcome(
         },
         bypass.infrastructure(),
         environment_summary,
+        dns_policy(routing),
         if authorization_plan.target_authority.resolved_launch.pointer("/managed_launch/direct_alternate").is_some_and(|value| !value.is_null()) {
             "one exact direct client attempt if cold platform creation fails before title dispatch and no game process is present"
         } else {
@@ -5513,8 +5570,74 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, CliError> {
         .collect()
 }
 
+/// Read the native journal once for both artifacts and the terminal summary.
+/// The proxy alone cannot observe a packet kept on its original route.
+struct DirectRouteEvidence {
+    artifact: Value,
+    exclusions: Value,
+}
+
+impl DirectRouteEvidence {
+    fn read(session: &DeepCaptureSession) -> Option<Self> {
+        session.routing.direct_socket.as_ref()?;
+        let prefix = fragcap::deep_capture::read_route_prefix(&session.bundle.join("route.jsonl"));
+        Some(Self::from_prefix(&session.session_id, prefix.as_ref().ok()))
+    }
+
+    fn from_prefix(session: &str, prefix: Option<&fragcap::deep_capture::RoutePrefix>) -> Self {
+        use fragcap::deep_capture::{operator_exclusion_evidence, LifecycleStreamStatus};
+        let prefix = prefix.filter(|route| !session.is_empty() && route.session_id == session);
+        let mut route = artifact(
+            "route-lifecycle",
+            "route.jsonl",
+            "route-lifecycle-events",
+            "sensitive",
+            "application/x-ndjson",
+            true,
+        );
+        if let Some(prefix) = prefix {
+            route["finalization"] = json!(match prefix.status {
+                LifecycleStreamStatus::Complete => "complete",
+                LifecycleStreamStatus::CrashPrefix => "crash-prefix",
+                LifecycleStreamStatus::UnknownVersion => "unknown-version",
+            });
+            route["completeness"] = json!(if prefix.complete() {
+                "complete"
+            } else {
+                "partial"
+            });
+            route["loss"] = match prefix.dropped_events {
+                Some(0) if prefix.complete() => json!({"state":"none","dropped_events":0}),
+                Some(0) | None => json!({"state":"unknown"}),
+                Some(count) => json!({"state":"observed","dropped_events":count}),
+            };
+        } else {
+            route["finalization"] = json!("unavailable");
+            route["completeness"] = json!("unavailable");
+            route["loss"] = json!({"state":"unknown"});
+        }
+        Self {
+            artifact: route,
+            exclusions: operator_exclusion_evidence(prefix),
+        }
+    }
+
+    fn exclusion_summary(&self) -> String {
+        let evidence = &self.exclusions;
+        match evidence["state"].as_str() {
+            Some("unobserved") => "No operator exclusions were observed.\n".into(),
+            Some(state @ ("observed" | "partial")) => format!(
+                "Operator exclusions ({state} evidence) covered {} candidate packets, with {} reinjected and {} lost. Peer delivery is unverified.\n",
+                evidence["observed"], evidence["reinjected"], evidence["lost"],
+            ),
+            _ => "Operator exclusion evidence is unavailable.\n".into(),
+        }
+    }
+}
+
 struct BundleContext<'a> {
     session: &'a DeepCaptureSession,
+    direct_route: Option<DirectRouteEvidence>,
     controlled: bool,
     har_requested: bool,
     key_log_requested: bool,
@@ -5628,7 +5751,7 @@ fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), Cl
     fragcap::deep_capture::publish_final(&ctx.session.bundle, manifest.as_bytes())
         .map_err(|error| CliError::failure(format!("cannot publish final manifest: {error}")))?;
 
-    if ctx.session.routing.direct_socket.is_some() {
+    if let Some(direct) = &ctx.direct_route {
         let report = fragcap::deep_capture::build_route_debug_report(&ctx.session.bundle).map_err(
             |error| CliError::failure(format!("cannot summarize direct route: {error}")),
         )?;
@@ -5639,8 +5762,17 @@ fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), Cl
         let zero_byte = route["zero_byte_connected_flows"].as_u64().unwrap_or(0);
         emitter.event(&Event::DeepCaptureRouteSummary {
             session_id: ctx.session.session_id.clone(),
-            summary: json!({"selected_flows":selected,"client_reachable_flows":reachable,"bidirectional_flows":bidirectional,"zero_byte_connected_flows":zero_byte,"stream_state":route["state"],"dropped_events":route["dropped_events"]}),
+            summary: json!({
+                "selected_flows": selected,
+                "client_reachable_flows": reachable,
+                "bidirectional_flows": bidirectional,
+                "zero_byte_connected_flows": zero_byte,
+                "stream_state": route["state"],
+                "dropped_events": route["dropped_events"],
+                "operator_exclusions": direct.exclusions,
+            }),
         });
+        emitter.terminal_human(&direct.exclusion_summary());
         emitter.terminal_human(&format!(
             "Direct route: {selected} selected, {reachable} reached a client, {bidirectional} transferred bytes both ways, {zero_byte} upstream-connected with zero bytes; evidence {}. Run `fragcap bundle debug-report <bundle> --out <new-file>` for details.\n",
             route["state"].as_str().unwrap_or("unavailable"),
@@ -5945,6 +6077,7 @@ fn routing_policy_json(plan: &deep_capture_api::RoutingPlan) -> serde_json::Valu
         "route_identity": route_identity_for_plan(plan).as_str(),
         "direct_socket": plan.direct_socket.as_ref().map(|component| json!({
             "target_id": component.target_id,
+            "bypass": direct_bypass_policy(),
             "final_role": component.final_role,
             "tcp": component.tcp,
             "udp": component.udp,
@@ -5963,7 +6096,7 @@ fn routing_policy_json(plan: &deep_capture_api::RoutingPlan) -> serde_json::Valu
             .iter()
             .map(|effect| effect.destination.as_str())
             .collect::<Vec<_>>(),
-        "dns_matching": "requested-authority-before-resolution",
+        "dns_matching": bypass_dns_matching(plan),
         "resolved_address_policy": "evaluate-every-answer-every-attempt",
         "fallback": "none",
     })
@@ -5990,7 +6123,10 @@ fn route_identity_for_plan(plan: &deep_capture_api::RoutingPlan) -> Compatibilit
     }
 }
 
-fn routing_decisions_json(observations: &[Observation]) -> serde_json::Value {
+fn routing_decisions_json(
+    observations: &[Observation],
+    direct: Option<&DirectRouteEvidence>,
+) -> serde_json::Value {
     let mut proxied = 0_u64;
     let mut infrastructure = 0_u64;
     let mut refused = 0_u64;
@@ -6008,7 +6144,7 @@ fn routing_decisions_json(observations: &[Observation]) -> serde_json::Value {
             Some(_) => undetermined += 1,
         }
     }
-    json!({
+    let mut decisions = json!({
         "authority": "retained-proxy-observations",
         "proxied": proxied,
         "bypassed": serde_json::Value::Null,
@@ -6018,7 +6154,11 @@ fn routing_decisions_json(observations: &[Observation]) -> serde_json::Value {
         "undetermined": undetermined,
         "bypass_proxy_loss": 0,
         "unobserved_bypass_traffic": "not-inferable-from-proxy-evidence",
-    })
+    });
+    if let Some(direct) = direct {
+        decisions["operator_exclusions"] = direct.exclusions.clone();
+    }
+    decisions
 }
 
 fn compatibility_json(
@@ -6047,7 +6187,7 @@ fn compatibility_json(
             "recommendation_source": ctx.inspection_scope.recommendation_source,
         },
         "routing_policy": routing_policy_json(&ctx.session.routing),
-        "routing_decisions": routing_decisions_json(ctx.observations),
+        "routing_decisions": routing_decisions_json(ctx.observations, ctx.direct_route.as_ref()),
         "direct_route_correlation": direct_route_summary_json(ctx.observations),
         "process_trace": {
             "finalization": process_trace.finalization,
@@ -6261,37 +6401,8 @@ fn manifest_json(
         ),
     ];
     let mut omissions = Vec::new();
-    if ctx.session.routing.direct_socket.is_some() {
-        let mut route = artifact(
-            "route-lifecycle",
-            "route.jsonl",
-            "route-lifecycle-events",
-            "sensitive",
-            "application/x-ndjson",
-            true,
-        );
-        match fragcap::deep_capture::read_route_prefix(&ctx.session.bundle.join("route.jsonl")) {
-            Ok(prefix) => {
-                route["finalization"] = json!(match prefix.status {
-                    fragcap::deep_capture::LifecycleStreamStatus::Complete => "complete",
-                    fragcap::deep_capture::LifecycleStreamStatus::CrashPrefix => "crash-prefix",
-                    fragcap::deep_capture::LifecycleStreamStatus::UnknownVersion =>
-                        "unknown-version",
-                });
-                route["completeness"] = json!(if prefix.complete() {
-                    "complete"
-                } else {
-                    "partial"
-                });
-                route["loss"] = json!({"state": if prefix.dropped_events == Some(0) { "none" } else { "observed" }, "dropped_events": prefix.dropped_events});
-            }
-            Err(_) => {
-                route["finalization"] = json!("unavailable");
-                route["completeness"] = json!("unavailable");
-                route["loss"] = json!({"state":"unknown"});
-            }
-        }
-        artifacts.push(route);
+    if let Some(direct) = &ctx.direct_route {
+        artifacts.push(direct.artifact.clone());
     } else {
         omissions.push(fragcap::deep_capture::manifest_omission(
             "route-lifecycle",
@@ -6466,7 +6577,7 @@ fn manifest_json(
             "listen_addr": ctx.session.listen_addr,
             "listen_port": ctx.session.listen_port,
             "routing_policy": routing_policy_json(&ctx.session.routing),
-            "routing_decisions": routing_decisions_json(ctx.observations),
+            "routing_decisions": routing_decisions_json(ctx.observations, ctx.direct_route.as_ref()),
             "inspection": {
                 "requested_scope": ctx.inspection_scope.requested.as_str(),
                 "effective_scope": ctx.inspection_scope.effective.as_str(),
@@ -7344,6 +7455,15 @@ mod tests {
         });
         assert!(authorization.validate_prepared_route(&prepared).is_ok());
         prepared.routing = RoutingPlan::selected(
+            prepared.endpoint,
+            &["192.0.2.7:443".into()],
+            &prepared.target,
+            LauncherProxyExposure::Native,
+            true,
+        )
+        .unwrap();
+        assert!(authorization.validate_prepared_route(&prepared).is_err());
+        prepared.routing = RoutingPlan::selected(
             endpoint,
             &[],
             &prepared.target,
@@ -7546,6 +7666,78 @@ mod tests {
             planned_route_identity(&args),
             CompatibilityRouteIdentity::SocksOnlyDirectSocketV1
         );
+    }
+
+    #[test]
+    fn bypass_names_require_a_name_aware_route_without_direct_sockets() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        let Some(Command::DeepCapture(mut args)) = Cli::try_parse_from([
+            "fragcap",
+            "deep-capture",
+            "target",
+            "--launch",
+            "--proxy-bypass",
+            "192.0.2.7:443,example.test",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected Deep Capture");
+        };
+        assert_eq!(
+            validate_proxy_bypass(&args).unwrap_err().exit(),
+            Exit::USAGE
+        );
+        args.inspect_scope = InspectionScopeArg::LaunchChain;
+        assert_eq!(
+            validate_proxy_bypass(&args).unwrap_err().exit(),
+            Exit::USAGE
+        );
+        args.controlled_target = true;
+        validate_proxy_bypass(&args).unwrap();
+        args.direct_route = true;
+        assert_eq!(
+            validate_proxy_bypass(&args).unwrap_err().exit(),
+            Exit::USAGE
+        );
+        args.proxy_bypass = vec!["192.0.2.7:443,2001:db8::/32".into()];
+        validate_proxy_bypass(&args).unwrap();
+    }
+
+    #[test]
+    fn direct_exclusions_are_visible_on_native_and_combined_plans() {
+        use deep_capture_api::{
+            LaunchCase, LauncherProxyExposure, LoopbackEndpoint, PreparedTarget,
+        };
+        let target = PreparedTarget {
+            id: 7,
+            handle: "target".into(),
+            launch_case: LaunchCase::DirectExeCold,
+        };
+        let endpoint = LoopbackEndpoint::new("127.0.0.1:41000".parse().unwrap()).unwrap();
+        for exposure in [
+            LauncherProxyExposure::Native,
+            LauncherProxyExposure::SocksOnly,
+            LauncherProxyExposure::HttpAndSocks,
+        ] {
+            let route = deep_capture_api::RoutingPlan::selected(
+                endpoint,
+                &["192.0.2.7:443,192.0.2.7:443".into()],
+                &target,
+                exposure,
+                true,
+            )
+            .unwrap();
+            let authority = direct_component_authority(route.direct_socket.as_ref().unwrap());
+            let policy = routing_policy_json(&route);
+            assert_eq!(policy["operator_rules"], json!(["192.0.2.7:443"]));
+            assert_eq!(authority["bypass"]["matching"], "destination-ip-and-port");
+            assert_eq!(authority["bypass"]["scope"], "exact-final-client");
+            assert_eq!(authority["bypass"]["action"], "keep-original-route");
+            assert_eq!(authority["bypass"]["dns_rules"], "refused");
+            assert_eq!(policy["direct_socket"]["bypass"], authority["bypass"]);
+        }
     }
 
     #[test]
@@ -7988,6 +8180,7 @@ mod tests {
         let observations = [platform, client.clone(), client, unavailable];
         let mut ctx = BundleContext {
             session: &session,
+            direct_route: None,
             controlled: false,
             har_requested: false,
             key_log_requested: false,
@@ -8129,6 +8322,36 @@ mod tests {
     }
 
     #[test]
+    fn operator_exclusions_require_same_session_evidence_and_disclose_gaps() {
+        use fragcap::deep_capture::{LifecycleStreamStatus, RoutePrefix};
+        let mut prefix = RoutePrefix {
+            session_id: "session".into(),
+            events: vec![],
+            status: LifecycleStreamStatus::Complete,
+            dropped_events: Some(0),
+        };
+        for input in [None, Some(&prefix)] {
+            let evidence = DirectRouteEvidence::from_prefix("other", input);
+            let decisions = routing_decisions_json(&[], Some(&evidence));
+            assert_eq!(decisions["operator_exclusions"]["state"], "unavailable");
+            assert!(decisions["operator_exclusions"].get("observed").is_none());
+            assert!(decisions["bypassed"].is_null());
+            assert_eq!(evidence.artifact["completeness"], "unavailable");
+        }
+        let valid = DirectRouteEvidence::from_prefix("session", Some(&prefix));
+        assert_eq!(valid.exclusions["state"], "unobserved");
+        prefix.status = LifecycleStreamStatus::CrashPrefix;
+        let partial = DirectRouteEvidence::from_prefix("session", Some(&prefix));
+        assert_eq!(partial.exclusions["state"], "partial");
+        assert_eq!(partial.artifact["completeness"], "partial");
+        assert_eq!(partial.artifact["loss"]["state"], "unknown");
+        assert!(partial.artifact["loss"].get("dropped_events").is_none());
+        assert!(routing_decisions_json(&[], None)
+            .get("operator_exclusions")
+            .is_none());
+    }
+
+    #[test]
     fn routing_summary_classifies_retained_terminal_outcomes() {
         let successful = observation();
         let mut refused = observation();
@@ -8137,8 +8360,10 @@ mod tests {
         infrastructure.reason = Some("proxy-listener".to_string());
         let mut unknown_failure = observation();
         unknown_failure.reason = Some("connect-timeout".to_string());
-        let summary =
-            routing_decisions_json(&[successful, refused, infrastructure, unknown_failure]);
+        let summary = routing_decisions_json(
+            &[successful, refused, infrastructure, unknown_failure],
+            None,
+        );
         assert_eq!(summary["proxied"], 1);
         assert_eq!(summary["refused"], 1);
         assert_eq!(summary["infrastructure"], 1);
@@ -8157,7 +8382,7 @@ mod tests {
             let mut value = observation();
             value.protocol = "socks5".to_string();
             value.reason = Some(reason.to_string());
-            let summary = routing_decisions_json(&[value]);
+            let summary = routing_decisions_json(&[value], None);
             assert_eq!(summary["proxied"], 1, "reason {reason}");
             assert_eq!(summary["undetermined"], 0, "reason {reason}");
         }

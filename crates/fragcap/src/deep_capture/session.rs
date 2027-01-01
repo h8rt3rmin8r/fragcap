@@ -66,6 +66,11 @@ impl DeepCapture {
         direct_socket: bool,
     ) -> Result<PreparedSession, PreflightRefusal> {
         validate_config(&config)?;
+        if direct_socket {
+            BypassPolicy::validate_direct_inputs(&config.proxy_bypass)?;
+        } else {
+            BypassPolicy::validate_inputs(&config.proxy_bypass)?;
+        }
         let target = adapters.targets.resolve(&config)?;
         if config
             .launch_case
@@ -78,7 +83,6 @@ impl DeepCapture {
         }
         adapters.targets.validate_compatibility(&target, &config)?;
         adapters.artifacts.validate_destination(&config.bundle)?;
-        BypassPolicy::validate_inputs(&config.proxy_bypass)?;
         let endpoint = adapters.endpoints.select()?;
         let capture = adapters.capture.prepare(&config, &target, endpoint)?;
         let routing = RoutingPlan::selected(

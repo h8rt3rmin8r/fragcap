@@ -1,0 +1,2 @@
+<!-- spec-impact: 17.2.1, 26.3 -->
+**2027-01-01 UTC** Apply numeric exclusions only after proving the original client and socket. Refuse hostname rules on any plan with direct routing, including combined launcher plans, because multiple names can share an address. Keep requested-name matching on routes without direct sockets. Count observed decisions per candidate packet and reserve peer delivery claims for independent observations.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded selected-flow route evidence, independent of broad packet pass-through.
+//! Bounded selected-flow and operator exclusion evidence, separate from broad pass-through.
 
 use std::fs;
 use std::io;
@@ -11,17 +11,34 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use fragcap_core::Proto;
 use serde_json::{json, Value};
 
-use super::{read_lifecycle_prefix, LifecycleStreamStatus, LifecycleWriter};
+use super::{read_lifecycle_prefix, BypassRule, LifecycleStreamStatus, LifecycleWriter};
 
 pub const ROUTE_LIFECYCLE: &str = "route.jsonl";
 const MAX_ROUTE_EVENTS: u64 = 8_192;
 const MAX_ROUTE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_IDENTITY_BYTES: usize = 128;
+pub(super) const OPERATOR_EXCLUDED: &str = "operator-excluded";
+const EXCLUSION_REASON: &str = "explicit-proxy-bypass-rule";
 
 #[derive(Debug)]
 pub enum RouteEventKind {
+    /// One proven candidate returned to the original route or lost during reinjection.
+    OperatorExcluded {
+        protocol: Proto,
+        local: SocketAddr,
+        remote: SocketAddr,
+        pid: u32,
+        process_instance_id: String,
+        endpoint_id: u64,
+        open_qpc: i64,
+        first_packet_at_ns: i64,
+        first_packet_clock_error_ns: u64,
+        rule: String,
+        reinjected: bool,
+    },
     Selected {
         protocol: &'static str,
         local: SocketAddr,
@@ -97,6 +114,30 @@ pub enum RouteEventKind {
 impl RouteEventKind {
     fn into_parts(self) -> (&'static str, Value) {
         match self {
+            Self::OperatorExcluded {
+                protocol,
+                local,
+                remote,
+                pid,
+                process_instance_id,
+                endpoint_id,
+                open_qpc,
+                first_packet_at_ns,
+                first_packet_clock_error_ns,
+                rule,
+                reinjected,
+            } => (
+                OPERATOR_EXCLUDED,
+                json!({
+                    "evidence_version": 1, "protocol": match protocol { Proto::Tcp => "tcp", Proto::Udp => "udp" },
+                    "local": local, "remote": remote,
+                    "pid": pid, "process_instance_id": process_instance_id, "endpoint_id": endpoint_id,
+                    "open_qpc": open_qpc, "first_packet_at_ns": first_packet_at_ns,
+                    "first_packet_clock_error_ns": first_packet_clock_error_ns,
+                    "rule": rule, "authority": "operator-policy", "reason": EXCLUSION_REASON,
+                    "disposition": if reinjected { "reinjected" } else { "lost" },
+                }),
+            ),
             Self::Selected {
                 protocol,
                 local,
@@ -196,6 +237,32 @@ impl RouteEventKind {
 
     fn valid(&self) -> bool {
         match self {
+            Self::OperatorExcluded {
+                local,
+                remote,
+                pid,
+                process_instance_id,
+                endpoint_id,
+                open_qpc,
+                first_packet_at_ns,
+                rule,
+                ..
+            } => {
+                *pid > 0
+                    && *endpoint_id > 0
+                    && *open_qpc > 0
+                    && *first_packet_at_ns >= 0
+                    && !process_instance_id.is_empty()
+                    && process_instance_id.len() <= MAX_IDENTITY_BYTES
+                    && !process_instance_id.chars().any(char::is_control)
+                    && local.is_ipv4() == remote.is_ipv4()
+                    && local.port() != 0
+                    && remote.port() != 0
+                    && rule.len() <= MAX_IDENTITY_BYTES
+                    && BypassRule::parse(rule).is_ok_and(|parsed| {
+                        parsed.matches_socket(*remote) && parsed.to_string() == *rule
+                    })
+            }
             Self::Selected {
                 protocol,
                 process_instance_id,
@@ -434,8 +501,87 @@ pub struct RoutePrefix {
     pub dropped_events: Option<u64>,
 }
 
+/// Counts of observed candidate packets, independent of selected flows and proxy outcomes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OperatorExclusionSummary {
+    pub observed: u64,
+    pub reinjected: u64,
+    pub lost: u64,
+    pub tcp: u64,
+    pub udp: u64,
+}
+
+/// Project a validated, session-matched prefix, or `None` if no such evidence is available.
+pub fn operator_exclusion_evidence(route: Option<&RoutePrefix>) -> Value {
+    let mut value = json!({
+        "evidence_version": 1, "authority": "route.operator-excluded",
+        "unit": "candidate-packet", "state": "unavailable"
+    });
+    let Some(prefix) = route else {
+        return value;
+    };
+    let counts = prefix.operator_exclusions();
+    let state = if !prefix.complete() {
+        "partial"
+    } else if counts.observed == 0 {
+        "unobserved"
+    } else {
+        "observed"
+    };
+    value["state"] = json!(state);
+    value["observed"] = json!(counts.observed);
+    value["reinjected"] = json!(counts.reinjected);
+    value["lost"] = json!(counts.lost);
+    value["tcp"] = json!(counts.tcp);
+    value["udp"] = json!(counts.udp);
+    if let Some(dropped) = prefix.dropped_events {
+        value["dropped_events"] = json!(dropped);
+    }
+    value
+}
+
+// Reuse the producer predicates for the protected journal. Reject extra fields,
+// including accidental payloads, and retain the original endpoint on readback.
+fn parse_operator_exclusion(body: &Value) -> Option<RouteEventKind> {
+    if body.as_object()?.len() != 14
+        || body["evidence_version"] != 1
+        || body["reason"] != EXCLUSION_REASON
+        || body["authority"] != "operator-policy"
+    {
+        return None;
+    }
+    let bounded = |key: &str| {
+        body[key]
+            .as_str()
+            .filter(|s| s.len() <= MAX_IDENTITY_BYTES)
+            .map(str::to_owned)
+    };
+    Some(RouteEventKind::OperatorExcluded {
+        protocol: match body["protocol"].as_str()? {
+            "tcp" => Proto::Tcp,
+            "udp" => Proto::Udp,
+            _ => return None,
+        },
+        local: body["local"].as_str()?.parse().ok()?,
+        remote: body["remote"].as_str()?.parse().ok()?,
+        pid: body["pid"].as_u64()?.try_into().ok()?,
+        process_instance_id: bounded("process_instance_id")?,
+        endpoint_id: body["endpoint_id"].as_u64()?,
+        open_qpc: body["open_qpc"].as_i64()?,
+        first_packet_at_ns: body["first_packet_at_ns"].as_i64()?,
+        first_packet_clock_error_ns: body["first_packet_clock_error_ns"].as_u64()?,
+        rule: bounded("rule")?,
+        reinjected: match body["disposition"].as_str()? {
+            "reinjected" => true,
+            "lost" => false,
+            _ => return None,
+        },
+    })
+}
+
 fn valid_route_evidence(kind: &str, body: &Value) -> bool {
     match kind {
+        OPERATOR_EXCLUDED => parse_operator_exclusion(body).is_some_and(|event| event.valid()),
         "receipt-consumed" => body["evidence_version"] == 2,
         "selected-packet-disposition" => match body["disposition"].as_str() {
             Some("consumed" | "lost") => body["evidence_version"] == 2,
@@ -454,6 +600,22 @@ fn valid_route_evidence(kind: &str, body: &Value) -> bool {
 }
 
 impl RoutePrefix {
+    pub fn operator_exclusions(&self) -> OperatorExclusionSummary {
+        let mut counts = OperatorExclusionSummary::default();
+        for event in self
+            .events
+            .iter()
+            .filter(|event| event.kind == OPERATOR_EXCLUDED)
+        {
+            counts.observed += 1;
+            counts.tcp += u64::from(event.fields["protocol"] == "tcp");
+            counts.udp += u64::from(event.fields["protocol"] == "udp");
+            counts.reinjected += u64::from(event.fields["disposition"] == "reinjected");
+            counts.lost += u64::from(event.fields["disposition"] == "lost");
+        }
+        counts
+    }
+
     pub fn complete(&self) -> bool {
         self.status == LifecycleStreamStatus::Complete && self.dropped_events == Some(0)
     }
@@ -468,7 +630,9 @@ pub fn read_route_prefix(path: &Path) -> io::Result<RoutePrefix> {
         ));
     }
     let mut events = Vec::new();
-    let mut dropped = Some(0u64);
+    // The writer emits its gap immediately before the trailer. A crash before
+    // that point cannot establish zero writer loss.
+    let mut dropped = (prefix.status == LifecycleStreamStatus::Complete).then_some(0u64);
     for record in prefix.records {
         match record.get("type").and_then(Value::as_str) {
             Some("route.event") => {
@@ -489,14 +653,16 @@ pub fn read_route_prefix(path: &Path) -> io::Result<RoutePrefix> {
                 let body = fields.get("fields").ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "route event missing body")
                 })?;
-                if !valid_route_evidence(kind, body) {
+                let flow_id = required("flow_id")?;
+                if (kind == OPERATOR_EXCLUDED && flow_id == 0) || !valid_route_evidence(kind, body)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "route event has invalid selected packet evidence",
+                        "route event has invalid packet evidence",
                     ));
                 }
                 events.push(RouteRecord {
-                    flow_id: required("flow_id")?,
+                    flow_id,
                     at_ns: required("at_ns")?,
                     clock_error_ns: fields.get("clock_error_ns").and_then(Value::as_u64),
                     kind: kind.to_owned(),
@@ -532,6 +698,117 @@ pub fn route_stream_size(path: &Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exclusion(protocol: Proto, reinjected: bool) -> RouteEventKind {
+        RouteEventKind::OperatorExcluded {
+            protocol,
+            local: "192.0.2.10:49152".parse().unwrap(),
+            remote: "198.51.100.20:443".parse().unwrap(),
+            pid: 42,
+            process_instance_id: "process-42-100".into(),
+            endpoint_id: 9,
+            open_qpc: 1_234_567,
+            first_packet_at_ns: 1_798_761_600_123_456_789,
+            first_packet_clock_error_ns: 500,
+            rule: "198.51.100.0/24".into(),
+            reinjected,
+        }
+    }
+
+    #[test]
+    fn operator_exclusion_is_closed_and_bound_to_the_original_destination() {
+        assert!(exclusion(Proto::Tcp, true).valid());
+        let (kind, fields) = exclusion(Proto::Udp, false).into_parts();
+        assert_eq!(kind, "operator-excluded");
+        assert_eq!(fields["reason"], "explicit-proxy-bypass-rule");
+        assert!(valid_route_evidence(kind, &fields));
+        for (key, value) in [
+            ("evidence_version", json!(2)),
+            ("authority", json!("ambient")),
+            ("reason", json!("helper-self-excluded")),
+            ("protocol", json!("icmp")),
+            ("pid", json!(0)),
+            ("pid", json!(u64::MAX)),
+            ("process_instance_id", json!("")),
+            (
+                "process_instance_id",
+                json!("x".repeat(MAX_IDENTITY_BYTES + 1)),
+            ),
+            ("endpoint_id", json!(0)),
+            ("open_qpc", json!(0)),
+            ("first_packet_at_ns", json!(-1)),
+            ("first_packet_clock_error_ns", json!(-1)),
+            ("local", json!("invalid")),
+            ("remote", json!("192.0.2.2:443")),
+            ("rule", json!("198.51.100.20:8443")),
+            ("rule", json!("198.51.100.20:0443")),
+            ("rule", json!(".example.invalid")),
+            ("disposition", json!("consumed")),
+            ("payload", json!("unexpected")),
+        ] {
+            let mut invalid = fields.clone();
+            invalid[key] = value;
+            assert!(!valid_route_evidence(kind, &invalid), "{key}");
+        }
+        for key in fields.as_object().unwrap().keys() {
+            let mut missing = fields.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!valid_route_evidence(kind, &missing), "{key}");
+        }
+    }
+
+    #[test]
+    fn operator_exclusion_counts_are_packet_decisions_and_preserve_prefix_loss() {
+        let absent = operator_exclusion_evidence(None);
+        assert_eq!(absent["state"], "unavailable");
+        assert!(absent.get("observed").is_none());
+        let mut prefix = RoutePrefix {
+            session_id: "session-test".into(),
+            events: vec![],
+            status: LifecycleStreamStatus::Complete,
+            dropped_events: Some(0),
+        };
+        assert_eq!(
+            operator_exclusion_evidence(Some(&prefix))["state"],
+            "unobserved"
+        );
+        for (index, event) in [
+            exclusion(Proto::Tcp, true),
+            exclusion(Proto::Udp, true),
+            exclusion(Proto::Udp, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (kind, fields) = event.into_parts();
+            prefix.events.push(RouteRecord {
+                flow_id: 1,
+                at_ns: 1_798_761_600_123_457_000 + index as u64,
+                clock_error_ns: Some(500),
+                kind: kind.into(),
+                fields,
+            });
+        }
+        let counts = operator_exclusion_evidence(Some(&prefix));
+        assert_eq!(counts["authority"], "route.operator-excluded");
+        assert_eq!(counts["state"], "observed");
+        assert_eq!(counts["unit"], "candidate-packet");
+        assert_eq!(counts["observed"], 3);
+        assert_eq!(counts["tcp"], 1);
+        assert_eq!(counts["udp"], 2);
+        assert_eq!(counts["reinjected"], 2);
+        assert_eq!(counts["lost"], 1);
+        prefix.dropped_events = Some(4);
+        let incomplete = operator_exclusion_evidence(Some(&prefix));
+        assert_eq!(incomplete["state"], "partial");
+        assert_eq!(incomplete["observed"], 3);
+        assert_eq!(incomplete["dropped_events"], 4);
+        prefix.status = LifecycleStreamStatus::CrashPrefix;
+        prefix.dropped_events = None;
+        let crash = operator_exclusion_evidence(Some(&prefix));
+        assert_eq!(crash["state"], "partial");
+        assert!(crash.get("dropped_events").is_none());
+    }
 
     #[test]
     fn packet_omission_schema_rejects_invalid_dispositions() {

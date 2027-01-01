@@ -367,7 +367,13 @@ fn report_requires_client_response_and_omits_route_identity() {
         "proxy-connected-without-client-reachability-proof"
     );
     let serialized = incomplete.to_string();
-    assert_eq!(incomplete["transformations"].as_array().unwrap().len(), 5);
+    let transformations = incomplete["transformations"].as_array().unwrap();
+    assert_eq!(transformations.len(), 6);
+    assert!(transformations.iter().any(|item| {
+        item["source"] == "route.operator-excluded"
+            && item["operation"] == "count-candidates-and-omit-identities-and-rules"
+            && item["output"] == "route.operator_exclusions"
+    }));
     for secret in [
         "192.0.2.10",
         "198.51.100.20",

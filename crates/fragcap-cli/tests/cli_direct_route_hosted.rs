@@ -958,6 +958,40 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
     let binary = PathBuf::from(std::env::var_os("FRAGCAP_WINDOWS_BINARY").unwrap());
     let scratch = PathBuf::from(std::env::var_os("FRAGCAP_WINDOWS_SCRATCH").unwrap());
     std::fs::create_dir_all(&scratch).unwrap();
+
+    // The ordinary game route is direct even without an explicit --direct-route.
+    let rejected = tempfile::tempdir_in(&scratch).unwrap();
+    let response = native_command(&binary)
+        .args([
+            "--json",
+            "deep-capture",
+            "--id",
+            "75000",
+            "--launch",
+            "--authorize-stdin",
+            "--proxy-bypass",
+            "192.0.2.7:443,example.test",
+            "--local-db",
+        ])
+        .arg(rejected.path().join("unused.db"))
+        .arg("--bundle")
+        .arg(rejected.path().join("unused-bundle"))
+        .env("FRAGCAP_SESSION_DIR", rejected.path().join("sessions"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let detail = String::from_utf8(response.stderr).unwrap();
+    assert_eq!(response.status.code(), Some(2), "{detail}");
+    assert!(
+        detail.contains("direct routing cannot verify hostname rule"),
+        "{detail}"
+    );
+    assert!(detail.contains("IP address"), "{detail}");
+    assert!(!detail.contains("deep_capture.authorization_plan"));
+    assert!(!detail.contains("deep_capture.proxy_started"));
+    assert!(rejected.path().read_dir().unwrap().next().is_none());
+    rejected.close().unwrap();
+
     let local = scratch.join("direct-cli.db");
     let bundle = scratch.join("direct-cli-bundle");
     let mut store = Store::open(&local).unwrap();
@@ -994,6 +1028,8 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
             "launch-chain",
             "--launcher-proxy",
             "http-and-socks",
+            "--proxy-bypass",
+            "192.0.2.7:443,[::ffff:192.0.2.7]:443",
             "--authorize-stdin",
             "--controlled-target",
             "--local-db",
@@ -1019,6 +1055,16 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
                 "child-environment+direct-socket-v1"
             );
             assert!(record["plan"]["proxy"]["direct_socket"].is_object());
+            let proxy = &record["plan"]["proxy"];
+            assert_eq!(
+                proxy["normalized_bypass_rules"],
+                serde_json::json!(["192.0.2.7:443"])
+            );
+            let bypass = &proxy["direct_socket"]["bypass"];
+            assert_eq!(bypass["scope"], "exact-final-client");
+            assert_eq!(bypass["matching"], "destination-ip-and-port");
+            assert_eq!(bypass["action"], "keep-original-route");
+            assert_eq!(bypass["dns_rules"], "refused");
             writeln!(stdin, "{}", record["plan_id"].as_str().unwrap()).unwrap();
             stdin.flush().unwrap();
         }
@@ -1036,6 +1082,48 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
     assert!(events
         .iter()
         .any(|event| event["event"] == "deep_capture.complete"));
+    let event = |name: &str| events.iter().find(|event| event["event"] == name).unwrap();
+    let proxy = &event("deep_capture.authorization_plan")["plan"]["proxy"];
+    let routing = event("deep_capture.routing_plan");
+    assert_eq!(routing["operator_rules"], proxy["normalized_bypass_rules"]);
+    assert_eq!(routing["direct_bypass"], proxy["direct_socket"]["bypass"]);
+    assert_eq!(routing["dns_matching"], "refused-for-direct-bypass");
+
+    let complete = event("deep_capture.complete");
+    let terminal = event("deep_capture.route_summary");
+    assert_eq!(terminal["session_id"], complete["session_id"]);
+    let exclusions = &terminal["summary"]["operator_exclusions"];
+    assert_eq!(exclusions["evidence_version"], 1);
+    assert_eq!(exclusions["authority"], "route.operator-excluded");
+    assert_eq!(exclusions["unit"], "candidate-packet");
+    assert_eq!(exclusions["state"], "unobserved");
+    for field in [
+        "observed",
+        "reinjected",
+        "lost",
+        "tcp",
+        "udp",
+        "dropped_events",
+    ] {
+        assert_eq!(exclusions[field], 0, "{field}: {exclusions}");
+    }
+    let effective = Path::new(complete["bundle_effective"].as_str().unwrap());
+    let compatibility: Value =
+        serde_json::from_slice(&std::fs::read(effective.join("compatibility.json")).unwrap())
+            .unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(effective.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(compatibility["session_id"], complete["session_id"]);
+    assert_eq!(manifest["session_id"], complete["session_id"]);
+    for decisions in [
+        &compatibility["routing_decisions"],
+        &manifest["proxy"]["routing_decisions"],
+    ] {
+        assert_eq!(&decisions["operator_exclusions"], exclusions);
+        assert_eq!(decisions.get("bypassed"), Some(&Value::Null));
+        assert_eq!(decisions["bypass_proxy_loss"], 0);
+    }
+
     let store = Store::open(&local).unwrap();
     let facts = store.compatibility_facts_for_target(row_id).unwrap();
     assert!(
