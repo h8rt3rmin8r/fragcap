@@ -106,6 +106,8 @@ pub struct CaptureOutcome {
 
 #[derive(Default)]
 pub struct CaptureTiming {
+    /// Actual platform title dispatch, separate from admission to the one-shot gate.
+    pub dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
     pub capture_prepare_elapsed: Option<std::time::Duration>,
     pub capture_prepare_completed: bool,
     pub acquisition_elapsed: Option<std::time::Duration>,
@@ -1253,12 +1255,13 @@ fn dispatch_prepared_platform(
     config: &EffectiveConfig,
     session: &mut CaptureSession,
     emitter: &mut Emitter,
-) {
+) -> fragcap::deep_capture::DispatchOutcome {
+    use fragcap::deep_capture::DispatchOutcome;
     if let Some(fragcap::managed_launch::ManagedLaunch::Platform(platform)) = &config.launch {
         if let Err(error) = verify_existing_platform_root(platform) {
             emitter.progress(&format!("platform title dispatch withheld: {error}"));
             session.on_platform_dispatch_failure();
-            return;
+            return DispatchOutcome::Withheld;
         }
         let client_image = platform
             .stages()
@@ -1274,20 +1277,23 @@ fn dispatch_prepared_platform(
             {
                 emitter.progress("platform title dispatch withheld because a game-image process is already running");
                 session.on_platform_dispatch_failure();
-                return;
+                return DispatchOutcome::Withheld;
             }
             (Some(_), Ok(_)) => {}
             _ => {
                 emitter.progress("platform title dispatch withheld because current game process state is unavailable");
                 session.on_platform_dispatch_failure();
-                return;
+                return DispatchOutcome::Withheld;
             }
         }
         if let Err(error) = platform.dispatch_title() {
             emitter.progress(&format!("platform title dispatch failed: {error}"));
             session.on_platform_dispatch_failure();
+            return DispatchOutcome::Failed;
         }
+        return DispatchOutcome::Issued;
     }
+    DispatchOutcome::NotApplicable
 }
 
 /// The live, streaming driver. Distinct from the offline two-phase path because
@@ -1311,7 +1317,7 @@ fn capture_live(
     fire_interrupt: bool,
     sink_failure_is_clean: bool,
     process_evidence: &mut CaptureProcessEvidence,
-    timing: Option<&mut CaptureTiming>,
+    mut timing: Option<&mut CaptureTiming>,
 ) -> Result<CaptureOutcome, CliError> {
     use std::time::{Duration, Instant};
 
@@ -1559,7 +1565,10 @@ fn capture_live(
                         }
                     }
                     if existing_platform && platform_dispatch.observe(&session.role_bindings()) {
-                        dispatch_prepared_platform(config, &mut session, emitter);
+                        let dispatch = dispatch_prepared_platform(config, &mut session, emitter);
+                        if let Some(timing) = timing.as_deref_mut() {
+                            timing.dispatch = Some(dispatch);
+                        }
                     }
                 }
             }
@@ -1671,7 +1680,10 @@ fn capture_live(
                     publish_managed_bindings(&session, process_evidence, &publisher);
                 }
                 if is_active(&session) && platform_dispatch.observe(&bindings) {
-                    dispatch_prepared_platform(config, &mut session, emitter);
+                    let dispatch = dispatch_prepared_platform(config, &mut session, emitter);
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.dispatch = Some(dispatch);
+                    }
                 }
                 if session.acquired() {
                     acquired_at = Some(event_at);

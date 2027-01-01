@@ -68,13 +68,15 @@ truncation remain authoritative. A TLS key log is an analyzer aid produced by
 the proxy side of the session. It is not a key extracted from the selected
 process.
 
-## v0.11.0 direct route
+## Direct routing for the final game
 
 v0.11.0 introduced `fragcap deep-capture <target> --launch --direct-route` and a guided-calibration case for the composite child-environment and direct-socket route. v0.11.2 retires the separate calibration command and selects the signed exact final-game direct TCP or supported UDP route for ordinary `fragcap deep-capture <target> --launch`. It requires Administrator and the packaged WinDivert 2.2.2-A x64 component. Steam and publisher launchers keep native networking in ordinary game-only capture; explicit full-chain scope may expose them to an authorized SOCKS-only or HTTP-and-SOCKS proxy environment.
 
-Historical calibration stores the composite route identity `child-environment+direct-socket-v1` separately from earlier `child-environment-v1` facts. Current captures record route and protocol evidence as they run; historical facts remain readable diagnostic context and do not block a new ordinary capture. A positive direct-route fact needs a correlated original final-client flow, a native proxy observation, and independently retained packet evidence. Launcher-only traffic, proxy traffic from the environment route, missing owner proof, and an old environment-only positive fact do not qualify the composite route.
+A positive direct-route fact requires a verified original final-game owner, a matching in-window proxy observation and either a matching original packet or verified transfer on the client leg. The transfer can establish that the route carried bytes when an original packet is missing. It cannot supply the missing packet, establish complete correlation or prove that an application exchange was readable. Environment-only history and launcher traffic cannot qualify the game route.
 
-The route result is separate from inspection: **selected** means the exact original flow reached the proxy; **inspected** means supported application semantics were observed; **opaque** means routing succeeded without readable semantics; **bypassed** means the packet was reinjected without selected ownership; **refused** names a routing, trust, protocol, or resource boundary; **packet-only** is Capture evidence without a qualifying proxy observation. Candidate queue and worker failures retain explicit loss and cleanup outcomes. WinDivert queue loss before packet delivery is not measurable by the route counters.
+**Selected** identifies a routing decision. Check transfer separately. **Inspected** requires application evidence, while **opaque** means the content remained unreadable. A refusal can occur during routing, trust verification or protocol handling. Check the reason for each flow. Capture may retain packets without a qualifying proxy observation. Candidate queue and worker losses remain explicit. WinDivert queue loss before delivery is unmeasurable.
+
+In builds with S220, `--proxy-bypass` can keep an exact destination IP, optionally with port, or an IP range on its original route. A matching game packet is an operator exclusion, distinct from an unrelated packet left alone for lack of ownership. Direct routing refuses hostname rules before effects. Published v0.11.2 does not honor exclusions on direct sockets.
 
 ## Local target matrix
 
@@ -131,7 +133,7 @@ fragcap deep-capture sample-target --launch
 
 v0.11.2 no longer requires a separate calibration run or prior positive proxy-routing fact. Preparation resolves the exact stored target, managed launch, game executable, routing strategy, loopback family, output, and cleanup obligations before the complete plan is authorized. The final game uses the direct route; Steam and publisher helpers receive no Fragcap proxy URL. `--inspect-scope auto` selects only the final game. The process chain is still observed for ownership and packet attribution.
 
-A successful launch or written bundle is not a claim that a flow was inspectable. Review packet attribution, accepted proxy connections, per-flow classification, protocol and TLS outcomes, omitted evidence, and cleanup independently. Unknown and encrypted observations remain unknown or encrypted; they do not become positive plaintext claims. The same evidence is recorded in the first run and later runs.
+A verified running Steam instance can receive the title dispatch without restarting Steam. The warm platform and game stay open after observation, though routed connections can end. A cold launch can include a reviewed alternate for a verified executable if Steam cannot start, the game is absent and no title dispatch occurred. A failed or uncertain dispatch is never permission to start a second copy.
 
 To author a missing target, use the target commands. An appinfo executable can be a launch hint rather than the final client; confirm the correct game executable before inspecting it. Historical compatibility rows remain readable and can show routing changes over time, but absent or stale rows do not block ordinary capture.
 ### Ordinary desktop access
@@ -158,27 +160,11 @@ Byte and file totals describe collected bundle contents. Owner-registry metadata
 
 Controlled Windows tests use synthetic bundles, actual ordinary reads and explicitly labeled group-denied or unrelated-access equivalents. They compare complete fixture bytes, last-write times and sibling permissions and prove truthful denied/partial outcomes. No real game, owner-sensitive bundle, actual elevated Administrators-owned fixture or second human account was exercised. Universal field behavior and a separate release are not claimed.
 
-Current source S169 corrects required loopback acquisition, exact listener filter continuity and stage-bound TCP endpoint orientation under #468. When accepted proxy traffic still lacks eligible final-client correlation, the result remains inconclusive. Closed reason counts distinguish absent flows, withheld or bounded history, acquisition-buffer gaps, outside-window packets and unresolved/conflicting ownership over retained observation-window records. The supported next action is `fragcap doctor` to inspect Npcap loopback readiness, followed by retained evidence inspection; this does not prove ownership or authorize a new measurement. Gameplay retry is not a known remedy. The route-owner action remains visible with its finite normal-shutdown deadline while the proxy is active. Successful cleanup establishes resource release only. Controlled real socket endpoints and synthesized packet frames prove the source contracts; no live driver or real-game compatibility is claimed.
+### Reading a capture attempt
 
-```text
-Observed case evidence
+Start with the exact session and route. Check whether a launch request was issued, the final client appeared, an eligible route transferred bytes, and an application exchange was recorded. A supported TLS handshake on both sides can still end before any application request. A launcher request, even one with a response, leaves game inspection unproven. Check [Capture outcomes](/docs/reference/output-formats#capture-outcomes) in builds with S221.
 
-Connections accepted:          6
-Connections completed:         0
-Connections failed:            6
-HTTP/1 exchanges completed:    7
-Cause protocol:                5
-Cause timeout:                 1
-
-Calibration verdict
-
-Attempted case:                  inconclusive
-Attempt reason:                  final-client-correlation-missing
-Current applicable readiness:    incomplete
-Next action:                     fragcap doctor (inspect loopback acquisition readiness)
-```
-
-This abbreviated synthetic example retains the four-space gap after the longest actual label in each block. Full reports additionally expose the exact case, independent artifact/process/cleanup fields, remaining work, and reason codes.
+Compare a later attempt using `fragcap targets show sample-target --json`. Product version, target, scope and route changes can make earlier measurements inapplicable. History remains useful for diagnosis. It never replaces authorization or blocks a first attempt. Inspect the bundle for packet loss, omitted records, fact-write results and cleanup even when the command finishes successfully.
 
 ### Advanced launcher route
 

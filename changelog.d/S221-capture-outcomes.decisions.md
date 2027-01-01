@@ -1,0 +1,2 @@
+<!-- spec-impact: 17.2.1, 26.3 -->
+**2027-01-01 UTC** Use a versioned optional outcome summary so existing bundles remain readable. Match the session, eligible game connection and observation window before crediting an exchange. Keep cleanup, session finalization and evidence completeness independent. Only an explicit operator answer records gameplay. Retain #622 for final verification of the platform and delayed TLS behavior tracked in #610 and #613.

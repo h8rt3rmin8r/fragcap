@@ -42,7 +42,7 @@ The primary file is `.fcapng`, ordinary pcapng with attribution in standard pack
 
 ## Deep Capture: explicit proxy observations beside Capture
 
-Deep Capture starts from one stored target. Its read-only authorization preparation resolves the launch case, exact profile, client executable, platform root and dispatch where applicable, current compatibility evidence, proxy backend, bundle path, normalized routing policy, and exact process-local CA identity before creating the session directory, reserving the listener, or starting Capture and the proxy. Facade preflight independently prepares and compares that launch authority before selecting an endpoint, then execution consumes the retained preparation.
+Deep Capture starts from one stored target. Its read-only authorization preparation resolves the launch case, exact profile, client executable, platform root and dispatch where applicable, available compatibility evidence, proxy backend, bundle path, normalized routing policy, and exact installation CA identity before creating the session directory, reserving the listener, or starting Capture and the proxy. Facade preflight independently prepares and compares that launch authority before selecting an endpoint, then execution consumes the retained preparation.
 
 ```mermaid
 flowchart TB
@@ -53,34 +53,34 @@ flowchart TB
   preflight -->|eligible| prepare["Prepared session"]
   prepare --> capture["Ordinary Capture"]
   prepare --> proxy["Native loopback proxy"]
-  proxy --> trust["Current-user CA trust"]
+  proxy --> trust["Verify installation CA and signer"]
   trust --> launch["Managed target launch"]
   launch --> observations["Proxy observations"]
   proxy --> observations
   capture --> correlate["Structured correlation"]
   observations --> correlate
   correlate --> cleanup["Session cleanup"]
-  trust --> cleanup
+  proxy --> cleanup
   cleanup --> bundle["Manifest-indexed bundle"]
 ```
 
-S207 ordinary Deep Capture needs exact stored target and managed launch authority, but does not require a prior positive calibration fact. It scopes inspection to the final game and gives Steam and publisher helpers no Fragcap proxy URL. The exact final-game direct route requires its Windows driver and Administrator. Each capture records routing and protocol evidence, including failures and unknowns. Warm applications remain operator-owned; explicit close-and-retry observes normal operator shutdown before a fresh plan. The [compatibility reference](/docs/reference/deep-capture-compatibility) carries the traffic and launch limits.
+Ordinary Deep Capture needs a stored target and a managed launch. No prior calibration is required. Eligible final-game sockets use the Windows direct route, which requires its packaged component and Administrator. Steam and publisher helpers keep native networking. A verified existing Steam instance can receive one title dispatch. Its game and platform remain open when observation ends. A new cold plan can require operator-owned normal shutdown. See [Deep Capture compatibility](/docs/reference/deep-capture-compatibility) for the exact launch and inspection limits.
 
-After preflight, fragcap starts its native loopback proxy, manages any authorized CA trust, opens the ordinary Capture backend, and launches the target with the authorized game-scoped route. The preflight does not prove that Npcap is available, the process is elevated, or a selected interface can be opened; `fragcap doctor` reports that environment readiness, and a later Capture startup failure is recorded through cleanup and the partial or failed bundle path. The proxy and packet paths run beside each other. Traffic can appear in packet truth without producing an application observation.
+After preflight, fragcap starts its native loopback proxy, checks the installation CA and signer, opens the ordinary Capture backend, and launches the target with the authorized game-scoped route. The preflight does not prove that Npcap is available, the process is elevated, or a selected interface can be opened; `fragcap doctor` reports that environment readiness, and a later Capture startup failure is recorded through cleanup and the partial or failed bundle path. The proxy and packet paths run beside each other. Traffic can appear in packet truth without producing an application observation.
 
 ## Trust and routing boundaries
 
 | Boundary | Trigger | Scope and owner | Cleanup or refusal |
 | --- | --- | --- | --- |
 | Compatibility | A managed target and prepared exact route | One selected stored target and final-game identity, evaluated by fragcap | Unsupported or ambiguous preparation refuses before proxy, trust, launch, or bundle effects; absent prior facts do not refuse |
-| Authorization | Exact versioned plan identifier | One target launch authority, process-local CA, routing policy, artifact set, deadline set, and cleanup contract | Output failure, decline, incomplete input, mismatch, expiry, or drift leaves session effects absent |
+| Authorization | Exact versioned plan identifier | One target launch authority, installation CA, routing policy, artifact set, deadline set, and cleanup contract | Output failure, decline, incomplete input, mismatch, expiry, or drift leaves session effects absent |
 | Proxy | Successful authorization and resource preflight | One fragcap-owned native listener and bounded task set on a loopback port | The listener, tasks, and ephemeral proxy material receive recorded cleanup outcomes |
-| CA trust | The exact trust action inside the authorized plan | The exact fragcap-owned CA in the current user's Root store | fragcap attempts removal and records the exact identity and result |
+| CA trust | Installation or explicit elevated CA management | One machine installation CA in `LocalMachine/Root` | Session cleanup preserves the installation CA. Exact removal is a separate reviewed action. |
 | Target routing | Prepared managed launch | Exact final-game direct route; optional explicit launcher proxy exposure | No system-wide proxy fallback is attempted |
 
 Interactive execution displays and confirms one complete plan on a complete input line. Structured execution uses `--authorize-stdin` and returns only the exact current plan identifier in the same process. A failed plan write, expired prepared CA, or target change at either revalidation boundary refuses. Before producing a new plan, fragcap inspects prior-session recovery records without mutation and directs pending recovery to `fragcap doctor --fix`; approval for a new session never authorizes cleanup from an older one. Trust is never silently added to the local-machine store or broadened to an unrelated CA. The former Deep Capture `--trust-ca` and `--yes` booleans are rejected migration inputs.
 
-Proxy visibility depends on actual target behavior. Intentional bypass is declared scope rather than proxy loss; bypassed or unrouted flows can appear in packet truth without application semantics. HTTPS inspection depends on acceptance of the machine installation CA. Pinning is never bypassed. Generic streams and datagrams retain bounded byte evidence without inventing application meaning, while refusals and classification preserve what was actually observed.
+Proxy visibility depends on actual target behavior. An intentional exclusion can appear in packet capture without application semantics. See the source and release limits for [direct routing](/docs/reference/deep-capture-compatibility#direct-routing-for-the-final-game). HTTPS inspection depends on acceptance of the machine installation CA. Pinning is never bypassed. Generic streams and datagrams retain bounded byte evidence without inventing application meaning, while refusals and classification preserve what was actually observed.
 
 ## Output authority and correlation
 
@@ -97,7 +97,7 @@ The [session bundle](/docs/glossary/file-and-wire-formats#session-bundle) keeps 
 
 Proxy observations carry session, connection, and where applicable stream identities. Correlation reconciles after collection against timestamped packet-flow ownership. Ambiguous and unavailable matches stay explicit; neither timing similarity nor content similarity invents a process owner. Artifact finalization, completeness, loss, session outcome, cleanup outcome, and traffic inspectability remain separate dimensions.
 
-This is the high-level authority model. The [CLI reference](/docs/reference/cli#deep-capture) defines the command surface. The getting-started guide shows a [bounded session](/docs/getting-started#6-start-deep-capture) and [bundle and cleanup review](/docs/getting-started#8-review-the-bundle-and-cleanup).
+The [CLI reference](/docs/reference/cli#deep-capture) defines the commands. The getting-started guide shows how to [review the Deep Capture plan](/docs/getting-started#7-review-the-deep-capture-plan) and [check the bundle and cleanup](/docs/getting-started#8-review-the-bundle-and-cleanup).
 
 ## External dependency boundaries
 

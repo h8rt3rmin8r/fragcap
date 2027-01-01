@@ -8,17 +8,7 @@ Functional as of 0.2.0, the first functional release. This crate re-exports the 
 
 ## About fragcap
 
-fragcap is a passive, process-attributed network capture tool for Windows,
-written in Rust. Packet capture is a solved problem; attribution is not.
-Standard tooling captures at the network driver, below the socket layer, where
-the association between a packet and the process that produced it has already
-been discarded. fragcap reconstructs that association for game clients
-launched indirectly through platform and publisher launchers, and writes it
-into an extended pcapng profile that unmodified analyzers still read as
-ordinary pcapng.
-
-It observes. It does not modify traffic, and it does not reach inside the
-processes it names.
+Fragcap observes Windows game traffic from outside the target process. Passive Capture records packets and process attribution in standard-readable pcapng. Deep Capture adds an explicitly authorized local proxy. By default the launchers use native networking and inspection applies to the verified final game.
 
 ## This crate
 
@@ -26,7 +16,7 @@ The library is the product; the command line tool is one consumer of it. Anythin
 
 ## Stable Deep Capture API
 
-Enable the `deep-capture` feature and import new integrations from `fragcap::deep_capture::api`. That module carries the explicit version-one compatibility contract, checked builders, coordinator and adapter ownership, cooperative cancellation, production native backend entry point, observations, artifacts, recovery, and terminal reporting. Existing top-level `fragcap::deep_capture` exports remain available for compatibility but are not an additional stability promise.
+Enable the `deep-capture` feature and import new integrations from `fragcap::deep_capture::api`. That module carries the explicit version 2 compatibility contract, checked builders, coordinator and adapter ownership, cooperative cancellation, production native backend entry point, observations, artifacts, recovery, and terminal reporting. Existing top-level `fragcap::deep_capture` exports remain available for compatibility but are not an additional stability promise.
 
 `SessionConfigBuilder` and `AdapterSetBuilder` are the additive construction paths. `DeepCaptureSession`, adapter sets, and their injected trait objects are serial and thread-confined; `CancellationToken` is cloneable, `Send`, and `Sync`. Cancellation is checked before effects and between adapter calls. An in-flight adapter cannot be preempted and must honor its finite `Budget`.
 
@@ -40,8 +30,6 @@ cargo run -p fragcap --example native-deep-capture --features deep-capture
 
 Apache-2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
 
-npcap is required at runtime but is never bundled, downloaded, or installed by
-fragcap, and its Software Development Kit is never vendored. Obtain it from
-[npcap.com](https://npcap.com) and review its license terms there.
+Live packet capture requires Npcap. Fragcap does not bundle the driver or SDK. See [Npcap](https://npcap.com) for licensing and the [setup guide](https://fragcap.com/docs/getting-started) for installation options.
 
 [repo]: https://github.com/h8rt3rmin8r/fragcap

@@ -65,13 +65,13 @@ fragcap capture --process sample.exe --out capture.fcapng
 
 | Option | Values | Default | Availability | Meaning |
 | --- | --- | --- | --- | --- |
-| `--catalog-db` | open | none | all | Override `FRAGCAP_CATALOG_DB`, then `%APPDATA%\fragcap\catalog.db`, for target context. The managed path is not required. |
+| `--catalog-db` | open | none | all | Override `FRAGCAP_CATALOG_DB`, then `%USERPROFILE%\.fragcap\roaming\catalog.db`, for target context. The managed path is not required. |
 | `--direction` | `both`, `in`, `out` | `both` | all | Record the requested flow direction. Non-default directional output filtering is not yet enforced. |
 | `-d`, `--duration` | open | none | all | Stop after a duration measured from arm, such as `30s`, `5m`, or `2h`. |
 | `--id` | open | none | all | Select a stored target by durable numeric identifier. |
 | `-i`, `--interface` | open | none | all | Select a capture interface; repeat for more than one. |
 | `--launch` | open | `false` | all | Start an eligible prepared stored target through its declared managed launch, then capture. |
-| `--local-db` | open | none | all | Override `FRAGCAP_LOCAL_DB`, then `%APPDATA%\fragcap\local.db`, for stored-target resolution. The managed path is not required. |
+| `--local-db` | open | none | all | Override `FRAGCAP_LOCAL_DB`, then `%USERPROFILE%\.fragcap\roaming\local.db`, for stored-target resolution. The managed path is not required. |
 | `--loopback` | open | `false` | all | Include the loopback adapter. |
 | `--max-bytes` | open | none | all | Stop after a byte count using an integer plus `b`, `kb`, `mb`, or `gb`. |
 | `--max-packets` | open | none | all | Stop after this many captured packets. |
@@ -127,8 +127,13 @@ authorization. The ordinary path scopes inspection to the final game and uses
 the exact final-client direct route.
 
 ```powershell
-fragcap deep-capture sample-target --launch --har --key-log
 fragcap deep-capture sample-target --launch
+```
+
+Choose a different example only when you need the additional inspection scope or sensitive outputs.
+
+```powershell
+fragcap deep-capture sample-target --launch --har --key-log
 fragcap deep-capture sample-target --launch --inspect-scope launch-chain --launcher-proxy socks-only
 ```
 
@@ -138,8 +143,9 @@ fragcap deep-capture sample-target --launch --inspect-scope launch-chain --launc
 | `--retain-bundle` | open | `false` | all | Retain generated evidence until explicit cleanup. Otherwise generated history uses 30 days, 20 completed sessions and 2 GiB. Explicit `--bundle` is always retained. |
 | `--output-recipient` | open | none | all | Exact Windows recipient SID. Requires an explicit `--bundle`; an ordinary-account authenticated helper proves a recipient that default desktop resolution cannot establish. |
 | `--authorize-stdin` | open | `false` | all | Select prompt-free authorization. Read the emitted plan, return its exact `plan-v1` identifier plus one LF on standard input in the same process, and keep the event stream open. Required with `--json`. |
+| `--report-gameplay` | open | `false` | all | In builds with S221, request one optional interactive report after session cleanup. Enter `observed` or `not-observed` for this run. An empty or unavailable answer leaves gameplay unknown. Conflicts with `--authorize-stdin`. |
 | `--catalog-db` | open | none | all | Override `FRAGCAP_CATALOG_DB`, then the managed per-user catalog store. |
-| `-d`, `--duration` | open | none | all | Set the observation bound measured from arm; it defaults to `60s` and accepts a positive duration up to `5m`. Unsupported values are refused before session effects. |
+| `-d`, `--duration` | open | none | all | Observe after verified final-client acquisition. Simple launches default to `60s` and multistage launches to `120s`. |
 | `--har` | open | `false` | all | Write an HTTP-oriented projection when HTTP semantics are observable. |
 | `--id` | open | none | all | Select a stored target by durable identifier. |
 | `--inspect-scope` | `auto`, `game`, `launch-chain` | `auto` | all | Resolve the inspection decision before effects. `auto` selects the final game. `launch-chain` explicitly expands inspection to managed launch roles. |
@@ -160,24 +166,14 @@ fragcap deep-capture sample-target --launch --inspect-scope launch-chain --launc
 | `--proxy-allow-destination` | open | none | all | Authorize one exact upstream IP and port in the session plan, including a local peer. Repeat for more endpoints; the proxy listener remains refused. |
 | `--proxy-family` | `ipv4`, `ipv6` | `ipv4` | all | Bind the exact loopback family authorized by this session. No wildcard or automatic family fallback is used. |
 | `--target` | open | none | all | Explicit form of the stored-target selector. |
-| `--restart-warm` | open | `false` | all | Wait while the operator closes a warm application normally, then freshly prepare and authorize the cold launch. |
-| `--wait` | open | none | all | Set the target acquisition timeout. |
+| `--restart-warm` | open | `false` | all | Wait while you close an application normally, then prepare and authorize a fresh cold launch. The ordinary game path can use a verified existing Steam process. |
+| `--wait` | open | none | all | Wait from capture arm for acquisition. Simple launches default to `30s` and multistage launches to `180s`. |
 
 Deep Capture hides and rejects the former `--trust-ca` and `--yes` inputs for one release. The migration error points to the complete interactive plan or `--authorize-stdin`. Other commands retain their separately scoped `--yes` confirmations.
 
 Authorization plan and prompt writes must succeed before input is read. Interactive approval requires a complete LF-terminated line, and effective deadlines are bound at exact millisecond precision. The plan states requested and effective inspection scope, middleware handling, selected roles, unresolved-owner behavior, optional retry or packet-only fallback, and cleanup obligations. Exact-game scope inspects only proven selected-game ownership; middleware and unresolved owners use blind relay and produce no decrypted application export or proxy-owned TLS key. The prepared CA must remain within its displayed validity period. Stored target authority is checked immediately after approval, then the facade independently resolves and compares the exact profile, executable paths, platform root, dispatch, and managed launch before endpoint selection. Before constructing a new plan, a bounded read-only inspection refuses any pending prior-session recovery and directs the operator to `fragcap doctor --fix`; the new plan never authorizes effects against an older session.
 
-The published v0.10.9 plan authorizes a normal window close from exact
-session-created route owners when observation ends and corrects the earlier
-helper refusal. Fragcap verifies owner and observed
-helper exits before releasing the proxy route. The displayed grace
-and two-minute release ceiling bound this work. Save the selected application's
-work before authorizing; an exact owner still open after grace may be
-terminated. Helpers, warm applications, and unrelated processes are observed
-but never controlled. If any exit cannot be proved, cleanup stays partial and
-Doctor retains the recovery record. The operator closes an application
-manually only for warm preflight or when exact automatic cleanup remains
-incomplete.
+Review the plan before authorizing shutdown. An existing Steam platform and its game stay open when the finite route ends, although routed connections may close. When a plan authorizes shutdown of session-created route owners, Fragcap requests a normal close, then can terminate only exact owners still proven after the grace period. Save work before authorizing. Helpers, warm applications and unrelated processes never receive this control. Check Doctor if cleanup remains partial.
 
 v0.10.10 corrects the v0.10.9 installed-session findings [#526](https://github.com/h8rt3rmin8r/fragcap/issues/526) and [#527](https://github.com/h8rt3rmin8r/fragcap/issues/527). An ordinary `--duration 4m` now appears as 240,000 ms in the authorization plan and the terminal event; a separate five-second allowance is reserved for Capture to return after the requested observation. The historical guided-calibration command retained its 60-second maximum in that release and was retired in v0.11.2. A same-name process event without proven ancestry receives no control and no longer blocks release of independently proven managed owners. If any plausible routed owner remains unresolved, route cleanup stays partial, installation trust remains in place, and a stopped proxy is reported as unable to serve that route. Close the application normally, then use `fragcap doctor --fix` for exact recovery. Doctor verifies that every observed plausible routed process has exited before it replays route cleanup and refuses recovery if exit evidence is incomplete.
 
@@ -240,7 +236,7 @@ fragcap replay capture.fcapng
 ## Targets
 
 The local target store resolves from an explicit local-store option, then
-`FRAGCAP_LOCAL_DB`, then `%APPDATA%\fragcap\local.db`. The final location is a
+`FRAGCAP_LOCAL_DB`, then `%USERPROFILE%\.fragcap\roaming\local.db`. The final location is a
 managed fallback, so a `--db` or `--local-db` option is never required merely to
 use the ordinary per-user store.
 
@@ -653,7 +649,7 @@ fragcap bundle debug-report .\fragcap-session --out .\route-debug.json
 
 ### `fresh-start`
 
-Preview or irreversibly remove canonical fragcap user data. Preview is read-only and emits an inventory identifier. Execution requires both `--confirm` with that exact unchanged identifier and `--yes`. Current-user scope covers only `%APPDATA%\fragcap` and `%LOCALAPPDATA%\fragcap`. All-users scope requires an elevated Administrator session and a report path. It enumerates Windows profiles through the operating system profile authority rather than searching the filesystem. Deep Capture evidence in another profile remains for current-user recovery under that profile's Windows trust identity, so such an all-users result is partial until that recovery is complete.
+Preview or irreversibly remove canonical fragcap user data. Preview is read-only and emits an inventory identifier. Execution requires both `--confirm` with that exact unchanged identifier and `--yes`. Current-user scope covers only `%USERPROFILE%\.fragcap\roaming` and `%USERPROFILE%\.fragcap\local`. All-users scope requires an elevated Administrator session and a report path. It enumerates Windows profiles through the operating system profile authority rather than searching the filesystem. Deep Capture evidence in another profile remains for current-user recovery under that profile's Windows trust identity, so such an all-users result is partial until that recovery is complete.
 
 ```powershell
 fragcap fresh-start --scope current-user --preview
@@ -671,7 +667,7 @@ fragcap fresh-start --scope current-user --confirm <inventory-id> --yes --report
 Deep Capture session evidence is removed only after Doctor's exact recovery authority reaches safe terminal states. Custom paths, Npcap, Wireshark configuration, and independently managed extcap registrations are excluded. A redirection or recovery failure remains in the report and makes the result partial.
 
 Catalog store options resolve from explicit `--db`, then
-`FRAGCAP_CATALOG_DB`, then `%APPDATA%\fragcap\catalog.db`. The managed path is
+`FRAGCAP_CATALOG_DB`, then `%USERPROFILE%\.fragcap\roaming\catalog.db`. The managed path is
 the ordinary fallback, not a required argument.
 
 ### `catalog`

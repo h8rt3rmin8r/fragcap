@@ -194,17 +194,21 @@ ring behavior all operate without reaching inside the target process.
 [Capture scope](capture-and-networking.md#capture-scope),
 [Capture session](process-and-attribution.md#capture-session)
 
+## Capture outcomes
+
+Separate answers about one [Deep Capture](capture-and-networking.md#deep-capture) session. They describe launch and final-game acquisition, routing, transfer, TLS, inspection, packet correlation, evidence quality, operator-reported gameplay and cleanup. An unknown answer means the available evidence cannot establish that result.
+
+{: .matters }
+> A launch request can succeed without a verified game process. Two negotiated TLS legs can close without an application exchange. Cleanup can succeed in either case.
+
+**See also:** [Session bundle](file-and-wire-formats.md#session-bundle), [Protocol classification](capture-and-networking.md#protocol-classification)
+
 ## Deep Capture
 
 The shipped fragcap mode that augments a Capture session with explicit, scoped
 local proxy inspection for a selected target.
 
-Deep Capture serves authorized game-development and research workflows
-where application-layer traffic needs to be inspectable. It may route the target
-through a [local inspection proxy](capture-and-networking.md#local-inspection-proxy) and may produce proxy-owned analyzer artifacts,
-but it does not inject code, install hooks, read target memory, modify
-installed game files, or read target memory for TLS keys. Its signed direct
-route can divert connections from the exact managed final-game generation.
+Ordinary Deep Capture launches the declared target, leaves launcher networking native and directs eligible sockets from the verified final game to a [local inspection proxy](capture-and-networking.md#local-inspection-proxy). Launch-chain inspection requires explicit selection. Fragcap observes from outside the application, without hooks, game-file changes or target memory reads.
 
 {: .matters }
 > Deep Capture is a product mode, not a permission slip. Its implementation is
@@ -230,18 +234,10 @@ a truncated snapshot has no usable identity. Later packets with the same
 
 ## Compatibility calibration
 
-An explicitly confirmed Deep Capture measurement that collects local compatibility evidence for one stored target, one declared launch case, one target-scoped routing strategy, one loopback address family, one effective inspection scope and middleware-handling policy, and either routing or one exact native protocol family.
-
-Reachability calibration runs without a certificate trust change. TLS calibration is a separate phase and is available only after exact current evidence shows that the same launch, route, family, backend, product version, and available target version reached the final client through the scoped proxy. Protocol facts also require a matching retained classification. Each phase appends only directly observed facts to the existing local target store and records its run outcome separately; stale, legacy-incomplete, mismatched, and conflicting rows remain visible history.
-
-A calibration proposal is a deterministic read-only projection that identifies a strict stored launch topology, reports whether caller-supplied process evidence proves a cold case, resolves `auto` to an explicit inspection scope, and names only useful exact reachability or protocol measurements. Current `auto` recommends launch-chain inspection for every topology; explicit `game` keeps middleware on blind relay. A recommendation is not an observed compatibility fact. The proposal applies no launch, trust, network, artifact, fact, or store effect.
-
-The `fragcap calibrate` front door resolves one existing target and takes one query-only process image snapshot. Its immutable workflow records requested and effective scope, handling policy, and separately selected retry and packet-only fallback authority. A declared launch-chain failure can create at most one fresh exact-game successor after cleanup and target authority are revalidated. A declared packet-only fallback retains eligible passive observations under their actual window and does not create positive inspection evidence.
-
-S207 retired the public calibration command and its prerequisite for ordinary Deep Capture. Current `auto` resolves to exact-game inspection and direct routing; explicit launch-chain scope is an advanced choice. Old calibration rows remain readable as historical facts. A positive direct-route result requires actual client transfer and does not require passive capture of the consumed original packet.
+The historical workflow for measuring how a stored target reached the proxy and which protocols it could inspect. It recorded each exact measurement separately. Version 0.11.2 retired the public calibration command and embedded calibration flags.
 
 {: .matters }
-> Calibration is an evidence-producing workflow, not a bypass around ordinary Deep Capture eligibility. Its plan is displayed before confirmation, its effects have finite deadlines, and its local evidence is never published automatically.
+> Start an ordinary Deep Capture without a previous positive measurement. Compare the resulting facts with historical records only when their game, launch, scope, route, protocol and versions agree.
 
 **See also:** [Deep Capture](capture-and-networking.md#deep-capture), [Target-scoped proxy configuration](capture-and-networking.md#target-scoped-proxy-configuration), [Lifecycle event](command-line-and-diagnostics.md#lifecycle-event)
 
@@ -327,11 +323,7 @@ because the proxy endpoint, not the game process, owns the decrypted side of
 traffic that accepts the configured trust relationship.
 
 {: .matters }
-> The local inspection proxy is an ordinary process that receives selected
-> traffic. The S200 feature-gated signed direct route is a separate, explicitly
-> authorized network effect with exact selected-flow scope and cleanup obligations.
-> Unrelated TCP/UDP packets pass through without application inspection or retention.
-> Proxy use and route effects must both be visible and logged.
+> Review both the loopback proxy and the distinct signed direct-route component in the plan. The latter routes eligible final-game connections and leaves unrelated traffic alone. Each has its own cleanup obligations.
 
 ## Blind relay
 
@@ -343,10 +335,7 @@ SOCKS5 TCP carry opaque bytes; plaintext HTTP and cleartext HTTP/2 still require
 proxy framing. The proxy retains bounded decision, transfer, and terminal
 metadata, but no excluded application content or proxy-owned TLS key material.
 
-The public CLI selects this path with explicit `--inspect-scope game`.
-The authorization plan states the
-requested and effective scope, blind middleware handling, policy identity, and
-any separately allowed retry or packet-only fallback before effects.
+The default game scope permits blind relay for middleware reaching the proxy without qualifying for inspection. Launchers ordinarily retain native networking. The plan shows requested and effective scope, middleware handling and any separately permitted retry or packet-only fallback before effects.
 
 **See also:** [Local inspection proxy](capture-and-networking.md#local-inspection-proxy),
 [Raw proxy observation](capture-and-networking.md#raw-proxy-observation)
@@ -357,11 +346,7 @@ any separately allowed retry or packet-only fallback before effects.
 
 ## Target-scoped proxy configuration
 
-The Deep Capture routing choice that applies proxy settings to the selected
-target session rather than silently changing proxy behavior for the whole
-machine.
-
-The current mechanism applies proxy environment variables only to a managed launch owned by fragcap. A cold direct-executable launch receives them as explicit child-only environment values on the launch prepared before proxy or trust effects. A Steam or publisher handoff may not inherit them. fragcap does not silently widen the configuration to the machine.
+Routing limited to a selected Deep Capture session. By default a direct socket route handles eligible connections from the verified final game. The launcher keeps its native network environment. Explicit launch-chain inspection may provide authenticated proxy settings to a managed child. Existing processes cannot inherit a later change to a child's environment.
 
 {: .matters }
 > Steam and publisher launchers can re-launch child processes in ways that may

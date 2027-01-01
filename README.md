@@ -51,7 +51,19 @@ fragcap capture 1 --duration 5m --out first-capture.fcapng
 
 Open `first-capture.fcapng` in a pcapng-aware analyzer. The process and role information appears in packet comments. Row numbers belong to the current `fragcap targets` listing; use a target handle when you need a stable selector. If no target is ready, the [getting-started guide](https://fragcap.com/docs/getting-started) covers registration and setup. The [CLI reference](https://fragcap.com/docs/reference/cli) covers scope, metadata-only capture, streaming, and rolling windows.
 
-For Deep Capture, use `fragcap deep-capture <target> --launch`. The session starts the target through its declared platform, including an already-running Steam client when its exact process can be verified, routes the proven final game through the direct socket route, and collects compatibility evidence as it runs. A warm platform and its game are left running when capture ends; routed connections may close when the finite route ends. If a cold Steam process cannot be created before title dispatch, the reviewed plan may include one direct client alternate when its exact executable is available and no game process is present. `fragcap targets show <target>` displays recent capture attempts, and `--json` includes the bounded chronological history and advisory drift. Intermediate launchers use their native network environment by default. An advanced full-chain attempt is explicit: `--inspect-scope launch-chain --launcher-proxy socks-only`. The S185 installer provisions one machine-specific CA in `LocalMachine/Root` for all Windows users, and a portable copy requires an explicit elevated `fragcap ca install`. Check it with `fragcap ca status`. Sessions verify the installation CA before effects and retain its trust after cleanup. The [compatibility guide](https://fragcap.com/docs/reference/deep-capture-compatibility) explains routing, trust, and protocol limits.
+### Inspect a game
+
+For Deep Capture, use an Administrator shell and replace `sample-target` with a stored target whose managed launch and final game executable you have checked. The MSI provisions a machine-specific CA in `LocalMachine/Root` for all Windows users. A portable copy requires an explicit elevated `fragcap ca install`. Review the exact plan before authorizing any effects.
+
+```powershell
+fragcap ca status
+fragcap targets show sample-target
+fragcap deep-capture sample-target --launch
+```
+
+The first run needs no calibration. The verified final game uses the direct socket route. Intermediate launchers use native networking unless you explicitly request a broader scope with `--inspect-scope launch-chain`. Fragcap can dispatch through an existing verified Steam process. The warm platform and game remain open when the finite route ends, although routed connections can close. A reviewed alternate can start an exact client once when cold Steam creation fails before title dispatch and the game is absent.
+
+Check the [compatibility guide](https://fragcap.com/docs/reference/deep-capture-compatibility) and session manifest. A launch, transferred bytes and inspected application traffic are separate results. `fragcap targets show sample-target --json` reports bounded history and advisory drift. Current source adds a [Capture outcomes summary](site/content/docs/reference/output-formats.mdx#capture-outcomes) and optional `--report-gameplay` input in S221. Published v0.11.2 predates both.
 
 ## Documentation and help
 

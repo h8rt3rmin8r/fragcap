@@ -238,6 +238,18 @@ fn target_show_reports_ordered_capture_history_and_advisory_drift() {
     second.recorded_at = 200;
     second.observed_route = "direct-socket-v1".into();
     store.append_capture_history(&second).unwrap();
+    let mut changed = second.clone();
+    changed.recorded_at = 300;
+    changed.fragcap_version = "0.11.2".into();
+    store.append_capture_history(&changed).unwrap();
+    changed.recorded_at = 400;
+    changed.requested_scope = "launch-chain".into();
+    changed.effective_scope = "launch-chain".into();
+    store.append_capture_history(&changed).unwrap();
+    changed.recorded_at = 500;
+    changed.selected_route = "child-environment-v1".into();
+    changed.observed_route = "unavailable".into();
+    store.append_capture_history(&changed).unwrap();
     drop(store);
 
     let (code, out, err) = run(&[
@@ -251,11 +263,21 @@ fn target_show_reports_ordered_capture_history_and_advisory_drift() {
     assert_eq!(code, 0, "stderr:\n{err}");
     let value: serde_json::Value = serde_json::from_str(&out).unwrap();
     let history = value["capture_history"].as_array().unwrap();
-    assert_eq!(history.len(), 2);
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[0]["drift"]["state"], "first-attempt");
     assert_eq!(history[0]["recorded_at"], 100);
     assert_eq!(history[1]["recorded_at"], 200);
     assert_eq!(history[1]["drift"]["state"], "comparable");
     assert_eq!(history[1]["drift"]["changes"][0], "observed-route");
+    for (row, reason) in
+        history[2..]
+            .iter()
+            .zip(["fragcap-version-changed", "scope-changed", "route-changed"])
+    {
+        assert_eq!(row["drift"]["state"], "incomparable");
+        assert_eq!(row["drift"]["reason"], reason);
+        assert!(row["drift"].get("changes").is_none());
+    }
 }
 
 #[test]

@@ -608,7 +608,7 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
                 && flow["upstream_to_client_bytes"] == 0
         })
         .count();
-    Ok(json!({
+    let mut report = json!({
         "schema_version": 1,
         "kind": "fragcap-direct-route-debug-report",
         "source": {
@@ -640,7 +640,34 @@ pub fn build_route_debug_report(bundle: &Path) -> io::Result<Value> {
             {"source":"manifest paths, target identity, capability, certificate material, payloads","operation":"omit","output":null}
         ],
         "limitations": ["A WinDivert send success alone does not prove delivery to the client.", "Packet artifact presence does not prove an original diverted packet was retained.", "A crash prefix or lost route event may omit a later outcome."],
-    }))
+    });
+    // Only the bounded enumeration and counts may cross this redaction
+    // boundary. Never copy free-form manifest content or reconstruct a
+    // positive outcome from unrelated files or a legacy bundle.
+    if let (Some(manifest), Some(compatibility)) = (&manifest, &compatibility) {
+        let summary = &manifest["outcomes"];
+        if manifest["session_id"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && compatibility["session_id"] == id
+                && route.as_ref().is_none_or(|prefix| prefix.session_id == id)
+        }) && super::validate_v2(manifest).is_ok()
+            && summary.is_object()
+            && summary == &compatibility["outcomes"]
+            && summary["route_identity"] == manifest["proxy"]["route_identity"]
+            && summary["cleanup"] == manifest["cleanup"]["status"]
+        {
+            report["outcomes"] = summary.clone();
+            report["transformations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "source":"manifest.outcomes,compatibility.outcomes",
+                    "operation":"validate-and-match-session-enumerations-and-counts",
+                    "output":"outcomes"
+                }));
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

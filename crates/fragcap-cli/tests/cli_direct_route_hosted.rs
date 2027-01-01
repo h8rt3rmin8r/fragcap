@@ -4,6 +4,9 @@
 
 #![cfg(windows)]
 
+#[path = "common/outcomes.rs"]
+mod outcomes;
+
 use fragcap::profile::FidelityTier;
 use fragcap::targets::{
     resolved_client_launch, ClassificationSource, CompatibilityFactKey, Store,
@@ -100,10 +103,18 @@ fn assert_terminal_bundle_reconciliation(
 ) {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+    outcomes::assert_session(complete, &manifest, compatibility);
+    let answers = &complete["outcomes"];
+    assert_eq!(report["outcomes"], *answers);
+    assert_eq!(answers["route_identity"], "direct-socket-v1");
+    assert_eq!(answers["ca_acceptance"], "unknown");
+    let transfer = if report["route"]["bidirectional_flows"] == 1 {
+        "verified"
+    } else {
+        "unknown"
+    };
+    assert_eq!(answers["transfer"], transfer);
     assert_eq!(complete["manifest"], "manifest.json");
-    assert_eq!(complete["session_id"], manifest["session_id"]);
-    assert_eq!(compatibility["session_id"], manifest["session_id"]);
-    assert_eq!(complete["cleanup_status"], manifest["cleanup"]["status"]);
     assert_eq!(report["cleanup"]["status"], manifest["cleanup"]["status"]);
     assert_eq!(complete["cleanup_status"], "succeeded");
     assert!(
@@ -1113,8 +1124,15 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
             .unwrap();
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(effective.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(compatibility["session_id"], complete["session_id"]);
-    assert_eq!(manifest["session_id"], complete["session_id"]);
+    outcomes::assert_session(complete, &manifest, &compatibility);
+    let answers = &complete["outcomes"];
+    assert_eq!(answers["route_identity"], proxy["route_identity"]);
+    assert_eq!(answers["transfer"], "unknown");
+    assert_eq!(answers["cleanup"], "succeeded");
+    assert_eq!(
+        event("deep_capture.history")["report"]["session_id"],
+        complete["session_id"]
+    );
     for decisions in [
         &compatibility["routing_decisions"],
         &manifest["proxy"]["routing_decisions"],
@@ -1126,6 +1144,17 @@ fn staged_public_direct_route_authorizes_one_composite_plan_and_cleans_up() {
 
     let store = Store::open(&local).unwrap();
     let facts = store.compatibility_facts_for_target(row_id).unwrap();
+    outcomes::assert_facts(&compatibility, &facts);
+    let history = store.capture_history_for_target(row_id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].session_id.as_deref(),
+        complete["session_id"].as_str()
+    );
+    assert_eq!(
+        history[0].selected_route,
+        answers["route_identity"].as_str().unwrap()
+    );
     assert!(
         facts.iter().all(|fact| {
             fact.key != CompatibilityFactKey::ProxyRouting || fact.value != "reached-client"

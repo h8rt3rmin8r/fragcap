@@ -593,7 +593,19 @@ fn current_documentation_paths(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    let mut paths = vec![root.join("README.md")];
+    let mut paths = vec![
+        root.join("README.md"),
+        root.join("CONTRIBUTING.md"),
+        root.join("docs/schema/README.md"),
+        root.join("docs/maintainers/installed-field-test.md"),
+        root.join("docs/maintainers/package-certification.md"),
+    ];
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.join("Cargo.toml").is_file() {
+            paths.push(path.join("README.md"));
+        }
+    }
     walk(&root.join("site/content/docs"), &mut paths);
     paths.sort();
     paths
@@ -603,12 +615,58 @@ fn current_documentation_paths(root: &Path) -> Vec<PathBuf> {
 fn current_command_corpus_owns_readme_and_every_current_site_page() {
     let root = repository_root();
     let paths = current_documentation_paths(&root);
-    assert_eq!(paths.first(), Some(&root.join("README.md")));
+    for path in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "crates/fragcap/README.md",
+        "crates/fragcap-cli/README.md",
+    ] {
+        assert!(paths.contains(&root.join(path)), "missing {path}");
+    }
     assert!(paths.contains(&root.join("site/content/docs/reference/native-documentation.mdx")));
     assert!(paths.iter().all(|path| {
         let relative = path.strip_prefix(&root).unwrap().to_string_lossy();
         !relative.contains("changelog") && !relative.contains("glossary")
     }));
+}
+
+#[test]
+fn first_run_guide_launches_once_with_the_ordinary_game_defaults() {
+    let guide =
+        std::fs::read_to_string(repository_root().join("site/content/docs/getting-started.mdx"))
+            .unwrap();
+    let attempts: Vec<_> = invocations(&guide)
+        .into_iter()
+        .map(|invocation| tokenize(&invocation.text).unwrap())
+        .filter(|args| args.iter().any(|arg| arg == "deep-capture"))
+        .collect();
+    assert_eq!(attempts.len(), 1, "review the same plan before launching");
+    let matches = fragcap_cli::command()
+        .try_get_matches_from(&attempts[0])
+        .unwrap();
+    let capture = matches.subcommand_matches("deep-capture").unwrap();
+    assert!(capture.get_flag("launch"));
+    assert_eq!(
+        capture.get_raw("inspect_scope").unwrap().next().unwrap(),
+        "auto"
+    );
+    assert!(capture.get_raw("launcher_proxy").is_none());
+    assert!(!capture.get_flag("restart_warm"));
+}
+
+#[test]
+fn library_reference_tracks_the_curated_api() {
+    use fragcap::deep_capture::api::{DEEP_CAPTURE_API_VERSION, STABLE_API_EXPORTS};
+    let page = std::fs::read_to_string(
+        repository_root().join("site/content/docs/reference/library-api.mdx"),
+    )
+    .unwrap();
+    let assertion = format!("assert_eq!(DEEP_CAPTURE_API_VERSION, {DEEP_CAPTURE_API_VERSION});");
+    assert!(
+        page.lines().any(|line| line == assertion),
+        "expected {assertion}"
+    );
+    assert!(STABLE_API_EXPORTS.contains(&"SessionConfigBuilder"));
 }
 
 #[test]

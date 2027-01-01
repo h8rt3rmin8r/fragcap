@@ -3670,6 +3670,28 @@ struct ManagedClientWindows {
     eligible_exit: Option<u64>,
 }
 
+impl super::CaptureProcessEvidence {
+    /// Apply the same final-client and handoff decision used to attribute
+    /// observations. An incomplete watcher cannot prove a negative.
+    pub fn final_client_acquisition(&self) -> super::AcquisitionOutcome {
+        use super::AcquisitionOutcome;
+        let Some(windows) = ManagedClientWindows::from_evidence(self) else {
+            return AcquisitionOutcome::Unknown;
+        };
+        if windows.eligible_match.is_some() {
+            AcquisitionOutcome::Acquired
+        } else if windows.first_match.is_some()
+            || self.watcher_ended
+            || self.stage_transitions_unretained != 0
+            || self.terminal_state == "unavailable"
+        {
+            AcquisitionOutcome::Unknown
+        } else {
+            AcquisitionOutcome::NotAcquired
+        }
+    }
+}
+
 impl ManagedClientWindows {
     fn from_evidence(evidence: &super::CaptureProcessEvidence) -> Option<Self> {
         if evidence.shutdown_scope.is_empty() {

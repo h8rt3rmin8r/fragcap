@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use deep_capture_api::{
     calibration_outcome, observation_proves_final_client_ca_acceptance,
-    terminal_calibration_outcome, InspectabilityState,
+    terminal_calibration_outcome,
 };
 use deep_capture_api::{
     calibration_outcome_reason, CalibrationOutcome, CalibrationPhase, ClassificationSummary,
@@ -61,6 +61,7 @@ use crate::paths;
 use crate::session_ux;
 use crate::DeepCaptureAuthorizationInput;
 
+mod outcomes;
 mod shutdown;
 
 const CONTROLLED_TARGET_HANDLE: &str = "sample-target";
@@ -1482,6 +1483,10 @@ fn retained_target_packet_count(
 
 #[derive(Default)]
 struct LibraryRuntime {
+    dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
+    controlled_child_started: bool,
+    gameplay: Option<bool>,
+    outcomes: Option<fragcap::deep_capture::OutcomeSummary>,
     output_access: Option<fragcap::deep_capture::BundleAccessVerification>,
     diagnostics: Option<deep_capture_api::TerminalDiagnostics>,
     phase_timing: Vec<deep_capture_api::PhaseTiming>,
@@ -1693,6 +1698,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
                 budget.remaining(),
                 move |process_id| {
                     context.record_controlled_process_id(process_id);
+                    runtime.borrow_mut().controlled_child_started = true;
                     acquired_for_callback.set(Some(adapter_started.elapsed()));
                 },
             );
@@ -1719,7 +1725,8 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
             let process_id = process_id.map_err(|error| {
                 library_stage_failure(deep_capture_api::Stage::Capture, "controlled-target", error)
             })?;
-            runtime.borrow_mut().process_evidence = Some(controlled_process_evidence(process_id));
+            self.runtime.borrow_mut().process_evidence =
+                Some(controlled_process_evidence(process_id));
             return Ok(deep_capture_api::CaptureRunResult {
                 observations: Vec::new(),
                 interrupted: false,
@@ -1806,6 +1813,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
             retained_target_packets,
             capture_timing,
             capture_statuses,
+            dispatch,
             capture_preparation_completed,
         } = run_real_capture(
             &capture_args,
@@ -1851,6 +1859,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
         {
             let mut runtime = self.runtime.borrow_mut();
             runtime.process_evidence = Some(process_evidence);
+            runtime.dispatch = dispatch.or(runtime.dispatch);
             runtime.process_release_watch = process_release_watch;
             runtime.retained_target_packets = retained_target_packets;
             runtime.flow_summaries = registry.summaries();
@@ -2138,7 +2147,8 @@ fn exact_direct_client_receipt(observation: &Observation) -> bool {
             && observation.process_id.is_some())
 }
 
-struct LibraryArtifactAdapter<'e, 'w> {
+struct LibraryArtifactAdapter<'a, 'e, 'w> {
+    gameplay_input: Option<&'a mut dyn DeepCaptureAuthorizationInput>,
     recipient: Rc<fragcap::deep_capture::OutputRecipient>,
     emitter: Rc<RefCell<&'e mut Emitter<'w>>>,
     selected: Rc<RefCell<Option<TargetEntry>>>,
@@ -2154,7 +2164,7 @@ struct LibraryArtifactAdapter<'e, 'w> {
     owner_lease: Option<crate::doctor::residue::SessionOwnerLease>,
 }
 
-impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
+impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_, '_> {
     fn phase_timing(&mut self, timing: &[deep_capture_api::PhaseTiming]) {
         self.runtime.borrow_mut().phase_timing = timing.to_vec();
     }
@@ -2224,6 +2234,10 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
                     detail: error.to_string(),
                 },
             }];
+        }
+        if let Some(input) = self.gameplay_input.take() {
+            self.runtime.borrow_mut().gameplay =
+                outcomes::ask(input, &mut self.emitter.borrow_mut(), &snapshot.session_id);
         }
         let runtime = self.runtime.borrow();
         let target = self
@@ -2321,9 +2335,16 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
             deep_capture_api::SessionOutcome::Failed => "failed",
             _ => "failed",
         };
+        let route = session.routing.direct_socket.as_ref().and_then(|_| {
+            fragcap::deep_capture::read_route_prefix(&bundle.join("route.jsonl")).ok()
+        });
         let context = BundleContext {
             session: &session,
-            direct_route: DirectRouteEvidence::read(&session),
+            direct_route: session
+                .routing
+                .direct_socket
+                .as_ref()
+                .map(|_| DirectRouteEvidence::from_prefix(&session.session_id, route.as_ref())),
             controlled: snapshot.controlled,
             har_requested: snapshot.artifacts.har,
             key_log_requested: snapshot.artifacts.key_log,
@@ -2345,7 +2366,23 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
             inspection_scope: self.inspection_scope,
             failures: &snapshot.failures,
         };
-        let write_result = write_bundle(&context, &mut self.emitter.borrow_mut());
+        let input = fragcap::deep_capture::OutcomeInput {
+            route: route.as_ref(),
+            ..outcomes::input(
+                &runtime,
+                snapshot,
+                route_identity_for_plan(&session.routing).as_str(),
+            )
+        };
+        let mut summary = None;
+        let write_result = write_bundle(
+            &context,
+            &mut self.emitter.borrow_mut(),
+            input,
+            &mut summary,
+        );
+        drop(runtime);
+        self.runtime.borrow_mut().outcomes = summary;
         let roles = [
             (
                 "pcapng",
@@ -2467,20 +2504,40 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_> {
                 bundle.join("cleanup.json"),
                 cleanup_json(&snapshot.session_id, &cleanup)?.as_bytes(),
             )?;
-            let manifest_path = bundle.join("manifest.json");
-            if manifest_path.is_file() {
-                let mut manifest: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&manifest_path).map_err(|error| {
+            let mut runtime = self.runtime.borrow_mut();
+            let status = cleanup.outcome();
+            let changed = runtime.outcomes.as_mut().is_some_and(|summary| {
+                let changed = summary.cleanup != status;
+                summary.cleanup = status;
+                changed
+            });
+            for name in ["manifest.json", "compatibility.json"] {
+                let path = bundle.join(name);
+                if !path.is_file() || (!changed && name == "compatibility.json") {
+                    continue;
+                }
+                let mut document: Value =
+                    serde_json::from_slice(&fs::read(&path).map_err(|error| {
                         CliError::failure(format!(
                             "cannot read {} for reconciliation: {error}",
-                            manifest_path.display()
+                            path.display()
                         ))
                     })?)
                     .map_err(|error| CliError::failure(error.to_string()))?;
-                manifest["cleanup"]["status"] = json!(cleanup.status());
-                let bytes = serde_json::to_vec_pretty(&manifest)
+                if document["session_id"] != snapshot.session_id {
+                    return Err(CliError::failure(
+                        "cannot reconcile evidence from a different session",
+                    ));
+                }
+                if name == "manifest.json" {
+                    document["cleanup"]["status"] = json!(status.as_str());
+                }
+                if let Some(outcomes) = document.get_mut("outcomes") {
+                    outcomes["cleanup"] = json!(status.as_str());
+                }
+                let bytes = serde_json::to_vec_pretty(&document)
                     .map_err(|error| CliError::failure(error.to_string()))?;
-                write_file(manifest_path, &bytes)?;
+                write_file(path, &bytes)?;
             }
             Ok(())
         })();
@@ -2785,17 +2842,22 @@ impl deep_capture_api::EventSink for LibraryEventAdapter<'_, '_, '_> {
                     | deep_capture_api::SessionOutcome::Interrupted => "partial",
                     _ => "failed",
                 };
-                let cleanup_status = if report.cleanup.iter().all(|result| {
-                    matches!(
-                        result.status,
-                        deep_capture_api::CleanupStatus::Released
-                            | deep_capture_api::CleanupStatus::NotNeeded
-                    )
-                }) {
-                    "succeeded"
-                } else {
-                    "failed"
-                };
+                let mut runtime = self.runtime.borrow_mut();
+                if runtime.outcomes.is_none() {
+                    // Even when publication failed, retain the independent in-memory evidence.
+                    runtime.outcomes = Some(fragcap::deep_capture::OutcomeSummary::derive(
+                        outcomes::input(
+                            &runtime,
+                            report,
+                            planned_route_identity(self.args).as_str(),
+                        ),
+                    ));
+                }
+                let summary = runtime
+                    .outcomes
+                    .as_ref()
+                    .expect("terminal summary assigned");
+                emitter.terminal_human(&outcomes::human(summary));
                 let bundle_location = paths::observe_storage(
                     "retained bundle",
                     self.bundle.clone(),
@@ -2816,7 +2878,8 @@ impl deep_capture_api::EventSink for LibraryEventAdapter<'_, '_, '_> {
                     bundle_redirected: bundle_location.redirected,
                     bundle_verification_reason: bundle_location.reason.clone(),
                     status: status.to_string(),
-                    cleanup_status: cleanup_status.to_string(),
+                    cleanup_status: summary.cleanup.as_str().to_string(),
+                    outcomes: summary.as_json(),
                     requested_launch_duration_ms: self
                         .args
                         .wait
@@ -2832,7 +2895,7 @@ impl deep_capture_api::EventSink for LibraryEventAdapter<'_, '_, '_> {
                     capture_return_allowance_ms: CalibrationDeadlines::milliseconds(
                         fragcap::deep_capture::CAPTURE_RETURN_ALLOWANCE,
                     ),
-                    phase_timing: phase_timing_json(&self.runtime.borrow().phase_timing),
+                    phase_timing: phase_timing_json(&runtime.phase_timing),
                     inspectable: *classification_summary
                         .by_inspectability
                         .get("full")
@@ -2908,7 +2971,7 @@ impl deep_capture_api::EventSink for LibraryEventAdapter<'_, '_, '_> {
                     classification_summary.by_detection.get("failed").unwrap_or(&0),
                     classification_summary.unclassified_lost,
                 ));
-                for timing in &self.runtime.borrow().phase_timing {
+                for timing in &runtime.phase_timing {
                     emitter.progress(&format!(
                         "Phase {}: {}, budget={} ms, elapsed={}, remaining={}",
                         timing.phase,
@@ -3882,6 +3945,13 @@ pub(crate) fn run_with_outcome(
     let selected = Rc::new(RefCell::new(None));
     let selected_launch_case = Rc::new(RefCell::new(None));
     let runtime = Rc::new(RefCell::new(LibraryRuntime {
+        dispatch: (!args.controlled_target
+            && matches!(
+                authorization_plan.target_authority.launch_case,
+                CompatibilityLaunchCase::SteamProtocolCold
+                    | CompatibilityLaunchCase::SteamProtocolWarm
+            ))
+        .then_some(fragcap::deep_capture::DispatchOutcome::NotAttempted),
         output_access: Some(fragcap::deep_capture::BundleAccessVerification {
             recipient_sid: recipient.sid().into(),
             proof_kind: recipient.proof_kind().into(),
@@ -3985,6 +4055,7 @@ pub(crate) fn run_with_outcome(
             route_identity: planned_route_identity(args),
         }),
         artifacts: Box::new(LibraryArtifactAdapter {
+            gameplay_input: args.report_gameplay.then_some(authorization),
             recipient: Rc::clone(&recipient),
             emitter: Rc::clone(&emitter),
             selected: Rc::clone(&selected),
@@ -4175,11 +4246,11 @@ pub(crate) fn run_with_outcome(
     });
     let inspection_succeeded = assessment.as_ref().map_or_else(
         || {
-            !deep_capture_api::observed_protocol_candidates(
-                &report.snapshot.observations,
-                report.snapshot.controlled,
-            )
-            .is_empty()
+            runtime
+                .borrow()
+                .outcomes
+                .as_ref()
+                .is_some_and(fragcap::deep_capture::OutcomeSummary::inspection_succeeded)
         },
         |assessment| {
             matches!(
@@ -4333,10 +4404,11 @@ fn append_attempt_history(
         .is_some_and(|evidence| evidence.direct_alternate_used)
     {
         row.observed_launch = CompatibilityLaunchCase::DirectExeCold.as_str().to_string();
-    } else if runtime
-        .process_evidence
-        .as_ref()
-        .is_some_and(|evidence| evidence.launch_pid.is_some())
+    } else if runtime.controlled_child_started
+        || runtime
+            .process_evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.launch_pid.is_some())
     {
         row.observed_launch = selected_launch.to_string();
     } else if runtime.managed_launch_attempted {
@@ -4356,37 +4428,26 @@ fn append_attempt_history(
     } else if report.snapshot.route_verification.is_none() {
         row.observed_route = "unavailable".to_string();
     }
-    row.process_proof = if report
-        .snapshot
-        .observations
-        .iter()
-        .any(exact_direct_client_receipt)
-    {
-        "exact"
-    } else if runtime.process_evidence.as_ref().is_some_and(|evidence| {
-        evidence
-            .stage_transitions
-            .iter()
-            .any(|transition| transition.role == "client")
-    }) {
-        "partial"
-    } else {
-        "unknown"
+    if let Some(summary) = &runtime.outcomes {
+        row.process_proof = if summary.exact_receipt_proven() {
+            "exact"
+        } else if summary.acquisition == fragcap::deep_capture::AcquisitionOutcome::Acquired {
+            "partial"
+        } else {
+            "unknown"
+        }
+        .to_string();
+        if summary.transfer_proven() {
+            row.observed_route = summary.route_identity.into();
+            row.transfer = "bidirectional".into();
+        }
+        row.inspection = outcomes::history_inspection(
+            summary.inspection,
+            report.snapshot.classification_records_lost,
+        )
+        .into();
+        row.cleanup = summary.cleanup.as_str().into();
     }
-    .to_string();
-    row.transfer = if report
-        .snapshot
-        .observations
-        .iter()
-        .any(|value| value.packet_observations > 0)
-    {
-        "partial"
-    } else {
-        "unknown"
-    }
-    .to_string();
-    row.inspection =
-        history_inspection_state(&report.snapshot.classification_summary()).to_string();
     row.failure = report
         .snapshot
         .failures
@@ -4410,19 +4471,6 @@ fn append_attempt_history(
         "observed"
     } else {
         "unknown"
-    }
-    .to_string();
-    row.cleanup = if report.snapshot.cleanup.is_empty() {
-        "unknown"
-    } else if report.snapshot.cleanup.iter().all(|value| {
-        matches!(
-            value.status,
-            deep_capture_api::CleanupStatus::Released | deep_capture_api::CleanupStatus::NotNeeded
-        )
-    }) {
-        "succeeded"
-    } else {
-        "partial"
     }
     .to_string();
     let previous = store
@@ -4461,31 +4509,6 @@ fn append_attempt_history(
         drift["state"].as_str().unwrap_or("unknown")
     ));
     Ok(())
-}
-
-fn history_inspection_state(summary: &ClassificationSummary) -> &'static str {
-    if summary.unclassified_lost > 0 {
-        return "incomplete";
-    }
-    let mut states = summary
-        .by_inspectability
-        .iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(state, _)| *state);
-    let Some(first) = states.next() else {
-        return "none";
-    };
-    if states.next().is_some() {
-        return "partial";
-    }
-    match first {
-        "full" => "full",
-        "decrypted-unknown" => "decrypted-unknown",
-        "metadata-only" => "metadata-only",
-        "encrypted-opaque" => "opaque",
-        "packet-only" => "none",
-        _ => "unknown",
-    }
 }
 
 fn selected_retention(args: &DeepCaptureArgs) -> deep_capture_api::SensitiveRetention {
@@ -4568,16 +4591,16 @@ impl CleanupReport {
         Self { resources }
     }
 
+    fn outcome(&self) -> fragcap::deep_capture::CleanupOutcome {
+        outcomes::cleanup(
+            self.resources
+                .iter()
+                .map(|resource| resource.status.as_str()),
+        )
+    }
+
     fn status(&self) -> &'static str {
-        if self
-            .resources
-            .iter()
-            .any(|resource| resource.status == "failed")
-        {
-            "failed"
-        } else {
-            "succeeded"
-        }
+        self.outcome().as_str()
     }
 }
 
@@ -5207,6 +5230,7 @@ fn owned_platform_wait(current: Option<Duration>, launch_deadline: Duration) -> 
 }
 
 struct RealCaptureResult {
+    dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
     result: Result<(), CliError>,
     process_evidence: fragcap::deep_capture::CaptureProcessEvidence,
     process_release_watch: Option<crate::orchestrator::ProcessReleaseWatch>,
@@ -5258,6 +5282,7 @@ fn run_real_capture(
         }
     });
     RealCaptureResult {
+        dispatch: timing.dispatch,
         result,
         process_evidence,
         process_release_watch,
@@ -5578,12 +5603,6 @@ struct DirectRouteEvidence {
 }
 
 impl DirectRouteEvidence {
-    fn read(session: &DeepCaptureSession) -> Option<Self> {
-        session.routing.direct_socket.as_ref()?;
-        let prefix = fragcap::deep_capture::read_route_prefix(&session.bundle.join("route.jsonl"));
-        Some(Self::from_prefix(&session.session_id, prefix.as_ref().ok()))
-    }
-
     fn from_prefix(session: &str, prefix: Option<&fragcap::deep_capture::RoutePrefix>) -> Self {
         use fragcap::deep_capture::{operator_exclusion_evidence, LifecycleStreamStatus};
         let prefix = prefix.filter(|route| !session.is_empty() && route.session_id == session);
@@ -5660,7 +5679,12 @@ struct BundleContext<'a> {
     failures: &'a [deep_capture_api::StageFailure],
 }
 
-fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), CliError> {
+fn write_bundle(
+    ctx: &BundleContext<'_>,
+    emitter: &mut Emitter,
+    input: fragcap::deep_capture::OutcomeInput<'_>,
+    result: &mut Option<fragcap::deep_capture::OutcomeSummary>,
+) -> Result<(), CliError> {
     let packet_truth = ctx.session.bundle.join("capture.fcapng");
     if ctx.controlled {
         write_controlled_pcapng(&packet_truth, ctx.observations)?;
@@ -5717,9 +5741,19 @@ fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), Cl
     )?;
     let process_trace_summary = fragcap::deep_capture::read_process_trace(&process_trace.jsonl)
         .ok_or_else(|| CliError::failure("written process trace has no valid final trailer"))?;
+    let application_prefix = fragcap::deep_capture::read_application_prefix(&application).ok();
+    let final_cleanup = cleanup_from_lifecycle(&ctx.session.bundle.join("cleanup.jsonl"))?;
+    let summary = result.insert(fragcap::deep_capture::OutcomeSummary::derive(
+        fragcap::deep_capture::OutcomeInput {
+            application: application_prefix.as_ref(),
+            process_trace: ctx.process_evidence.map(|_| &process_trace_summary),
+            cleanup: final_cleanup.outcome(),
+            ..input
+        },
+    ));
     write_file(
         ctx.session.bundle.join("compatibility.json"),
-        compatibility_json(ctx, &process_trace_summary)?.as_bytes(),
+        compatibility_json(ctx, &process_trace_summary, summary)?.as_bytes(),
     )?;
     let key_log_path = ctx.session.bundle.join("tls-keylog.log");
     let key_log_produced = key_log_path
@@ -5733,7 +5767,6 @@ fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), Cl
             ))
         })?;
     }
-    let final_cleanup = cleanup_from_lifecycle(&ctx.session.bundle.join("cleanup.jsonl"))?;
     write_file(
         ctx.session.bundle.join("cleanup.json"),
         cleanup_json(&ctx.session.session_id, &final_cleanup)?.as_bytes(),
@@ -5747,6 +5780,8 @@ fn write_bundle(ctx: &BundleContext<'_>, emitter: &mut Emitter) -> Result<(), Cl
         key_log_produced,
         packet_truth_produced,
         &process_trace_summary,
+        summary,
+        application_prefix.as_ref(),
     )?;
     fragcap::deep_capture::publish_final(&ctx.session.bundle, manifest.as_bytes())
         .map_err(|error| CliError::failure(format!("cannot publish final manifest: {error}")))?;
@@ -6164,9 +6199,11 @@ fn routing_decisions_json(
 fn compatibility_json(
     ctx: &BundleContext<'_>,
     process_trace: &fragcap::deep_capture::ProcessTraceSummary,
+    summary: &fragcap::deep_capture::OutcomeSummary,
 ) -> Result<String, CliError> {
     serde_json::to_string_pretty(&json!({
         "correlation_contract_version": 3,
+        "outcomes": summary.as_json(),
         "session_id": ctx.session.session_id,
         "target": {
             "id": ctx.session.target.id,
@@ -6293,6 +6330,8 @@ fn manifest_json(
     key_log_produced: bool,
     packet_truth_produced: bool,
     process_trace: &fragcap::deep_capture::ProcessTraceSummary,
+    summary: &fragcap::deep_capture::OutcomeSummary,
+    application: Option<&fragcap::deep_capture::ApplicationPrefix>,
 ) -> Result<String, CliError> {
     let key_log_cleanup_failed = cleanup
         .resources
@@ -6317,10 +6356,7 @@ fn manifest_json(
         "application/x-ndjson",
         true,
     );
-    apply_application_truth(
-        &mut application_artifact,
-        &ctx.session.bundle.join("application.jsonl"),
-    );
+    apply_application_truth(&mut application_artifact, application);
     let mut process_artifact = artifact(
         "process-trace",
         "process-trace.jsonl",
@@ -6540,6 +6576,7 @@ fn manifest_json(
             "version": env!("CARGO_PKG_VERSION"),
         },
         "session_id": ctx.session.session_id,
+        "outcomes": summary.as_json(),
         "mode": "deep-capture",
         "state": manifest_state,
         "failures": ctx.failures.iter().map(|failure| json!({"stage":format!("{:?}", failure.stage),"code":failure.code})).collect::<Vec<_>>(),
@@ -6733,8 +6770,11 @@ fn authority_contract(authority: &str) -> serde_json::Value {
     json!({"kind":kind,"owner":authority,"source_role":source_role})
 }
 
-fn apply_application_truth(artifact: &mut serde_json::Value, path: &Path) {
-    let Ok(prefix) = fragcap::deep_capture::read_application_prefix(path) else {
+fn apply_application_truth(
+    artifact: &mut serde_json::Value,
+    prefix: Option<&fragcap::deep_capture::ApplicationPrefix>,
+) {
+    let Some(prefix) = prefix else {
         artifact["finalization"] = json!("failed");
         artifact["completeness"] = json!("failed");
         artifact["loss"] = json!({"state":"unknown"});
@@ -6756,8 +6796,10 @@ fn apply_application_truth(artifact: &mut serde_json::Value, path: &Path) {
         .unwrap_or(0);
     let truncated = trailer
         .map(|record| {
-            record["body_bytes_truncated"].as_u64().unwrap_or(0)
-                + record["streaming_bytes_truncated"].as_u64().unwrap_or(0)
+            record["body_bytes_truncated"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(record["streaming_bytes_truncated"].as_u64().unwrap_or(0))
         })
         .unwrap_or(0);
     let unretained_connections = trailer
@@ -6770,16 +6812,20 @@ fn apply_application_truth(artifact: &mut serde_json::Value, path: &Path) {
         .collect();
     let correlation_state = application_correlation_state(&correlations, unretained_connections);
     artifact["finalization"] = json!(finalization);
+    let counters: BTreeMap<_, _> = prefix.loss_counters().collect();
+    let reconciled = finalization == "complete"
+        && trailer.is_some_and(|end| end["dropped_records"] == 0 && end["writer_failures"] == 0);
     artifact["completeness"] = json!(application_completeness(
         finalization,
-        dropped,
         truncated,
-        unretained_connections,
+        !counters.is_empty() || !reconciled
     ));
-    artifact["loss"] = if dropped == 0 && truncated == 0 && unretained_connections == 0 {
+    artifact["loss"] = if !counters.is_empty() {
+        json!({"state":"observed","dropped_records":dropped,"truncated_bytes":truncated,"unretained_connections":unretained_connections,"counters":counters})
+    } else if reconciled {
         json!({"state":"none"})
     } else {
-        json!({"state":"observed","dropped_records":dropped,"truncated_bytes":truncated,"unretained_connections":unretained_connections})
+        json!({"state":"unknown"})
     };
     artifact["correlation"] = json!({"state":correlation_state,"records":correlations.len()});
 }
@@ -6802,17 +6848,12 @@ fn application_correlation_state(
     }
 }
 
-fn application_completeness(
-    finalization: &str,
-    dropped: u64,
-    truncated: u64,
-    unretained_connections: u64,
-) -> &'static str {
+fn application_completeness(finalization: &str, truncated: u64, incomplete: bool) -> &'static str {
     if finalization != "complete" {
         "partial"
     } else if truncated > 0 {
         "truncated"
-    } else if dropped > 0 || unretained_connections > 0 {
+    } else if incomplete {
         "partial"
     } else {
         "complete"
@@ -7523,44 +7564,19 @@ mod tests {
     }
 
     #[test]
-    fn history_inspection_distinguishes_plain_http_from_decrypted_unknown_tls() {
-        let summary = |states: &[InspectabilityState], lost| {
-            let mut summary = ClassificationSummary {
-                unclassified_lost: lost,
-                ..ClassificationSummary::default()
-            };
-            for state in states {
-                *summary.by_inspectability.entry(state.as_str()).or_default() += 1;
-                summary.observations += 1;
-            }
-            summary
-        };
-        assert_eq!(
-            history_inspection_state(&summary(&[InspectabilityState::Full], 0)),
-            "full"
-        );
-        assert_eq!(
-            history_inspection_state(&summary(&[InspectabilityState::DecryptedUnknown], 0)),
-            "decrypted-unknown"
-        );
-        assert_eq!(
-            history_inspection_state(&summary(
-                &[
-                    InspectabilityState::Full,
-                    InspectabilityState::EncryptedOpaque
-                ],
-                0
-            )),
-            "partial"
-        );
-        assert_eq!(
-            history_inspection_state(&summary(&[InspectabilityState::Unavailable], 0)),
-            "unknown"
-        );
-        assert_eq!(
-            history_inspection_state(&summary(&[InspectabilityState::Full], 1)),
-            "incomplete"
-        );
+    fn history_inspection_preserves_distinct_states_and_loss() {
+        use fragcap::deep_capture::InspectionOutcome::*;
+        for (inspection, expected) in [
+            (Inspected, "full"),
+            (DecryptedUnknown, "decrypted-unknown"),
+            (Mixed, "partial"),
+            (Opaque, "opaque"),
+            (Refused, "failed"),
+            (Unknown, "unknown"),
+        ] {
+            assert_eq!(outcomes::history_inspection(inspection, 0), expected);
+            assert_eq!(outcomes::history_inspection(inspection, 1), "incomplete");
+        }
     }
 
     #[test]
@@ -8242,6 +8258,25 @@ mod tests {
                     false,
                     true,
                     &trace,
+                    &fragcap::deep_capture::OutcomeSummary::derive(
+                        fragcap::deep_capture::OutcomeInput {
+                            session_id: &ctx.session.session_id,
+                            observation_ended_at: None,
+                            controlled: false,
+                            dispatch: fragcap::deep_capture::DispatchOutcome::Unknown,
+                            acquisition: fragcap::deep_capture::AcquisitionOutcome::Unknown,
+                            route_identity: route_identity_for_plan(&ctx.session.routing).as_str(),
+                            route: None,
+                            application: None,
+                            observations: &[],
+                            windows: &[],
+                            process_trace: Some(&trace),
+                            packet_loss: None,
+                            cleanup: fragcap::deep_capture::CleanupOutcome::Unknown,
+                            gameplay: None,
+                        },
+                    ),
+                    None,
                 )
                 .unwrap(),
             )
@@ -8707,7 +8742,32 @@ mod tests {
         let matched = json!({"correlation_state":"matched"});
         let correlations = vec![&matched];
         assert_eq!(application_correlation_state(&correlations, 1), "partial");
-        assert_eq!(application_completeness("complete", 0, 0, 1), "partial");
+        assert_eq!(application_completeness("complete", 0, true), "partial");
+    }
+
+    #[test]
+    fn omitted_application_bytes_and_missing_trailers_cannot_look_lossless() {
+        let mut prefix = fragcap::deep_capture::ApplicationPrefix {
+            schema_version: 2,
+            classification_schema_version: Some(1),
+            classification_status: fragcap::deep_capture::ClassificationStreamStatus::Supported,
+            records: vec![json!({"type":"application.trailer","dropped_records":0,
+                "writer_failures":0,"generic_stream_bytes_omitted":1})],
+            status: fragcap::deep_capture::ApplicationStreamStatus::Complete,
+        };
+        let mut artifact = json!({});
+        apply_application_truth(&mut artifact, Some(&prefix));
+        assert_eq!(artifact["loss"]["state"], "observed");
+        assert_eq!(
+            artifact["loss"]["counters"]["generic_stream_bytes_omitted"],
+            1
+        );
+        assert_eq!(artifact["completeness"], "partial");
+        prefix.records.clear();
+        prefix.status = fragcap::deep_capture::ApplicationStreamStatus::Incomplete;
+        apply_application_truth(&mut artifact, Some(&prefix));
+        assert_eq!(artifact["loss"]["state"], "unknown");
+        assert_eq!(artifact["completeness"], "partial");
     }
 
     #[test]

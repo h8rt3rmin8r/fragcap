@@ -1,0 +1,2 @@
+<!-- spec-impact: 17.2.1, 26.3 -->
+Deep Capture now reports platform dispatch, game acquisition, routing, verified transfer, each TLS leg, CA acceptance, application inspection, packet and process correlation, gameplay and cleanup separately (#615). Use `--report-gameplay` to record an optional observation after cleanup. Current guides and examples explain the default game scope, explicit launch-chain scope and limits of these results (#622).

@@ -5,12 +5,7 @@ local store, and the hint-database provider that resolves over them.
 
 ## Status
 
-Foundation implemented as of slice S034 (issue #78): an embedded SQLite store of
-known game binaries and launch patterns, the three-tier seeding model (public
-catalog, launch metadata, community engine data), and a schema-conformant JSON
-export. This slice adds no network fetching; the store is populated offline from
-a seed document, and the seeders that fill it from the Steam Web API, PICS, and
-PCGamingWiki arrive in later slices.
+The catalog stores candidate game binaries and launch patterns. The local store preserves target definitions and attempt history. Compare target, version, launch, inspection scope and route before reusing an observation. Missing history never blocks an ordinary first Deep Capture.
 
 The database is the provider at precedence 2 of the resolution cascade (issue
 #77), stamping every hint `heuristic-unverified`: it is never a source of truth,
@@ -20,14 +15,7 @@ schema validator reads it.
 
 ## About fragcap
 
-fragcap is a passive, process-attributed network capture tool for Windows,
-written in Rust. Packet capture is a solved problem; attribution is not.
-Standard tooling captures at the network driver, below the socket layer, where
-the association between a packet and the process that produced it has already
-been discarded. fragcap reconstructs that association for game clients launched
-indirectly through platform and publisher launchers, and writes it into an
-extended pcapng profile that unmodified analyzers still read as ordinary
-pcapng.
+Fragcap observes Windows game traffic from outside the target process. Passive Capture records packets and process attribution in standard-readable pcapng. Deep Capture adds an explicitly authorized local proxy. By default the launchers use native networking and inspection applies to the verified final game.
 
 ## License
 

@@ -61,6 +61,7 @@ Commands:
     plugins       Manage separately installed local plugins
 
   Environment:
+    ca            Inspect or manage the installation certificate authority
     doctor        Report environment readiness
     extcap        Wireshark extcap integration
 
@@ -710,6 +711,16 @@ pub struct DeepCaptureArgs {
         help_heading = "Troubleshooting"
     )]
     pub authorize_stdin: bool,
+
+    /// Ask after cleanup whether you observed gameplay in this session.
+    ///
+    /// Interactive only. Enter observed or not-observed, or leave it unknown.
+    #[arg(
+        long,
+        conflicts_with = "authorize_stdin",
+        help_heading = "Troubleshooting"
+    )]
+    pub report_gameplay: bool,
 
     /// Wait for operator-owned normal shutdown, then prepare a new cold launch.
     #[arg(
