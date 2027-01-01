@@ -204,8 +204,20 @@ fn check_exclusion(ip: IpAddr) {
     let mut udp_sources = BTreeSet::new();
     for ordinal in 0..3 {
         let request = format!("udp-request-{ordinal}");
-        udp_sources
-            .insert(excluded.udp(request.as_bytes(), |source| format!("{source}-{ordinal}")));
+        udp_sources.insert(excluded.udp(request.as_bytes(), |source| {
+            // Observe each outcome while the sender is still waiting for its
+            // reply. A socket close after the final reply can erase live proof.
+            let tuple = DirectTuple {
+                transport: Proto::Udp,
+                local: source,
+                remote: excluded.address,
+            };
+            let owner = runtime.observer.lock().unwrap().current_owner_state(tuple);
+            let reasons = runtime.stats.bypass_reasons.lock().unwrap().clone();
+            let received = runtime.stats.packets.lock().unwrap().received;
+            eprintln!("S220 {ip} UDP exchange {ordinal}: received={received}, owner={owner:?}, reasons={reasons:?}");
+            format!("{source}-{ordinal}")
+        }));
     }
     assert_eq!(udp_sources.len(), 1, "the UDP client changed endpoints");
     let udp_source = udp_sources.pop_first().unwrap();
@@ -243,7 +255,11 @@ fn check_exclusion(ip: IpAddr) {
     assert_eq!(prefix.session_id, SESSION);
     assert!(prefix.complete(), "incomplete route evidence: {prefix:?}");
     let counts = prefix.operator_exclusions();
-    assert_eq!((counts.tcp, counts.udp), (1, 3));
+    assert_eq!(
+        (counts.tcp, counts.udp),
+        (1, 3),
+        "family={ip}, stats={stats:?}"
+    );
     assert_eq!((counts.observed, counts.reinjected, counts.lost), (4, 4, 0));
     let selected: Vec<_> = prefix
         .events

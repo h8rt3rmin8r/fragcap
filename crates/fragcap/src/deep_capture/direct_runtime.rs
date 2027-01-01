@@ -2932,6 +2932,15 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                 } => {
                     stats.record_candidate_terminal_delay(received_ns);
                     #[cfg(test)]
+                    if session_id == "s220-destination-exclusions"
+                        && raw_transport_head(&packet).is_ok_and(|head| {
+                            bypass.decide_socket(head.destination).outcome
+                                == BypassDecisionOutcome::Bypassed
+                        })
+                    {
+                        eprintln!("S220 matching candidate passed without owner proof: {reason}");
+                    }
+                    #[cfg(test)]
                     if session_id == "s200-managed-chain" {
                         let publication = raw_transport_head(&packet).ok().and_then(|head| {
                             event_published_ns
