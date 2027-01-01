@@ -1,0 +1,2 @@
+<!-- spec-impact: 24.2, 24.3 -->
+**2027-01-01 UTC** Retain rustls 0.23.46 and the CI tool cargo-deny 0.21.0 after reviewing their checksums, selected paths, advisories, minimum compiler and three unchanged workspace graphs. The separate Linux build graph of the audit tool still includes three yanked Serde packages and four advisory matches. Record the affected paths and the upstream lock follow-up in [the scheduled review](specs/218-active-plugin-discovery/review-evidence.md). Preserve the existing 30-day cadence, zero advisory ignores and all blocking audit checks.
