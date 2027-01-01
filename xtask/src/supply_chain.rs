@@ -22,6 +22,7 @@ const HEAPLESS_ADVISORY_IDS: [&str; 9] = [
     "RUSTSEC-2026-0582",
 ];
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+const WINDOWS_ALL: &str = "windows-all";
 const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 const RELEASE_FEATURES: &str =
     "fragcap-cli/direct-route,fragcap-cli/etw,fragcap-cli/live,fragcap-cli/socket-table";
@@ -200,7 +201,7 @@ fn validate_site_workspace_audit_config(workspace: &str) -> Vec<String> {
 fn collect_graphs(root: &Path) -> Result<Vec<Graph>, String> {
     Ok(vec![
         metadata_graph(root, "linux-all", LINUX_TARGET, true, false)?,
-        metadata_graph(root, "windows-all", WINDOWS_TARGET, true, false)?,
+        metadata_graph(root, WINDOWS_ALL, WINDOWS_TARGET, true, false)?,
         metadata_graph(root, "windows-release", WINDOWS_TARGET, false, true)?,
     ])
 }
@@ -969,11 +970,11 @@ fn validate_unsafe_review(
         .get("graph_digest")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if graphs
+    if view != WINDOWS_ALL {
+        findings.push("unsafe-review-drift: expected the windows-all graph".to_string());
+    } else if !graphs
         .iter()
-        .find(|g| g.name == view)
-        .map(|g| g.digest.as_str())
-        != Some(expected)
+        .any(|g| g.name == WINDOWS_ALL && g.digest == expected)
     {
         findings.push("unsafe-review-drift: reviewed graph digest no longer matches".to_string());
     }
@@ -3086,6 +3087,57 @@ mod tests {
         assert!(findings
             .iter()
             .any(|finding| finding.contains("exception-unused")));
+    }
+
+    #[test]
+    fn unsafe_review_requires_the_full_windows_graph() {
+        let graphs = ["windows-all", "windows-release", "linux-all"].map(|name| Graph {
+            name: name.to_string(),
+            digest: format!("digest-{name}"),
+            packages: BTreeMap::new(),
+            edges: BTreeSet::new(),
+        });
+        let check = |view: &str, digest: &str, day: &str| {
+            let policy = json!({"unsafe_review": {
+                "graph_view": view, "graph_digest": digest, "owner": "maintainers",
+                "rationale": "Windows source review", "reviewed": "2027-01-01",
+                "expires": "2027-01-31"
+            }});
+            let mut findings = Vec::new();
+            validate_unsafe_review(policy.as_object().unwrap(), &graphs, day, &mut findings);
+            findings
+        };
+        let windows = &graphs[0];
+        assert!(check(&windows.name, &windows.digest, "2027-01-31").is_empty());
+        assert!(check(&windows.name, &windows.digest, "2027-02-01")
+            .iter()
+            .any(|f| f.starts_with("exception-expired: unsafe review")));
+        for other in &graphs[1..] {
+            for view in [&windows.name, &other.name] {
+                let findings = check(view, &other.digest, "2027-01-31");
+                assert!(
+                    findings
+                        .iter()
+                        .any(|f| f.starts_with("unsafe-review-drift:")),
+                    "accepted {view} with {} digest",
+                    other.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_includes_the_last_day_of_the_review_interval() {
+        let item = json!({
+            "name": "ring", "version": "0.17.14", "owner": "maintainers",
+            "last_reviewed": "2026-12-06", "cadence_days": 30
+        });
+        let item = item.as_object().unwrap();
+        let mut findings = Vec::new();
+        validate_maintenance(item, "2027-01-05", "ring", &mut findings);
+        assert!(findings.is_empty());
+        validate_maintenance(item, "2027-01-06", "ring", &mut findings);
+        assert_eq!(findings, ["critical-review-expired: ring"]);
     }
 
     #[test]

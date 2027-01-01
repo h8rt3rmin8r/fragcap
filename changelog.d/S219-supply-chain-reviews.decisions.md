@@ -1,0 +1,2 @@
+<!-- spec-impact: 24.3, 25.5 -->
+**2027-01-01 UTC** Retain the three reviewed TLS dependency pins, renew the Windows all-feature assessment and keep the exact cargo-cyclonedx 0.5.9 exception for yanked xml-rs 0.8.19 through January 31. The [source and advisory review](specs/219-supply-chain-reviews/review-evidence.md) records why 0.5.10 would retain the same yank and separates the tool findings from the shipped graph.
