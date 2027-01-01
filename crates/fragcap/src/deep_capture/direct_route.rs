@@ -1080,6 +1080,55 @@ mod tests {
     }
 
     #[test]
+    fn repeated_udp_exclusions_require_one_unambiguous_socket_epoch() {
+        use crate::deep_capture::{BypassDecisionOutcome, BypassPolicy};
+
+        let mut open = event(12, 40000);
+        open.tuple.transport = Proto::Udp;
+        let rule = open.tuple.remote.to_string();
+        let policy = BypassPolicy::parse(
+            "127.0.0.1:8080".parse().unwrap(),
+            std::slice::from_ref(&rule),
+        )
+        .unwrap();
+        let mut buffer = CandidateBuffer::new(1, 128, 100).unwrap();
+        let mut head = packet(40000);
+        head.tuple = open.tuple;
+        for ordinal in 1..=3 {
+            let now = u64::from(ordinal) * 100;
+            assert!(buffer.enqueue(head, vec![ordinal], (), now).is_ok());
+            let decisions = buffer.resolve_newest(Some(&evidence()), &[open], now + 1, 99);
+            let [CandidateDecision::Selected { flow, packet, .. }] = decisions.as_slice() else {
+                panic!("datagram {ordinal} must retain exact client ownership");
+            };
+            assert_eq!(packet.as_slice(), [ordinal]);
+            assert_eq!((flow.pid, flow.endpoint_id), (open.pid, open.endpoint_id));
+            let decision = policy.decide_socket(flow.tuple.remote);
+            assert_eq!(decision.outcome, BypassDecisionOutcome::Bypassed);
+            assert_eq!(decision.matching_rule.as_ref(), Some(&rule));
+            head.at_qpc += 2;
+            head.at_unix_ns += 100;
+        }
+
+        // A second OPEN overlaps even when the PID and endpoint ID are reused.
+        let overlap = DirectSocketEvent {
+            at_qpc: head.at_qpc - 1,
+            at_unix_ns: head.at_unix_ns - 50,
+            ..open
+        };
+        assert!(buffer.enqueue(head, vec![4], (), 400).is_ok());
+        let decisions = buffer.resolve_newest(Some(&evidence()), &[open, overlap], 401, 99);
+        assert!(matches!(
+            decisions.as_slice(),
+            [CandidateDecision::PassThrough {
+                reason: "competing-socket-events",
+                packet,
+                ..
+            }] if packet.as_slice() == [4]
+        ));
+    }
+
+    #[test]
     fn udp_burst_leaves_candidate_space_for_a_target_tcp_syn() {
         let mut buffer = CandidateBuffer::new(64, 4096, 100).unwrap();
         for offset in 0..7 {

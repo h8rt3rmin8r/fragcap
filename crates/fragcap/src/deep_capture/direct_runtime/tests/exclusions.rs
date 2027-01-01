@@ -26,12 +26,19 @@ pub(super) fn exchange_client(excluded: SocketAddr, control: SocketAddr) {
             assert_eq!(reply, b"runtime-origin-reply");
         }
 
-        let udp = UdpSocket::bind(SocketAddr::new(peer.ip(), 0)).unwrap();
-        udp.connect(peer).unwrap();
-        udp.set_read_timeout(Some(TIMEOUT)).unwrap();
-        udp.set_write_timeout(Some(TIMEOUT)).unwrap();
-        let datagrams = if peer == excluded { 3 } else { 1 };
-        for ordinal in 0..datagrams {
+        // Keep all three sockets open so a new positive case cannot reuse
+        // the first endpoint. Exercise two more sends on that first socket.
+        let mut sockets = Vec::new();
+        let exchanges = if peer == excluded { 5 } else { 1 };
+        for ordinal in 0..exchanges {
+            if ordinal == 0 || ordinal >= 3 {
+                let udp = UdpSocket::bind(SocketAddr::new(peer.ip(), 0)).unwrap();
+                udp.connect(peer).unwrap();
+                udp.set_read_timeout(Some(TIMEOUT)).unwrap();
+                udp.set_write_timeout(Some(TIMEOUT)).unwrap();
+                sockets.push(udp);
+            }
+            let udp = sockets.last().unwrap();
             let request = format!("udp-request-{ordinal}");
             assert_eq!(udp.send(request.as_bytes()).unwrap(), request.len());
             let mut reply = [0u8; 128];
@@ -156,6 +163,50 @@ fn disposable_destination_exclusions_keep_original_client() {
     }
 }
 
+/// Every new socket must produce a positive exclusion. Windows can report
+/// overlapping opens for the same loopback tuple after the first delivery.
+/// Credit a repeat as unproven only with live ambiguity and a competing event.
+fn check_udp_exchanges(peer: &Peer, runtime: &DirectPacketRuntime) -> BTreeMap<SocketAddr, u64> {
+    let mut expected = BTreeMap::new();
+    let mut competing = 0;
+    let mut explicit = 1; // The TCP exclusion already reached its peer.
+    for ordinal in 0..5 {
+        let request = format!("udp-request-{ordinal}");
+        peer.udp(request.as_bytes(), |source| {
+            let repeat = matches!(ordinal, 1 | 2);
+            assert_eq!(expected.contains_key(&source), repeat, "wrong UDP endpoint");
+            let tuple = DirectTuple {
+                transport: Proto::Udp,
+                local: source,
+                remote: peer.address,
+            };
+            let owner = runtime.observer.lock().unwrap().current_owner_state(tuple);
+            let reasons = runtime.stats.bypass_reasons.lock().unwrap();
+            let observed = reasons
+                .get("explicit-proxy-bypass-rule")
+                .copied()
+                .unwrap_or(0);
+            let overlaps = reasons.get("competing-socket-events").copied().unwrap_or(0);
+            if repeat && observed == explicit {
+                assert_eq!(
+                    owner,
+                    CurrentOwner::Ambiguous,
+                    "exchange {ordinal}: {reasons:?}"
+                );
+                assert!(overlaps > competing, "exchange {ordinal}: {reasons:?}");
+            } else {
+                assert_eq!(observed, explicit + 1, "exchange {ordinal}: {reasons:?}");
+                *expected.entry(source).or_default() += 1;
+            }
+            competing = overlaps;
+            explicit = observed;
+            format!("{source}-{ordinal}")
+        });
+    }
+    assert_eq!(expected.len(), 3);
+    expected
+}
+
 fn check_exclusion(ip: IpAddr) {
     const SESSION: &str = "s220-destination-exclusions";
     let root =
@@ -201,26 +252,7 @@ fn check_exclusion(ip: IpAddr) {
     excluded.unrelated_sentinels();
     release_client(client.child());
     let tcp_source = excluded.tcp(b"runtime-client-request", |source| source.to_string());
-    let mut udp_sources = BTreeSet::new();
-    for ordinal in 0..3 {
-        let request = format!("udp-request-{ordinal}");
-        udp_sources.insert(excluded.udp(request.as_bytes(), |source| {
-            // Observe each outcome while the sender is still waiting for its
-            // reply. A socket close after the final reply can erase live proof.
-            let tuple = DirectTuple {
-                transport: Proto::Udp,
-                local: source,
-                remote: excluded.address,
-            };
-            let owner = runtime.observer.lock().unwrap().current_owner_state(tuple);
-            let reasons = runtime.stats.bypass_reasons.lock().unwrap().clone();
-            let received = runtime.stats.packets.lock().unwrap().received;
-            eprintln!("S220 {ip} UDP exchange {ordinal}: received={received}, owner={owner:?}, reasons={reasons:?}");
-            format!("{source}-{ordinal}")
-        }));
-    }
-    assert_eq!(udp_sources.len(), 1, "the UDP client changed endpoints");
-    let udp_source = udp_sources.pop_first().unwrap();
+    let expected_udp = check_udp_exchanges(&excluded, &runtime);
     control.tcp(b"runtime-client-request", |_| "runtime-origin-reply".into());
     control.udp(b"udp-request-0", |_| "udp-reply-0".into());
     client.finish();
@@ -231,7 +263,7 @@ fn check_exclusion(ip: IpAddr) {
 
     stats.packets.release().expect("packet conservation");
     assert!(stats.packets.consumed > 0);
-    assert!(stats.packets.reinjected >= 4);
+    assert!(stats.packets.reinjected >= 6);
     assert_bounded_post_close_control_loss(&stats, 1);
     assert_eq!(stats.synthetic_reply_lost, 0);
     assert_eq!(stats.proxy_refused, 0);
@@ -255,12 +287,16 @@ fn check_exclusion(ip: IpAddr) {
     assert_eq!(prefix.session_id, SESSION);
     assert!(prefix.complete(), "incomplete route evidence: {prefix:?}");
     let counts = prefix.operator_exclusions();
+    let proven: u64 = expected_udp.values().sum();
     assert_eq!(
         (counts.tcp, counts.udp),
-        (1, 3),
+        (1, proven),
         "family={ip}, stats={stats:?}"
     );
-    assert_eq!((counts.observed, counts.reinjected, counts.lost), (4, 4, 0));
+    assert_eq!(
+        (counts.observed, counts.reinjected, counts.lost),
+        (1 + proven, 1 + proven, 0)
+    );
     let selected: Vec<_> = prefix
         .events
         .iter()
@@ -287,6 +323,7 @@ fn check_exclusion(ip: IpAddr) {
         assert_eq!(event.fields["remote"], control.address.to_string());
     }
     let mut udp_epochs = BTreeSet::new();
+    let mut recorded_udp = BTreeMap::<SocketAddr, u64>::new();
     let mut excluded_ids = BTreeSet::new();
     for event in prefix
         .events
@@ -309,13 +346,16 @@ fn check_exclusion(ip: IpAddr) {
         match body["protocol"].as_str().unwrap() {
             "tcp" => assert_eq!(body["local"], tcp_source.to_string()),
             "udp" => {
-                assert_eq!(body["local"], udp_source.to_string());
+                let source = body["local"].as_str().unwrap().parse().unwrap();
+                *recorded_udp.entry(source).or_default() += 1;
                 udp_epochs.insert((endpoint, opened));
             }
             other => panic!("unexpected exclusion protocol: {other}"),
         }
     }
-    assert_eq!(excluded_ids.len(), 4);
-    assert_eq!(udp_epochs.len(), 1);
+    assert_eq!(excluded_ids.len() as u64, 1 + proven);
+    assert_eq!(recorded_udp, expected_udp);
+    assert_eq!(udp_epochs.len(), 3);
+    eprintln!("S220 {ip}: original TCP and 5 UDP exchanges verified, {proven} proven UDP exclusions, {} ambiguous repeats, 2 selected controls, 0 exclusion losses", 5 - proven);
     scratch.close().unwrap();
 }
