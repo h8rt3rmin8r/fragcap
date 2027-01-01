@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 
+mod discovery;
+
 const MAX_CONTROL_LINE: usize = 65_536;
 const MAX_STOP_LINE: usize = 4_096;
 const MAX_STDERR_PREFIX: usize = 8_192;
@@ -1225,8 +1227,24 @@ pub fn run_host(
         ));
     }
     let mut control = claim_control_dir(&request.control_dir, &request.plugin_id)?;
-    let result = run_host_inner(request, &mut on_ready);
-    let cleanup = control.cleanup();
+    let result = (|| {
+        let local = request.control_dir.parent().ok_or_else(|| {
+            RuntimeError::new("plugin_host_path_invalid", "missing plugin directory")
+        })?;
+        let mut listing = discovery::Listing::prepare(local, &request.plugin_id)?;
+        let result = run_host_inner(request, &mut |ready| {
+            listing.publish(ready)?;
+            on_ready(ready)
+        });
+        with_cleanup(result, listing.retire())
+    })();
+    with_cleanup(result, control.cleanup())
+}
+
+fn with_cleanup(
+    result: Result<HostOutcome, RuntimeError>,
+    cleanup: Result<(), RuntimeError>,
+) -> Result<HostOutcome, RuntimeError> {
     match (result, cleanup) {
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Ok(_), Err(error)) => Err(error),

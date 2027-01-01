@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in, generic installed-host proof for the S214 public CLI.
+"""Opt-in, generic installed-host proof for the S214 and S218 public CLI.
 
 Run with an already installed shared host wheel and an exact Fragcap binary.
-The isolated Python interpreter must import fragcap_plugins and websockets
-under -I. This fixture uses only a temporary storage root and synthetic data.
+Use the isolated Python environment containing the host wheel and websockets
+for both this script and --host-python. The fixture uses synthetic data.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import ctypes
+import importlib.util
 import io
 import json
 import os
@@ -24,10 +26,137 @@ import time
 import venv
 from unittest import mock
 
+from websockets.exceptions import ConnectionClosed
+
 
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 PACKAGE = Path(__file__).resolve().parent / "fixtures" / "plugin-generic"
 PLUGIN_ID = "generic.stream.sample"
+EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "plugin_discovery.py"
+
+
+def load_example():
+    spec = importlib.util.spec_from_file_location("plugin_discovery", EXAMPLE)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        spec.loader.exec_module(module)
+    return module
+
+
+def verify_anonymous_denial(*paths: Path) -> None:
+    """Use the Windows anonymous logon principal for read-only file opens."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentThread.restype = ctypes.c_void_p
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    for path in paths:
+        with path.open("rb"):
+            pass
+    if not security.ImpersonateAnonymousToken(ctypes.c_void_p(kernel.GetCurrentThread())):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        for path in paths:
+            handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0, None)
+            if handle != ctypes.c_void_p(-1).value:
+                kernel.CloseHandle(ctypes.c_void_p(handle))
+                raise AssertionError("anonymous read allowed")
+            assert ctypes.get_last_error() == 5, "expected ERROR_ACCESS_DENIED"
+    finally:
+        if not security.RevertToSelf():
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+def check_descriptor_refusals(example, root: Path, session: dict) -> None:
+    """Feed the same reader bogus descriptors outside the live directory."""
+    folder = root / "invalid-records"
+    folder.mkdir()
+    path = folder / (session["generation"] + ".json")
+    encoded = json.dumps(session).encode("utf-8")
+    invalid = [
+        encoded[:len(encoded) // 2], b" " * 4097 + encoded, b"\xff",
+        b'{"version":1,' + encoded[1:],
+    ]
+    for key, value in (
+        ("version", True), ("stream_version", 3), ("plugin_id", "other"),
+        ("host_session_id", ""), ("run_id", None), ("generation", "bad"),
+        ("token_file", "../access.token"), ("token_file", str(root / "access.token")),
+        ("consumer_url", "ws://localhost:80"), ("consumer_url", "ws://127.0.0.1:0"),
+        ("consumer_url", "ws://127.0.0.1:65536"), ("consumer_url", "ws://127.0.0.1:80/?q=1"),
+        ("nonce", "extra"), ("token", "extra"),
+    ):
+        invalid.append(json.dumps({**session, key: value}).encode("utf-8"))
+    for index, data in enumerate(invalid):
+        path.write_bytes(data)
+        try:
+            example.descriptor(path, PLUGIN_ID)
+        except ValueError:
+            continue
+        raise AssertionError(f"malformed descriptor {index} accepted")
+
+
+def verify_discovery(example, exe: Path, env: dict, root: Path, local: Path) -> None:
+    """Start a watcher first. Both clients must succeed without the READY pipe."""
+    with mock.patch.dict(os.environ, {"FRAGCAP_STORAGE_ROOT": env["FRAGCAP_STORAGE_ROOT"]}):
+        assert example.plugin_directory(PLUGIN_ID) == local
+    listing = local / "discovery"
+    with example.notifications(local) as changed:
+        assert example.scan(local) is None
+        process = subprocess.Popen(command(exe, "run", PLUGIN_ID), env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True, creationflags=FLAGS)
+        try:
+            if os.name == "nt":
+                assert changed(5), "no directory notification"
+            first = example.wait_for_session(local, changed, timeout=10)
+            generation = first["generation"]
+            descriptor = listing / f"{generation}.json"
+            assert first.keys() == {"version", "stream_version", "plugin_id", "host_session_id",
+                                    "run_id", "consumer_url", "token_file", "generation"}
+            assert first["token_file"] == "runs/access.token"
+            assert example._token(local) not in descriptor.read_text(encoding="utf-8")
+            check_descriptor_refusals(example, root, first)
+            if os.name == "nt":
+                verify_anonymous_denial(descriptor, local / "runs" / "access.token")
+
+            # A descriptor alone does not authenticate a client.
+            with mock.patch.object(example, "_token", return_value="Z" * 32):
+                try:
+                    with example.subscribe(local, first):
+                        raise AssertionError("invalid credential accepted")
+                except ConnectionClosed as rejected:
+                    assert rejected.rcvd and rejected.rcvd.reason == "consumer_unauthorized"
+
+            with ExitStack() as stack:
+                def join(record: dict):
+                    client, reply = stack.enter_context(example.subscribe(local, record))
+                    assert reply["seq"] == 0 and reply["event"]["source"] == "synthetic"
+                    assert reply["event"]["kind"] == "frame"
+                    assert all(reply[k] == first[k] for k in example.IDENTITY)
+                    return client
+
+                early = join(first)
+                # An independent late subscriber only sees the current directory.
+                late = join(example.scan(local))
+                early.close()
+                assert late.ping().wait(3), "early disconnect disturbed late client"
+                replacement = join(example.scan(local))
+                late.close()
+                assert replacement.ping().wait(3), "late disconnect disturbed remaining client"
+            assert process.poll() is None and example.scan(local) == first
+            # Only the fixture owner controls the producer, separately from the readers.
+            stopped = checked_run(command(
+                exe, "stop", PLUGIN_ID, "--host-session-id", first["host_session_id"],
+                "--run-id", first["run_id"]
+            ), env)
+            assert stopped.returncode == 0, stopped.stderr
+            _, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, stderr
+            assert not descriptor.exists() and not descriptor.with_suffix(".lock").exists()
+            assert example.scan(local) is None
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
 
 
 def checked_run(argv: list[str], env: dict[str, str], *, timeout: int = 15) -> subprocess.CompletedProcess[str]:
@@ -154,6 +283,7 @@ def main() -> None:
     exe = args.fragcap.resolve(strict=True)
     python = args.host_python.resolve(strict=True)
     scratch = args.scratch_root.resolve(strict=True)
+    example = load_example()
     verify_concurrent_install_failure_cleanup()
     with tempfile.TemporaryDirectory(prefix="s214-installed-", dir=scratch) as temp:
         root = Path(temp)
@@ -407,6 +537,8 @@ if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
         installed_config.write_text(
             json.dumps({"output_root": str(output), "wait_for_stop": True}), encoding="utf-8"
         )
+        local = output.parent
+        verify_discovery(example, exe, env, root, local)
         process = subprocess.Popen(command(exe, "run", PLUGIN_ID), env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True,
@@ -452,6 +584,10 @@ if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
             handles = []
             try:
                 abrupt_ready = ready_line(process)
+                old = example.scan(local)
+                assert old and all(abrupt_ready[k] == old[k] for k in example.IDENTITY)
+                listing = local / "discovery"
+                old_path = listing / (old["generation"] + ".json")
                 new = set(output.rglob("process-ids.json")) - before
                 assert len(new) == 1, new
                 identities = json.loads(new.pop().read_text(encoding="utf-8"))
@@ -487,11 +623,50 @@ if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
             assert orphan_stop.returncode != 0 and "plugin_not_running" in orphan_stop.stderr, (
                 orphan_stop.stdout, orphan_stop.stderr
             )
-            restarted = subprocess.Popen(command(exe, "run", PLUGIN_ID), env=env,
-                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, text=True, creationflags=FLAGS)
+            assert old_path.exists() and example.scan(local) is None
+            # Simulate a second owner interrupted mid-publication. Reuse the
+            # actual prior address so endpoint equality cannot establish identity.
+            interrupted = listing / ("b" * 32 + ".tmp")
+            interrupted.with_suffix(".lock").touch(exist_ok=False)
+            interrupted.write_bytes(b'{"version":')
+            assert example.scan(local) is None
+            host_config = installed_config.parent / "host-config.json"
+            previous_config = host_config.read_bytes()
+            pinned = json.loads(previous_config)
+            pinned["port"] = int(old["consumer_url"].rsplit(":", 1)[1])
+            host_config.write_text(json.dumps(pinned), encoding="utf-8")
+            restarted = None
+
+            def missed_change(seconds: float) -> None:
+                # Drop every notification. Only the timed rescan can find the replacement.
+                nonlocal restarted
+                if restarted is None:
+                    restarted = subprocess.Popen(
+                        command(exe, "run", PLUGIN_ID), env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=FLAGS,
+                    )
+                time.sleep(seconds)
+
             try:
+                current = example.wait_for_session(local, missed_change, timeout=10)
                 restart_ready = ready_line(restarted)
+                assert all(restart_ready[k] == current[k] for k in example.IDENTITY)
+                assert current["consumer_url"] == old["consumer_url"]
+                assert all(current[key] != old[key] for key in (
+                    "host_session_id", "run_id", "generation"
+                ))
+                assert not any(path.exists() for path in (
+                    old_path, old_path.with_suffix(".lock"), interrupted, interrupted.with_suffix(".lock")
+                ))
+                with mock.patch.object(example, "_token") as token_reader:
+                    try:
+                        with example.subscribe(local, old):
+                            raise AssertionError("replaced descriptor accepted")
+                    except ValueError:
+                        pass
+                    token_reader.assert_not_called()
+                with example.subscribe(local, current) as (_, event):
+                    assert event["seq"] == 0
                 stale = checked_run(command(
                     exe, "stop", PLUGIN_ID,
                     "--host-session-id", abrupt_ready["host_session_id"],
@@ -500,6 +675,7 @@ if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
                 assert stale.returncode != 0 and "plugin_stop_identity" in stale.stderr, (
                     stale.stdout, stale.stderr
                 )
+                assert example.scan(local) == current
                 stop = checked_run(command(
                     exe, "stop", PLUGIN_ID,
                     "--host-session-id", restart_ready["host_session_id"],
@@ -507,10 +683,12 @@ if os.environ.get('S214_CLOSE_HOST_STDOUT_AFTER_READY') == '1':
                 ), env)
                 assert stop.returncode == 0, (stop.stdout, stop.stderr)
                 finish(restarted, restart_ready)
+                assert example.scan(local) is None and not list(listing.iterdir())
             finally:
-                if restarted.poll() is None:
+                if restarted is not None and restarted.poll() is None:
                     restarted.kill()
                     restarted.communicate(timeout=5)
+                host_config.write_bytes(previous_config)
 
         assert not list(output.rglob("events.jsonl")), "default event archive exists"
         assert not list(output.rglob("frames.bin")), "default frame archive exists"
@@ -698,7 +876,7 @@ elif command == 'serve':
             assert "secret-token-value" not in held.stderr + held.stdout
             assert not (root / "held-pipe-storage" / "roaming" / "plugins" / PLUGIN_ID
                         / "installation.json").exists()
-        print(json.dumps({
+        summary = {
             "fixture": "s214_installed_host", "status": "passed",
             "consumer_events": consumed["events"], "consumer_frames": consumed["frames"],
             "first": first_result["status"], "stop": "complete",
@@ -710,7 +888,12 @@ elif command == 'serve':
             "pre_job_gate": "no_go_refused_and_child_exit_preserved",
             "venv_stdout_loss": "bounded_incomplete",
             "default_bulk_archives": 0,
-        }, sort_keys=True))
+            "discovery": "both_startup_orders_authenticated_independent_clients",
+            **({"discovery_recovery": "interrupted_crashed_missed_change_same_address",
+                "discovery_access": "anonymous_logon_denied"} if os.name == "nt" else {}),
+        }
+    assert not root.exists(), f"installed fixture cleanup left {root}"
+    print(json.dumps(summary, sort_keys=True))
 
 
 if __name__ == "__main__":

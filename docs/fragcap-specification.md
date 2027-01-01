@@ -1,11 +1,11 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.143-draft \
+**Version:** 0.1.144-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
-**Date:** 2026-12-08 \
+**Date:** 2026-12-31 \
 **Repository:** `github.com/h8rt3rmin8r/fragcap` \
 **License:** Apache-2.0 \
 **Supersedes:** `fragcap-v0.1.0-Spec-Outline.md`
@@ -233,6 +233,7 @@ enforcement.
 | 0.1.141-draft | 2026-12-06 | Codex | S216 updates sections 10.3, 17.2, 20.3, 24.3, 26.3, and 27.3 for effective packet-API readiness, passive candidate path proof, ETW handle cleanup, honest Doctor history and direct-route timing, the maintained field-test workflow, and the patched Rust graph. Source and installed evidence remain separate. |
 | 0.1.142-draft | 2026-12-08 | Codex | S217 revises sections 6.2, 11.1-11.4, 12.2-12.4, 25.6, 28, and 29 after a short-flow counterexample and managed-buffer loss. Ordinary target Capture's broad admission, finite owner retry, owner-directed unknown-packet admission across target-scoped packet outputs, cross-owner ambiguity handling, byte-bounded managed queue, and truthful source-stat availability are unreleased candidate behavior; source tests and native qualification retain separate evidence. |
 | 0.1.143-draft | 2026-12-08 | Codex | S217 adds an unreleased TCP-only connection-origin attribution contract to sections 7.3, 11, 13, and 28. An observed payload-free initial SYN and exact same-epoch proof of its sender's process generation may carry that owner to later continuous packets from the same side, including its close frames, with distinct fidelity. Peer-side packets remain independent. New SYN, conflict, incompatible continuity, completed close, and expiry reset the authority. Missing proof remains unattributed; UDP and Deep Capture route selection are unchanged. Native acceptance remains open. |
+| 0.1.144-draft | 2026-12-31 | Codex | S218 documents per-user active plugin discovery, generation ownership and independent v2 subscribers in sections 8.7 and 28. This remains unreleased. |
 
 ## 2. Purpose and Problem Statement
 
@@ -1318,6 +1319,8 @@ analysis in a later version.
 S214 also introduces a separate, external-process plugin host lifecycle at the CLI boundary. `fragcap plugins install` copies one declared local package under the current user's canonical roaming plugin tree. The package's configuration and prepared package lock are siblings of its immutable package root; volatile output and run control are under the canonical local plugin tree. `plugins list` reads installation metadata without executing a plugin, and `plugins doctor` delegates package verification and optional preflight to the separately installed host. An unavailable optional preflight is reported as `package_valid`, not as proven plugin readiness.
 
 `plugins run <id>` starts the explicit installed host interpreter with `python -I -m fragcap_plugins.host serve`, a prepared config, and a package lock. Fragcap announces the host-generated session and run IDs, its authenticated loopback consumer address, and the token **file path**, never the token value. A second CLI invocation can request stop only with the exact host and run IDs through a same-user local control record. The owning run process relays the versioned stop record to host stdin. Final host status and cleanup status remain separate; only two complete states and a zero host exit produce a complete CLI result. The host's bounded volatile stream does not create a default packet, frame, or event archive. This local integration requires an explicit Python 3.12+ interpreter with the shared host wheel and its pinned dependency already installed. It is not yet provisioned by the public installer, associated automatically with a target, or connected to Capture/Deep Capture packet sinks. It does not implement `Dissector`.
+
+S218 adds the unreleased [active plugin descriptor](glossary/platform-and-distribution.md#active-plugin-descriptor). Once the supervisor validates the host's readiness it publishes a bounded descriptor under the effective local plugin directory at `discovery/<generation>.json`. Each generation has its own OS-held lifetime witness. The startup announcement remains available to coordinated consumers. Independent clients scan and watch the directory, reconcile missed changes and authenticate to the matching plugin, host session and run. Discovery supplies no control capability. The supervisor retires only its own publication. A crashed owner's unlocked files are stale until recovered by a later exclusive claim.
 
 ## 9. Platform Strategy
 
@@ -6010,6 +6013,8 @@ and parsing cost. Requires a Private Enterprise Number. Contingent on
 measurement showing the text encoding is a real cost.
 
 **Dissector plugins.** Implementations of the provisional `Dissector` trait declared in section 8.5, enabling in-process protocol interpretation. These remain deferred separate crates, never in core, per NG-4. The S214 external-process host lifecycle in section 8.7 is a distinct seam; it does not turn the declared trait into an implementation.
+
+**Independent local subscribers.** The S218 discovery contract in section 8.7 locates an active external host on the same account. Delivery, subscription limits and the meaning or age of observations belong to the stream contract. Finding a listener alone establishes none of these properties.
 
 **Additional platform integrations.** Crates parallel to
 `fragcap-steam` for other distribution platforms.

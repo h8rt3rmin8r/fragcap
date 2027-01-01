@@ -1,5 +1,18 @@
 # Platform and Distribution
 
+## Active plugin descriptor
+
+A short-lived, per-user record of one ready external plugin session. It carries the exact plugin, host and run identities, a loopback endpoint, the local token file reference and a generation with a separate lifetime witness.
+
+{: .matters }
+> An independent subscriber can find a running producer after its startup announcement. The subscriber checks that the owner remains active and authenticates the exact run. A file remaining after a crash grants no authority.
+
+**See also:** [External plugin host](platform-and-distribution.md#external-plugin-host), [Access control list](windows-internals.md#access-control-list)
+
+**References:**
+
+- [Session discovery contract](https://github.com/h8rt3rmin8r/fragcap/blob/main/specs/218-active-plugin-discovery/contracts/discovery.md).
+
 ## External plugin host
 
 A separately installed local process that runs one declared plugin package and exposes its bounded event stream to authenticated loopback consumers. Fragcap's CLI installs the package, checks its lock and optional preflight through the host, supervises a run, and relays an identity-bound stop request.
