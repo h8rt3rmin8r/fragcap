@@ -35,6 +35,8 @@ A completed operation does not establish complete observation of every target fl
 
 ### Capture outcomes
 
+In current source (S222), compare `launch.case` with `launch.observed` in the manifest and `launch_case` with `observed_launch` in the compatibility record. The first field is the reviewed method. The second records the method used or a status such as `failed`, `not-attempted` or `unknown`. Older records can omit the observation. A direct alternate can succeed after Steam failed to start. Its compatibility facts describe the direct method. History retains the selected and observed methods, failure and cleanup separately.
+
 Current source (S221) adds `outcomes` with `schema_version` 1 to `manifest.json`, `compatibility.json` and the `deep_capture.complete` event. The human report labels the same results **Capture outcomes**. Published v0.11.2 and older bundles lack this summary. Absence supplies no evidence.
 
 | Question | Fields and interpretation |

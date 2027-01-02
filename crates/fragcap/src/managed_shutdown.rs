@@ -2,8 +2,8 @@
 
 //! Exact process-object receipts for pre-authorized managed Deep Capture shutdown.
 //!
-//! A PID or image name is never a control authority. The narrow query and wait
-//! handle retained here pins one Windows process object across later checks.
+//! A PID or image name is never a control authority. Candidate handles allow
+//! only queries. A managed lifecycle receipt additionally permits waiting.
 
 use std::io;
 use std::path::PathBuf;
@@ -13,12 +13,15 @@ mod windows {
     use super::*;
     use std::ptr;
     use std::sync::Arc;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, STILL_ACTIVE, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::Memory::LocalFree;
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
@@ -50,6 +53,21 @@ mod windows {
         pub user_sid: String,
         pub session: u32,
         handle: Arc<Handle>,
+        query_only: bool,
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn identity_comparison_has_no_wait_rights() {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, WAIT_FAILED};
+        let identity = ProcessIdentity::current().unwrap();
+        assert!(!identity.exited().unwrap());
+        // A zero-duration wait tests the kernel-granted rights on the
+        // comparison handle without waiting for any outside process.
+        let result = unsafe { WaitForSingleObject(identity.handle.0, 0) };
+        let error = unsafe { GetLastError() };
+        assert_eq!(result, WAIT_FAILED);
+        assert_eq!(error, ERROR_ACCESS_DENIED);
     }
 
     fn bad(message: &'static str) -> io::Error {
@@ -58,7 +76,10 @@ mod windows {
 
     fn opened(pid: u32, rights: u32) -> io::Result<Handle> {
         let observation = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
-        if rights != observation && rights != observation | PROCESS_TERMINATE {
+        if rights != PROCESS_QUERY_LIMITED_INFORMATION
+            && rights != observation
+            && rights != observation | PROCESS_TERMINATE
+        {
             return Err(bad("unsupported managed process access rights"));
         }
         let value = unsafe { OpenProcess(rights, 0, pid) };
@@ -154,12 +175,18 @@ mod windows {
     }
 
     impl ProcessIdentity {
-        /// Acquire only query and synchronize rights for one exact process.
+        /// Compare identity without waiting or obtaining lifecycle authority.
+        pub fn query(pid: u32) -> io::Result<Self> {
+            Self::acquire(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        }
+
+        /// Retain a waitable receipt for an authorized managed process.
         pub fn observe(pid: u32) -> io::Result<Self> {
-            let handle = Arc::new(opened(
-                pid,
-                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-            )?);
+            Self::acquire(pid, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)
+        }
+
+        fn acquire(pid: u32, rights: u32) -> io::Result<Self> {
+            let handle = opened(pid, rights)?;
             let created = creation(handle.0)?;
             let path = image_path(handle.0)?;
             let user_sid = token_user(handle.0)?;
@@ -170,14 +197,15 @@ mod windows {
                 path,
                 user_sid,
                 session,
-                handle,
+                handle: Arc::new(handle),
+                query_only: rights == PROCESS_QUERY_LIMITED_INFORMATION,
             })
         }
 
         /// The current process identity is a comparison anchor, not a target.
         pub fn current() -> io::Result<Self> {
             let pid = unsafe { GetCurrentProcessId() };
-            Self::observe(pid)
+            Self::query(pid)
         }
 
         pub fn same_user_session(&self, other: &Self) -> bool {
@@ -189,6 +217,15 @@ mod windows {
         }
 
         pub fn exited(&self) -> io::Result<bool> {
+            if self.query_only {
+                let mut status = 0;
+                if unsafe { GetExitCodeProcess(self.handle.0, &mut status) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // A status of 259 cannot establish absence. Dispatch also
+                // requires the exact generation in a fresh process snapshot.
+                return Ok(status != STILL_ACTIVE as u32);
+            }
             match unsafe { WaitForSingleObject(self.handle.0, 0) } {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
@@ -197,6 +234,9 @@ mod windows {
         }
 
         pub fn request_graceful_close(&self) -> io::Result<usize> {
+            if self.query_only {
+                return Err(bad("a query-only identity cannot request shutdown"));
+            }
             if self.exited()? {
                 return Ok(0);
             }
@@ -233,21 +273,16 @@ mod windows {
         /// Reopen with the exact named terminate right, revalidate, then issue
         /// a force request. The caller must independently observe exit.
         pub fn force_close(&self) -> io::Result<()> {
+            if self.query_only {
+                return Err(bad("a query-only identity cannot request shutdown"));
+            }
             if self.exited()? {
                 return Ok(());
             }
-            let control = opened(
+            let live = Self::acquire(
                 self.pid,
                 PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE,
             )?;
-            let live = Self {
-                pid: self.pid,
-                created: creation(control.0)?,
-                path: image_path(control.0)?,
-                user_sid: token_user(control.0)?,
-                session: process_session(self.pid)?,
-                handle: Arc::new(control),
-            };
             if !same_identity(self, &live) {
                 return Err(bad("managed process identity changed before termination"));
             }
@@ -274,6 +309,10 @@ pub struct ProcessIdentity {
 
 #[cfg(not(windows))]
 impl ProcessIdentity {
+    pub fn query(pid: u32) -> io::Result<Self> {
+        Self::observe(pid)
+    }
+
     pub fn observe(_pid: u32) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

@@ -1572,7 +1572,7 @@ pub(crate) async fn decide_inspection(
     let budget = Duration::from_millis(50);
     let Ok(permit) = slots.try_acquire_owned() else {
         return crate::InspectionDecision::uninspected(crate::InspectionReason::QueueSaturated, 0)
-            .with_requested_scope(requested_scope);
+            .for_session_scope(requested_scope);
     };
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1584,7 +1584,7 @@ pub(crate) async fn decide_inspection(
             crate::InspectionReason::PendingTimeout,
             budget.as_millis() as u64,
         )
-        .with_requested_scope(requested_scope),
+        .for_session_scope(requested_scope),
     }
 }
 

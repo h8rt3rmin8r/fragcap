@@ -63,6 +63,8 @@ fragcap deep-capture sample-target --launch
 
 The first run needs no calibration. The verified final game uses the direct socket route. Intermediate launchers use native networking unless you explicitly request a broader scope with `--inspect-scope launch-chain`. Fragcap can dispatch through an existing verified Steam process. The warm platform and game remain open when the finite route ends, although routed connections can close. A reviewed alternate can start an exact client once when cold Steam creation fails before title dispatch and the game is absent.
 
+In current source, a missing Steam installation or title can leave a verified publisher or direct launch available. Review the executable and the reason for that choice before approving. Conflicting paths stop the launch. Selecting the full chain preserves the game’s own connection identity. These changes follow v0.11.2.
+
 Check the [compatibility guide](https://fragcap.com/docs/reference/deep-capture-compatibility) and session manifest. A launch, transferred bytes and inspected application traffic are separate results. `fragcap targets show sample-target --json` reports bounded history and advisory drift. Current source adds a [Capture outcomes summary](site/content/docs/reference/output-formats.mdx#capture-outcomes) and optional `--report-gameplay` input in S221. Published v0.11.2 predates both.
 
 ## Documentation and help

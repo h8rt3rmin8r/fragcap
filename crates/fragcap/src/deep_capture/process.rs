@@ -154,7 +154,7 @@ pub struct CaptureProcessEvidence {
     pub stop_reason: Option<String>,
     /// Exact authorized Deep Capture images, retained only in memory.
     pub shutdown_scope: Vec<PathBuf>,
-    /// Query/synchronize process-object receipts captured at start events.
+    /// Query-only candidate receipts. Shutdown proves ownership separately.
     pub managed_instances: Vec<ManagedProcessInstance>,
     pub managed_instance_limit_reached: bool,
 }
@@ -408,16 +408,16 @@ impl CaptureProcessEvidence {
                 if self.managed_instances.len() >= 64 {
                     self.managed_instance_limit_reached = true;
                 }
-                if let Ok(identity) = ProcessIdentity::observe(*pid) {
+                if let Ok(identity) = ProcessIdentity::query(*pid) {
+                    let same_account = ProcessIdentity::current()
+                        .is_ok_and(|current| identity.same_user_session(&current));
                     if needs_verified_path {
-                        let same_user_session = ProcessIdentity::current()
-                            .is_ok_and(|current| identity.same_user_session(&current));
                         match verify_stage_path_values(
                             event,
                             identity.pid,
                             identity.created_unix_nanos(),
                             &identity.path,
-                            same_user_session,
+                            same_account,
                             &self.shutdown_scope,
                         ) {
                             Ok(path) => verified_path = Some(path),
@@ -442,8 +442,6 @@ impl CaptureProcessEvidence {
                     } else {
                         same_image
                     };
-                    let same_account = ProcessIdentity::current()
-                        .is_ok_and(|current| identity.same_user_session(&current));
                     if self.managed_instances.len() < 64
                         && (same_path || causal)
                         && event_path_matches

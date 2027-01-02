@@ -22,6 +22,30 @@ struct Owner {
     control_refused: bool,
 }
 
+impl Owner {
+    /// Only a freshly selected, proven descendant needs a new wait handle.
+    /// Keep the original query handle pinned while checking its replacement.
+    fn prepare_shutdown(&mut self) -> std::io::Result<bool> {
+        if self.identity.exited()? {
+            return Ok(false);
+        }
+        if self.depth > 0 {
+            let live = ProcessIdentity::observe(self.identity.pid)?;
+            if live.created != self.identity.created
+                || !live.same_user_session(&self.identity)
+                || !same_path(&live.path, &self.identity.path)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "descendant identity changed before shutdown",
+                ));
+            }
+            self.identity = live;
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Debug)]
 struct OwnerSelection {
     owners: Vec<Owner>,
@@ -116,6 +140,9 @@ fn live_helpers(evidence: &CaptureProcessEvidence) -> Vec<(u32, String)> {
 }
 
 fn select_owners(evidence: &CaptureProcessEvidence) -> Result<OwnerSelection, String> {
+    if evidence.existing_platform_root {
+        return Err("existing platform has no managed shutdown authority".to_string());
+    }
     if evidence.shutdown_scope.is_empty() {
         return Err("authorized shutdown scope is absent".to_string());
     }
@@ -326,9 +353,9 @@ fn release_monitored(
             }) {
                 continue;
             }
-            match owner.identity.exited() {
-                Ok(true) => steps.push(json!({"action":"exit-verified","pid":owner.identity.pid,"phase":"before-grace"})),
-                Ok(false) => match owner.identity.request_graceful_close() {
+            match owner.prepare_shutdown() {
+                Ok(false) => steps.push(json!({"action":"exit-verified","pid":owner.identity.pid,"phase":"before-grace"})),
+                Ok(true) => match owner.identity.request_graceful_close() {
                     Ok(windows) => steps.push(json!({"action":"graceful-request","pid":owner.identity.pid,"windows":windows})),
                     Err(error) => steps.push(json!({"action":"graceful-failed","pid":owner.identity.pid,"reason":error.to_string()})),
                 },
@@ -521,19 +548,24 @@ mod tests {
         let helper = child();
         let mut unrelated = child();
         let mut evidence = child_evidence(&root);
-        let identity = ProcessIdentity::observe(helper.0.id()).unwrap();
+        let identity = ProcessIdentity::query(helper.0.id()).unwrap();
         let at = fragcap::Timestamp::from_nanos(identity.created_unix_nanos() as i64);
-        evidence.events.push(ProcessEvent::started(
+        evidence.observe_managed(&ProcessEvent::started(
             identity.pid,
             root.0.id(),
             identity.path.display().to_string(),
             "",
             at,
         ));
-        evidence.managed_instances.push(ManagedProcessInstance {
-            event_at: at,
-            identity,
-        });
+        let candidate = &evidence.managed_instances.last().unwrap().identity;
+        assert_eq!(candidate.pid, helper.0.id());
+        assert_eq!(
+            candidate.request_graceful_close().unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        evidence.existing_platform_root = true;
+        assert!(select_owners(&evidence).is_err());
+        evidence.existing_platform_root = false;
         let outcome = release_with_grace(
             &evidence,
             Budget::new(Duration::from_secs(3)),

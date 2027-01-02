@@ -345,7 +345,7 @@ what turns the specification into executable work.
 
 ## 28. Roadmap Beyond the Current Release
 
-**Historical delivery sequence.** The milestone descriptions below retain their original scope. For current operation see sections 15 to 17 and 26. The published v0.11.2 default inspects the game, leaves launcher networking native and requires no calibration. S221 adds separate outcomes in current source.
+**Historical delivery sequence.** The milestone descriptions below retain their original scope. For current operation see sections 15 to 17 and 26. The published v0.11.2 default inspects the game, leaves launcher networking native and requires no calibration. S221 adds separate outcomes in current source. S222 verifies existing Steam, publisher and direct launch methods, separates selected and observed launches and keeps exact game ownership when launch-chain inspection is enabled.
 
 Explicitly deferred capability and the native Deep Capture completion
 contract. Issue #278 owns four ordered milestones. S102 establishes the owned

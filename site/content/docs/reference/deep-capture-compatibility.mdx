@@ -135,6 +135,13 @@ v0.11.2 no longer requires a separate calibration run or prior positive proxy-ro
 
 A verified running Steam instance can receive the title dispatch without restarting Steam. The warm platform and game stay open after observation, though routed connections can end. A cold launch can include a reviewed alternate for a verified executable if Steam cannot start, the game is absent and no title dispatch occurred. A failed or uncertain dispatch is never permission to start a second copy.
 
+### Launch and inspection changes after v0.11.2
+
+In current source, verify the executable shown under `Start` before approving. When Steam cannot start or no installed title matches the stored identifier, a configured publisher or direct executable may still be usable. A missing association cannot supply a path. A conflicting installation, unreadable candidate or ambiguous process stops the launch. An unrelated executable with the same filename can be distinguished by its verified path.
+
+Choosing `--inspect-scope launch-chain` adds eligible launcher traffic. Each direct game connection still needs its own current route receipt and process identity. A delayed first message gets the game connection's existing time allowance. A client trust refusal, a failed upstream connection and a connected tunnel with no application bytes are different results. Check the individual flow before treating it as inspected. The controlled checks do not predict whether a particular game will accept inspection.
+
+
 To author a missing target, use the target commands. An appinfo executable can be a launch hint rather than the final client; confirm the correct game executable before inspecting it. Historical compatibility rows remain readable and can show routing changes over time, but absent or stale rows do not block ordinary capture.
 ### Ordinary desktop access
 

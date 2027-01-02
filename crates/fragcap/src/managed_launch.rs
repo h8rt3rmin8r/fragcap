@@ -108,32 +108,33 @@ impl ManagedLaunch {
             }
             Self::Direct(direct) => direct.execute(retain_shutdown_identity),
             Self::Publisher(publisher) => publisher.root.execute(retain_shutdown_identity),
-            Self::Platform(platform) => match platform.root_mode {
-                PlatformRootMode::Created => platform.root.execute(retain_shutdown_identity),
-                PlatformRootMode::Existing { pid, created_ns } => {
-                    let identity = crate::managed_shutdown::ProcessIdentity::observe(pid).map_err(
-                        |source| LaunchError::Direct {
-                            executable: platform.root.executable.clone(),
-                            source,
-                        },
-                    )?;
-                    if identity.created_unix_nanos() != created_ns
-                        || !identity
-                            .path
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&platform.root.executable.to_string_lossy())
-                        || identity.exited().unwrap_or(true)
-                    {
-                        return Err(LaunchError::PlatformChanged);
+            Self::Platform(platform) => {
+                match platform.root_mode {
+                    PlatformRootMode::Created => platform.root.execute(retain_shutdown_identity),
+                    PlatformRootMode::Existing { pid, created_ns } => {
+                        let identity = crate::managed_shutdown::ProcessIdentity::query(pid)
+                            .map_err(|source| LaunchError::Direct {
+                                executable: platform.root.executable.clone(),
+                                source,
+                            })?;
+                        if identity.created_unix_nanos() != created_ns
+                            || !identity
+                                .path
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&platform.root.executable.to_string_lossy())
+                            || identity.exited().unwrap_or(true)
+                        {
+                            return Err(LaunchError::PlatformChanged);
+                        }
+                        Ok(LaunchReceipt {
+                            process_id: Some(pid),
+                            identity: Some(identity),
+                            fallback_used: false,
+                            first_failure: None,
+                        })
                     }
-                    Ok(LaunchReceipt {
-                        process_id: Some(pid),
-                        identity: Some(identity),
-                        fallback_used: false,
-                        first_failure: None,
-                    })
                 }
-            },
+            }
         }
     }
 }

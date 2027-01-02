@@ -782,6 +782,47 @@ struct ReceiptRecord {
     flow: OriginalFlow,
     expires_at: u64,
     helper_connection_id: Option<u64>,
+    #[cfg(all(windows, feature = "direct-route"))]
+    live: std::sync::Arc<()>,
+}
+
+/// Proof that the route worker issued this exact flow before SOCKS setup.
+/// Only the session ledger holds a strong reference. Retiring the receipt
+/// (or dropping its ledger) revokes inspection without erasing history.
+#[cfg(all(windows, feature = "direct-route"))]
+#[derive(Clone, Debug)]
+pub(super) struct InspectionReceipt {
+    flow: OriginalFlow,
+    session_id: String,
+    live: std::sync::Weak<()>,
+    deadline: std::time::Instant,
+}
+
+#[cfg(all(windows, feature = "direct-route"))]
+impl InspectionReceipt {
+    pub(super) fn flow(&self) -> &OriginalFlow {
+        &self.flow
+    }
+
+    pub(super) fn live(&self, expected_session: Option<&str>) -> bool {
+        self.live.strong_count() != 0
+            && std::time::Instant::now() <= self.deadline
+            && expected_session.is_none_or(|session| session == self.session_id)
+    }
+
+    pub(super) fn same_issue(&self, other: &Self) -> bool {
+        self.live.strong_count() != 0 && self.live.ptr_eq(&other.live)
+    }
+
+    #[cfg(test)]
+    pub(super) fn unissued(flow: OriginalFlow) -> Self {
+        Self {
+            flow,
+            session_id: String::new(),
+            live: std::sync::Weak::new(),
+            deadline: std::time::Instant::now(),
+        }
+    }
 }
 
 pub struct DirectReceiptLedger {
@@ -825,11 +866,36 @@ impl DirectReceiptLedger {
                     flow,
                     expires_at,
                     helper_connection_id: None,
+                    #[cfg(all(windows, feature = "direct-route"))]
+                    live: std::sync::Arc::new(()),
                 });
                 return Ok(RouteReceiptId(bytes));
             }
         }
         Err(ReceiptError::Entropy)
+    }
+
+    #[cfg(all(windows, feature = "direct-route"))]
+    pub(super) fn issue_for_inspection(
+        &mut self,
+        flow: OriginalFlow,
+        started: std::time::Instant,
+        expires_at: u64,
+    ) -> Result<(RouteReceiptId, InspectionReceipt), ReceiptError> {
+        let deadline = started
+            .checked_add(std::time::Duration::from_nanos(expires_at))
+            .ok_or(ReceiptError::Expired)?;
+        let id = self.issue(flow, expires_at)?;
+        let record = &self.receipts[&id.0];
+        Ok((
+            id,
+            InspectionReceipt {
+                flow: record.flow.clone(),
+                session_id: self.session_id.clone(),
+                live: std::sync::Arc::downgrade(&record.live),
+                deadline,
+            },
+        ))
     }
 
     pub fn consume(

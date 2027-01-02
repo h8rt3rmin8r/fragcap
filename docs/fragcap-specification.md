@@ -1,7 +1,7 @@
 # fragcap Technical Specification
 
 **Status:** Draft \
-**Version:** 0.1.146-draft \
+**Version:** 0.1.147-draft \
 **Applies-To:** 0.11.2 \
 **Audience:** Human-facing (operator, contributors, agent sessions) \
 **Author:** William Thompson (Shruggie LLC, DBA ShruggieTech) \
@@ -52,7 +52,7 @@ without further design negotiation.
 
 Published baseline: [v0.11.2](https://github.com/h8rt3rmin8r/fragcap/releases/tag/v0.11.2).
 
-Two version fields mean different things. **Applies-To** tracks the workspace package version, bound by `cargo xtask spec` so specification and prepared artifact cannot drift (P-11); it does not prove publication. **Version** is this document's revision, recorded below. Published software runs from the nonfunctional v0.1.0 namespace stub through v0.11.2, published 2026-11-18 UTC from `20c027130db0b51151844c7ced4ba6430325b0f8`. The reviewed `docs/published-release.json` and fifteen current baseline markers bind actual publication independently from candidate version. v0.11.0 added managed launch-chain inspection and cleanup, clearer TLS failure reporting, and the signed direct final-client TCP and supported UDP route. v0.11.1 added the S203 through S206 direct-route and evidence fixes. v0.11.2 makes ordinary Deep Capture game-scoped without separate calibration and adds S207 through S211 launch-history and route evidence and reliability work. Earlier publication lineage remains in section 27.3. The [S221 audit](audits/game-first-s221.md) distinguishes current instructions, controlled source checks and the remaining platform and TLS gaps under #622. Independent security review and universal live-title compatibility are not claimed; failures observed in an active release become concrete defects against that release.
+Two version fields mean different things. **Applies-To** tracks the workspace package version, bound by `cargo xtask spec` so specification and prepared artifact cannot drift (P-11); it does not prove publication. **Version** is this document's revision, recorded below. Published software runs from the nonfunctional v0.1.0 namespace stub through v0.11.2, published 2026-11-18 UTC from `20c027130db0b51151844c7ced4ba6430325b0f8`. The reviewed `docs/published-release.json` and fifteen current baseline markers bind actual publication independently from candidate version. v0.11.0 added managed launch-chain inspection and cleanup, clearer TLS failure reporting, and the signed direct final-client TCP and supported UDP route. v0.11.1 added the S203 through S206 direct-route and evidence fixes. v0.11.2 makes ordinary Deep Capture game-scoped without separate calibration and adds S207 through S211 launch-history and route evidence and reliability work. Earlier publication lineage remains in section 27.3. The [S221 audit](audits/game-first-s221.md) distinguishes current instructions, controlled source checks and the S222 launch and TLS cases under #622. Independent security review and universal live-title compatibility are not claimed; failures observed in an active release become concrete defects against that release.
 
 The v0.11.2 public release includes accepted S197 through S211 and the ordinary game-scoped direct final-client TCP and supported UDP route. Its tagged packages and registry crates were independently checked before v0.11.2 became the current-version record. The final-head nine-case physical WinDivert/Npcap packet matrix and a separate installed default-path ESO game-only observation remain unverified.
 
@@ -236,6 +236,7 @@ enforcement.
 | 0.1.144-draft | 2026-12-31 | Codex | S218 documents per-user active plugin discovery, generation ownership and independent v2 subscribers in sections 8.7 and 28. This remains unreleased. |
 | 0.1.145-draft | 2027-01-01 | Codex | S220 applies direct destination exclusions and records observed decisions in sections 17.2.1 and 26.3. This remains unreleased. |
 | 0.1.146-draft | 2027-01-01 | Codex | S221 reports independent launch, traffic, gameplay and cleanup outcomes. Aligns game-first guidance, the API reference and executable examples with current behavior. |
+| 0.1.147-draft | 2027-01-01 | Codex | S222 verifies existing launch paths, retains the observed method and preserves game connection proof in both inspection scopes. |
 
 ## 2. Purpose and Problem Statement
 
@@ -2389,6 +2390,10 @@ fabricated capture. A requested TLS key log is declared only when the proxy
 produced non-empty proxy-owned key material.
 
 New sessions record observations and separate fact-write results in `compatibility.json`. S221 adds the optional `outcomes` summary described in section 26.3 to the manifest and compatibility record. A proposal alone cannot establish a durable write.
+
+S222 (unreleased) verifies the Steam association and ordered game paths before consent. A missing Steam client or title may leave a separately configured publisher or direct method available for review. Never infer that method from a store identifier. Recheck the exact launch paths, account, session and process generations before dispatch. Withhold a second launch on uncertain delivery. Only a reviewed alternate after failed cold platform creation and confirmed game absence may proceed once.
+
+For an original game flow on the direct route, the same ownership decision applies whether the operator selected the final game or also selected launcher traffic. Authorize an active helper registration tied to its issued receipt before protocol handling. Preserve the connection decision, then reconcile receipt consumption and transfer separately. A launcher cannot inherit this proof. The game and launcher keep their respective first-byte time limits.
 
 In historical calibration bundles, `compatibility.json` also owns the displayed plan, declared phase, phase outcome, observation summaries, omissions, proposed fact rows, and the result of each attempted local-store append. The plan is emitted before confirmation and names the target, launch case, loopback proxy action, bundle destination, finite launch, observation, shutdown, and cleanup deadlines, possible fact families, trust action, and cleanup obligations. `cleanup.jsonl` is authoritative for individual cleanup resources, `cleanup.json` is its derived compatibility projection, and `manifest.json` remains the bundle index. A phase outcome is not a target compatibility verdict.
 
@@ -5046,6 +5051,8 @@ in the final drop count.
 
 S221 adds [Capture outcomes](glossary/capture-and-networking.md#capture-outcomes) to the human terminal report. The corresponding `outcomes` object in `deep_capture.complete`, `manifest.json` and `compatibility.json` uses `schema_version` 1. Validate the object when present. Older bundles may omit it. The object does not change the outer manifest version or the meaning of stored compatibility facts.
 
+Current source (S222) keeps the selected launch case in manifest `launch.case` and compatibility `launch_case`. The additive manifest `launch.observed` and compatibility `observed_launch` identify the method used or record a failed, unattempted or unknown launch. A Steam process alone cannot establish title dispatch. A direct alternate contributes facts to the direct case. Existing history retains the original selection, observation, failure code and cleanup independently.
+
 - `dispatch` and `acquisition` distinguish a launch request from a verified final game instance.
 - `route_identity`, `route` and `transfer` separate policy, selection or refusal, operator exclusion and verified direct client transfer. Transfer does not recreate a missing passive packet.
 - `client_tls`, `upstream_tls`, `ca_acceptance` and `inspection` preserve independent evidence. Count each negotiated TLS leg or established QUIC half separately. A successful client-facing handshake under the session authority shows acceptance on that connection, including for non-HTTP traffic. A handshake alone cannot prove an exchange. `connections` counts distinct eligible proxy connections and distinct IDs per evidence class. Classes may overlap. Mixed observations preserve failures. A launcher exchange cannot qualify the final game.
@@ -5944,7 +5951,7 @@ measurement showing the text encoding is a real cost.
 
 **Independent local subscribers.** The S218 discovery contract in section 8.7 locates an active external host on the same account. Delivery, subscription limits and the meaning or age of observations belong to the stream contract. Finding a listener alone establishes none of these properties.
 
-**Additional platform integrations.** Crates parallel to
+**Additional platform integrations.** Optional future work outside the current game-first scope. Crates parallel to
 `fragcap-steam` for other distribution platforms.
 
 **Analysis tooling.** Consumers of fragcap output performing flow

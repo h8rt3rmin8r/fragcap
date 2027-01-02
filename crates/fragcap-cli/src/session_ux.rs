@@ -37,8 +37,10 @@ fn render_exact_fields(fields: &[(String, String)], width: usize) -> String {
     let layout = crate::display::ColumnLayout::new(0, &rows);
     rows.iter()
         .map(|row| {
-            let exact = matches!(row[0].as_str(), "Target:" | "Bundle:" | "Next action:")
-                || row[0].starts_with("Case ")
+            let exact = matches!(
+                row[0].as_str(),
+                "Target:" | "Bundle:" | "Next action:" | "Start:" | "Alternate:"
+            ) || row[0].starts_with("Case ")
                 || row[1].contains("; written;")
                 || row[1].contains("; failed;");
             format!(
@@ -80,7 +82,7 @@ pub(crate) fn authorization_summary(plan: &Value, width: usize) -> String {
             "not selected"
         }
     };
-    let fields = vec![
+    let mut fields = vec![
         ("Target:".into(), label("/target/name")),
         (
             "Target id:".into(),
@@ -194,6 +196,20 @@ pub(crate) fn authorization_summary(plan: &Value, width: usize) -> String {
             label("/artifacts/output_recipient_proof"),
         ),
     ];
+    if let Some(resolved) = plan.pointer("/target/resolved_launch") {
+        for (name, pointer) in [
+            ("Association issue:", "/association/reason"),
+            ("Start:", "/managed_launch/root/executable"),
+            (
+                "Alternate:",
+                "/managed_launch/direct_alternate/root/executable",
+            ),
+        ] {
+            if let Some(value) = resolved.pointer(pointer).and_then(Value::as_str) {
+                fields.push((name.into(), value.to_owned()));
+            }
+        }
+    }
     let mut text = String::from("Authorization\n\n");
     text.push_str(&wrapped(
         "Deep Capture: active target-scoped inspection. Capture remains passive.",
@@ -1015,6 +1031,18 @@ mod tests {
             assert!(words.contains("does not prove ownership or compatibility"));
             assert!(words.contains("No gameplay remedy or measurement retry"));
         }
+    }
+
+    #[test]
+    fn alternate_launch_review_names_the_verified_path_and_reason() {
+        let mut value = plan(false, false);
+        value["target"]["resolved_launch"] = json!({
+            "association":{"state":"stale", "reason":"steam-title-missing"},
+            "managed_launch":{"kind":"direct", "root":{"executable":"C:/My  Game/game.exe"}}
+        });
+        let text = authorization_summary(&value, 80);
+        assert!(text.contains("steam-title-missing"));
+        assert!(text.contains("C:/My  Game/game.exe"));
     }
 
     #[test]

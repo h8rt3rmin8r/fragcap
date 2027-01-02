@@ -1,0 +1,2 @@
+<!-- spec-impact: 17.2.1, 26.3 -->
+Deep Capture checks the stored game and existing launch paths before dispatch and reports which method actually ran. A missing Steam association can leave a separately verified publisher or direct path available for review (#610). Full-chain inspection now preserves exact game connection ownership when TLS starts late (#613). Updated examples and controlled checks cover failed and repeated launches and the resulting evidence (#622).

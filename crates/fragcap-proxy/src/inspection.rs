@@ -134,6 +134,17 @@ impl InspectionDecision {
         self.requested_scope = requested_scope;
         self
     }
+
+    /// The authority for inspecting a specific socket is independent of
+    /// whether the reviewed plan also includes launcher traffic.
+    pub fn for_session_scope(mut self, requested_scope: &'static str) -> Self {
+        if requested_scope == "launch-chain" {
+            let chain = Self::launch_chain();
+            self.scope = chain.scope;
+            self.policy_id = chain.policy_id;
+        }
+        self.with_requested_scope(requested_scope)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
