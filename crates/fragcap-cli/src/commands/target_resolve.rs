@@ -266,8 +266,14 @@ pub(crate) fn resolve_stored(
             ))
         })?;
         // A Steam-anchored target is a resolved client, never promoted here.
-        let profile =
-            resolve_from_install(&resolver, &install_root, Some(&app_id), &search, &bundled)?;
+        let profile = resolve_from_install(
+            &resolver,
+            &install_root,
+            Some(&app_id),
+            &search,
+            &bundled,
+            None,
+        )?;
         return Ok(ResolvedTarget {
             profile,
             entry: *entry,
@@ -358,6 +364,13 @@ fn synthesize_publisher_profile(entry: &TargetEntry) -> Result<Profile, CliError
             "stored target does not declare a complete publisher chain",
         ));
     };
+    publisher_profile(entry, &publisher)
+}
+
+fn publisher_profile(
+    entry: &TargetEntry,
+    publisher: &fragcap::managed_launch::PublisherChainLaunch,
+) -> Result<Profile, CliError> {
     let stages: Vec<serde_json::Value> = publisher
         .stages()
         .iter()
@@ -396,6 +409,53 @@ fn synthesize_publisher_profile(entry: &TargetEntry) -> Result<Profile, CliError
     Profile::parse(&profile.to_string()).map_err(CliError::from)
 }
 
+/// A managed launch uses the reviewed target, never an observe-mode promotion.
+/// Only a verified Steam title uses install-layout resolution. Keep the same
+/// store precedence as Capture without learning or bootstrapping for a preview.
+pub(super) fn managed_profile(
+    args: &crate::cli::CaptureArgs,
+    target: &TargetEntry,
+    association: &super::capture::Association,
+) -> Result<Profile, CliError> {
+    use super::capture::Association;
+    use fragcap::managed_launch::ManagedLaunch;
+
+    let (catalog, local, _) = store_paths(args.catalog_db.as_deref(), args.local_db.as_deref())?;
+    match association {
+        Association::Steam {
+            install_dir,
+            app_id,
+            ..
+        } => {
+            let resolver = build_resolver(catalog.as_deref(), local.as_deref())?;
+            resolve_from_install(
+                &resolver,
+                install_dir,
+                Some(app_id),
+                &paths::search_path(&[]),
+                &paths::bundled(),
+                Some(association.terminal_path()),
+            )
+        }
+        Association::Stored {
+            launch: ManagedLaunch::Publisher(chain),
+            ..
+        } => publisher_profile(target, chain),
+        Association::Stored {
+            launch: ManagedLaunch::Direct(client),
+            ..
+        } => {
+            let executable = client.executable();
+            let image = executable
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| CliError::usage("the configured game has no valid image name"))?;
+            synthesize_named_profile(image, None, Some(&exact_path_regex(executable)))
+        }
+        Association::Stored { .. } => Err(CliError::usage("invalid stored launch method")),
+    }
+}
+
 /// Build the exact ordered identity used by an owned cold platform launch.
 ///
 /// The terminal client retains every resolved identity predicate and gains the
@@ -407,6 +467,13 @@ pub(crate) fn synthesize_platform_profile(
     source: &Profile,
     platform: &fragcap::managed_launch::PlatformClientLaunch,
 ) -> Result<Profile, CliError> {
+    if source.game().platform() != Some(platform.platform())
+        || source.game().app_id() != Some(platform.application_id())
+    {
+        return Err(CliError::usage(
+            "resolved application differs from the reviewed platform association",
+        ));
+    }
     let client = source
         .stages()
         .iter()
@@ -442,8 +509,15 @@ pub(crate) fn synthesize_platform_profile(
     let declared = platform.stages();
     if let Some(terminal) = declared.last() {
         let resolved_image = identity.exe().map(|exe| exe.as_str());
+        let path = process_path_spelling(terminal.executable());
         if resolved_image
             .is_some_and(|exe| !exe.eq_ignore_ascii_case(&terminal.image_name().to_string_lossy()))
+            || identity
+                .path_regex()
+                .is_some_and(|pattern| !pattern.regex().is_match(&path))
+            || identity
+                .path_contains()
+                .is_some_and(|part| !path.to_lowercase().contains(&part.to_lowercase()))
         {
             return Err(CliError::usage("the declared Steam client differs from the install-resolved client; no launch effects were applied"));
         }
@@ -638,22 +712,17 @@ pub(crate) fn synthesize_named_profile(
     Profile::parse(&profile.to_string()).map_err(CliError::from)
 }
 
-/// Set up the catalog and local stores (slice S050): resolve their paths from the
-/// flags, environment, or per-user defaults, refuse a shared file, bootstrap the
-/// defaulted locations, and learn this machine's Steam launch executables into the
-/// local store. Returns the resolved (catalog, local) paths, either possibly `None`
-/// when a store could not be made available (a warning was emitted).
-fn setup_stores(
+/// Resolve the catalog and local stores before any bootstrap or learning.
+fn store_paths(
     catalog_db_flag: Option<&Path>,
     local_db_flag: Option<&Path>,
-    emitter: &mut Emitter,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), CliError> {
+) -> Result<(Option<PathBuf>, Option<PathBuf>, bool), CliError> {
     // Resolve both store paths without side effects first, so the same-file refusal
     // fires before either default is created. The catalog resolves the same way the
     // shared bootstrap helper does below (flag, env, else per-user default).
     let catalog_resolved =
         paths::catalog_db_path(catalog_db_flag).or_else(paths::default_catalog_db_path);
-    let (mut local_db, local_default) = match paths::local_db_path(local_db_flag) {
+    let (local_db, local_default) = match paths::local_db_path(local_db_flag) {
         Some(path) => (Some(path), false),
         None => (paths::default_local_db_path(), true),
     };
@@ -671,6 +740,16 @@ fn setup_stores(
         }
     }
 
+    Ok((catalog_resolved, local_db, local_default))
+}
+
+/// Prepare default stores and learn this machine's Steam executables for Capture.
+fn setup_stores(
+    catalog_db_flag: Option<&Path>,
+    local_db_flag: Option<&Path>,
+    emitter: &mut Emitter,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), CliError> {
+    let (_, mut local_db, local_default) = store_paths(catalog_db_flag, local_db_flag)?;
     if local_default {
         let path = local_db
             .as_deref()
@@ -998,6 +1077,7 @@ fn resolve_from_install(
     app_id: Option<&str>,
     search: &fragcap::profile::SearchPath,
     bundled: &fragcap::profile::BundledSet,
+    expected_client: Option<&Path>,
 ) -> Result<Profile, CliError> {
     // Offer the hint provider the Steam app id (when numeric) while the install root
     // stays available to the engine rule and platform walker: the higher-precedence
@@ -1011,6 +1091,29 @@ fn resolve_from_install(
         Ok(target) => target,
         Err(error) => return Err(nonprofile_resolution_error(error, install_root)),
     };
+
+    // An engine or walker may carry a concrete path alongside a basename-only
+    // match. Keep that evidence until a managed target has been checked.
+    if let Some(expected) = expected_client {
+        use fragcap::profile::TargetOrigin;
+        let resolved = match target.origin() {
+            TargetOrigin::EngineRule(client) => Some(client.image_path()),
+            TargetOrigin::PlatformWalker(client) => Some(client.image_path()),
+            _ => None,
+        };
+        if let Some(path) = resolved {
+            let actual = Path::new(path).canonicalize().map_err(|error| {
+                CliError::usage(format!(
+                    "cannot verify install-resolved game {path}: {error}"
+                ))
+            })?;
+            if actual != expected {
+                return Err(CliError::usage(
+                    "install-resolved game path conflicts with the configured game",
+                ));
+            }
+        }
+    }
 
     match target.identity() {
         Some(identity) => synthesize_profile(identity, app_id),
@@ -1652,6 +1755,78 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
         );
+    }
+
+    #[test]
+    fn association_retains_the_walker_path_when_names_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("installed");
+        std::fs::create_dir(&actual).unwrap();
+        for game in [actual.join("game.exe"), temp.path().join("game.exe")] {
+            std::fs::write(game, b"fixture").unwrap();
+        }
+        let resolver = build_resolver(None, None).unwrap();
+        let resolve = |expected: Option<&Path>| {
+            resolve_from_install(
+                &resolver,
+                &actual,
+                Some("42"),
+                &paths::search_path(&[]),
+                &paths::bundled(),
+                expected,
+            )
+        };
+        assert!(
+            resolve(None).is_ok(),
+            "passive lookup retains its existing behavior"
+        );
+        assert!(resolve(Some(&actual.join("game.exe").canonicalize().unwrap())).is_ok());
+        assert!(resolve(Some(&temp.path().join("game.exe").canonicalize().unwrap())).is_err());
+    }
+
+    #[test]
+    fn association_cannot_replace_an_incompatible_client_path_or_app_id() {
+        use fragcap::managed_launch::{PlatformLaunchAdapter, SteamPlatformAdapter};
+        use fragcap::targets::{ClassificationSource, TargetClassification};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["steam.exe", "Game.exe"] {
+            std::fs::write(dir.path().join(name), b"fixture").unwrap();
+        }
+        let target = TargetEntry {
+            id: Some(1),
+            stable_id: fragcap::targets::identifier::anchored_id("steam:42"),
+            handle: "fixture".into(),
+            name: "Fixture".into(),
+            classification: TargetClassification::Game,
+            classification_source: ClassificationSource::User,
+            fidelity: FidelityTier::Authored,
+            provenance: None,
+            anchor: Some("steam:42".into()),
+            launch_entries: Some(fragcap::targets::resolved_client_launch("Game.exe")),
+            install_root: Some(dir.path().display().to_string()),
+            evidence: None,
+            detection_scan: None,
+            folder_name: None,
+            executable_hint: None,
+        };
+        let mut description = serde_json::json!({
+            "schema":1, "kind":"profile", "fidelity":"authored",
+            "game":{"id":"fixture","name":"Fixture","platform":"steam","app_id":"42"},
+            "stage":[{"role":"client","lifecycle":"session","terminal":true,
+                "match":{"exe":"Game.exe","path_regex":"^other-game-directory/"}}]
+        });
+        let profile = Profile::parse(&description.to_string()).unwrap();
+        let platform = SteamPlatformAdapter::new(dir.path().to_owned())
+            .prepare(&profile)
+            .unwrap()
+            .with_target_stages(&target)
+            .unwrap();
+        assert!(synthesize_platform_profile(&profile, &platform).is_err());
+        description["stage"][0]["match"] = serde_json::json!({"exe":"Game.exe"});
+        description["game"]["app_id"] = serde_json::json!("43");
+        let other = Profile::parse(&description.to_string()).unwrap();
+        assert!(synthesize_platform_profile(&other, &platform).is_err());
     }
 
     #[test]

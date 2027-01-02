@@ -373,7 +373,8 @@ pub struct DirectPacketAttestationStats {
 #[cfg(all(windows, feature = "direct-route"))]
 #[derive(Clone, Debug)]
 struct DirectHelperOwner {
-    flow: super::direct_route::OriginalFlow,
+    receipt: super::direct_route::InspectionReceipt,
+    inspection_connection: Option<u64>,
     opened_earliest_ns: u64,
     opened_latest_ns: u64,
     /// A completed proxy admission remains available for exact historical
@@ -682,13 +683,34 @@ impl NativeObservationContext {
             .clone()
     }
 
-    #[cfg(all(windows, feature = "direct-route"))]
+    #[cfg(all(test, windows, feature = "direct-route"))]
     pub(crate) fn register_direct_helper(
         &self,
         transport: &'static str,
         helper_local: SocketAddr,
         proxy_local: SocketAddr,
         flow: super::direct_route::OriginalFlow,
+        opened_earliest_ns: u64,
+        opened_latest_ns: u64,
+    ) -> Result<(), &'static str> {
+        // Historical reconciliation fixtures have no live inspection authority.
+        self.register_issued_helper(
+            transport,
+            helper_local,
+            proxy_local,
+            super::direct_route::InspectionReceipt::unissued(flow),
+            opened_earliest_ns,
+            opened_latest_ns,
+        )
+    }
+
+    #[cfg(all(windows, feature = "direct-route"))]
+    pub(super) fn register_issued_helper(
+        &self,
+        transport: &'static str,
+        helper_local: SocketAddr,
+        proxy_local: SocketAddr,
+        receipt: super::direct_route::InspectionReceipt,
         opened_earliest_ns: u64,
         opened_latest_ns: u64,
     ) -> Result<(), &'static str> {
@@ -702,6 +724,16 @@ impl NativeObservationContext {
         if registry.values().map(Vec::len).sum::<usize>() >= 512 {
             return Err("direct-helper-registry-full");
         }
+        // One issued socket admits just one helper per transport. The UDP
+        // control stream and its relay have different transport keys.
+        if registry.iter().any(|((known, _, _), owners)| {
+            *known == transport
+                && owners
+                    .iter()
+                    .any(|owner| owner.receipt.same_issue(&receipt))
+        }) {
+            return Err("direct-helper-receipt-reused");
+        }
         let owners = registry
             .entry((transport, helper_local, proxy_local))
             .or_default();
@@ -712,9 +744,10 @@ impl NativeObservationContext {
         }) {
             return Err("direct-helper-window-overlap");
         }
-        self.direct_proof_for(&flow)?;
+        self.direct_proof_for(receipt.flow())?;
         owners.push(DirectHelperOwner {
-            flow,
+            receipt,
+            inspection_connection: None,
             opened_earliest_ns,
             opened_latest_ns,
             retired_at_ns: None,
@@ -734,7 +767,7 @@ impl NativeObservationContext {
         let mut found = false;
         for owners in registry.values_mut() {
             for owner in owners {
-                if &owner.flow == flow && owner.retired_at_ns.is_none() {
+                if owner.receipt.flow() == flow && owner.retired_at_ns.is_none() {
                     owner.retired_at_ns = Some(retired_at_ns);
                     found = true;
                 }
@@ -959,17 +992,17 @@ impl NativeObservationContext {
             .expect("direct helper lock")
             .values()
             .flatten()
-            .map(|owner| owner.flow.clone())
+            .map(|owner| owner.receipt.flow().clone())
             .collect()
     }
 
-    #[cfg(all(windows, feature = "direct-route"))]
+    #[cfg(all(test, windows, feature = "direct-route"))]
     pub(crate) fn direct_helper_flow(
         &self,
         descriptor: ConnectionDescriptor,
         opened_at_ns: u64,
     ) -> Result<Option<super::direct_route::OriginalFlow>, &'static str> {
-        self.lookup_direct_helper_flow(descriptor, opened_at_ns, false)
+        self.lookup_direct_helper_flow(descriptor, opened_at_ns, false, None)
     }
 
     #[cfg(all(windows, feature = "direct-route"))]
@@ -978,7 +1011,7 @@ impl NativeObservationContext {
         descriptor: ConnectionDescriptor,
         opened_at_ns: u64,
     ) -> Result<Option<super::direct_route::OriginalFlow>, &'static str> {
-        self.lookup_direct_helper_flow(descriptor, opened_at_ns, true)
+        self.lookup_direct_helper_flow(descriptor, opened_at_ns, true, None)
     }
 
     #[cfg(all(windows, feature = "direct-route"))]
@@ -987,16 +1020,17 @@ impl NativeObservationContext {
         descriptor: ConnectionDescriptor,
         opened_at_ns: u64,
         include_retired: bool,
+        claim: Option<(u64, Option<&str>)>,
     ) -> Result<Option<super::direct_route::OriginalFlow>, &'static str> {
-        let registry = self.direct_helpers.lock().expect("direct helper lock");
-        let Some(owners) = registry.get(&(
+        let mut registry = self.direct_helpers.lock().expect("direct helper lock");
+        let Some(owners) = registry.get_mut(&(
             descriptor.transport,
             descriptor.client_peer,
             descriptor.proxy_local,
         )) else {
             return Ok(None);
         };
-        let mut matching = owners.iter().filter(|owner| {
+        let mut matching = owners.iter_mut().filter(|owner| {
             (include_retired || owner.retired_at_ns.is_none())
                 && owner
                     .opened_earliest_ns
@@ -1011,12 +1045,31 @@ impl NativeObservationContext {
                     .is_none_or(|retired_at_ns| opened_at_ns <= retired_at_ns)
         });
         let Some(owner) = matching.next() else {
-            return Ok(None);
+            return if claim.is_some() {
+                Err("direct-helper-stale")
+            } else {
+                Ok(None)
+            };
         };
         if matching.next().is_some() {
             return Err("direct-helper-window-ambiguous");
         }
-        Ok(Some(owner.flow.clone()))
+        if let Some((connection, session)) = claim {
+            if !self.direct_route_active.load(Ordering::Acquire)
+                || owner.retired_at_ns.is_some()
+                || !owner.receipt.live(session)
+            {
+                return Err("direct-helper-stale");
+            }
+            if owner
+                .inspection_connection
+                .is_some_and(|bound| bound != connection)
+            {
+                return Err("direct-helper-window-ambiguous");
+            }
+            owner.inspection_connection = Some(connection);
+        }
+        Ok(Some(owner.receipt.flow().clone()))
     }
 
     #[cfg(all(windows, feature = "direct-route"))]
@@ -1542,6 +1595,57 @@ impl NativeObservationContext {
     pub fn record_controlled_process_id(&self, process_id: u32) {
         self.controlled_process_id
             .store(process_id, Ordering::Release);
+    }
+
+    pub(super) fn application_correlation(
+        &self,
+        descriptor: &ApplicationConnectionWindow,
+        controlled: bool,
+        target_id: i64,
+    ) -> super::ApplicationCorrelation {
+        let (
+            flow_id,
+            process_id,
+            process_image,
+            role,
+            attribution,
+            packet_observations,
+            packet_observations_unretained,
+            state,
+            reason,
+        ) = if controlled {
+            (
+                None,
+                self.controlled_process_id(),
+                Some("client.exe".to_string()),
+                Some("client".to_string()),
+                Some("controlled-harness".to_string()),
+                0,
+                0,
+                CorrelationState::Unavailable,
+                "controlled-harness-has-no-packet-flow".to_string(),
+            )
+        } else {
+            self.correlate_proxy_window(descriptor)
+        };
+        super::ApplicationCorrelation {
+            target_id: Some(target_id),
+            flow_id,
+            process_id,
+            process_image,
+            role,
+            attribution,
+            packet_observations,
+            packet_observations_unretained,
+            state: Some(state.as_str().to_string()),
+            reason: Some(reason),
+            direct_route: if controlled {
+                None
+            } else {
+                self.direct_reconciliation_window(descriptor)
+            },
+            connection_owner: Some(self.connection_owner(descriptor)),
+        }
     }
 
     pub(crate) fn controlled_process_id(&self) -> Option<u32> {
@@ -2102,6 +2206,8 @@ mod direct_helper_tests {
     #[test]
     fn helper_receipt_restores_original_owner_only_for_exact_accept_window() {
         let context = NativeObservationContext::default();
+        context.set_direct_route_active(true);
+        let mut receipts = super::super::direct_route::DirectReceiptLedger::new("test".into(), 2);
         let helper: SocketAddr = "127.0.0.1:31001".parse().unwrap();
         let proxy: SocketAddr = "127.0.0.1:31002".parse().unwrap();
         let flow = OriginalFlow {
@@ -2119,8 +2225,11 @@ mod direct_helper_tests {
             process_role: "client".into(),
             first_packet_digest: Some([7; 32]),
         };
+        let (tcp_id, tcp_receipt) = receipts
+            .issue_for_inspection(flow.clone(), Instant::now(), 10_000_000_000)
+            .unwrap();
         context
-            .register_direct_helper("tcp", helper, proxy, flow.clone(), 100, 200)
+            .register_issued_helper("tcp", helper, proxy, tcp_receipt, 100, 200)
             .unwrap();
         let descriptor = ConnectionDescriptor {
             transport: "tcp",
@@ -2161,6 +2270,43 @@ mod direct_helper_tests {
             decision.owner_proof,
             "direct-original-socket-and-managed-process-instance"
         );
+        let request = fragcap_proxy::InspectionRequest {
+            connection_id: 2,
+            client_peer: helper,
+            proxy_local: proxy,
+            opened_at_ns: 150,
+            transport: "tcp",
+        };
+        let chain = ExactGameDecider::for_session(
+            context.clone(),
+            super::super::RequestedInspectionScope::LaunchChain,
+            true,
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            chain.decide(request, Duration::from_millis(5)).reason,
+            fragcap_proxy::InspectionReason::AmbiguousOwner
+        );
+        let launcher = chain.decide(
+            fragcap_proxy::InspectionRequest {
+                client_peer: "127.0.0.1:31009".parse().unwrap(),
+                ..request
+            },
+            Duration::from_millis(5),
+        );
+        assert_eq!(launcher, fragcap_proxy::InspectionDecision::launch_chain());
+        receipts.retire(tcp_id).unwrap();
+        let stale = chain.decide(
+            fragcap_proxy::InspectionRequest {
+                connection_id: 1,
+                ..request
+            },
+            Duration::from_millis(5),
+        );
+        assert_eq!(stale.reason, fragcap_proxy::InspectionReason::StaleSocket);
+        assert_eq!(stale.action, fragcap_proxy::InspectionAction::Uninspected);
+        assert_eq!(stale.scope, fragcap_proxy::InspectionScope::LaunchChain);
         let missing_packet = context.correlate_proxy_window(&window);
         assert_eq!(missing_packet.7, CorrelationState::Unavailable);
         assert_eq!(missing_packet.8, "direct-original-packet-not-retained");
@@ -2328,8 +2474,11 @@ mod direct_helper_tests {
             },
             ..flow.clone()
         };
+        let (_, udp_receipt) = receipts
+            .issue_for_inspection(udp_flow.clone(), Instant::now(), 10_000_000_000)
+            .unwrap();
         context
-            .register_direct_helper("udp", helper, proxy, udp_flow.clone(), 100, 200)
+            .register_issued_helper("udp", helper, proxy, udp_receipt, 100, 200)
             .unwrap();
         let udp_descriptor = ConnectionDescriptor {
             transport: "udp",
@@ -2626,14 +2775,39 @@ pub struct ExactGameDecider {
     context: NativeObservationContext,
     game_roles: Arc<[String]>,
     requested_scope: super::RequestedInspectionScope,
+    #[cfg(all(windows, feature = "direct-route"))]
+    session_id: Option<Arc<str>>,
 }
 
 impl ExactGameDecider {
+    /// Select the native connection policy for an authorized session.
+    pub fn for_session(
+        context: NativeObservationContext,
+        requested: super::RequestedInspectionScope,
+        direct_socket: bool,
+        session_id: &str,
+    ) -> Option<Self> {
+        if !direct_socket && requested == super::RequestedInspectionScope::LaunchChain {
+            return None;
+        }
+        let mut decider = Self::new(context, vec!["client".into()]);
+        decider.requested_scope = requested;
+        #[cfg(all(windows, feature = "direct-route"))]
+        {
+            decider.session_id = Some(Arc::from(session_id));
+        }
+        #[cfg(not(all(windows, feature = "direct-route")))]
+        let _ = session_id;
+        Some(decider)
+    }
+
     pub fn new(context: NativeObservationContext, game_roles: Vec<String>) -> Self {
         Self {
             context,
             game_roles: Arc::from(game_roles),
             requested_scope: super::RequestedInspectionScope::ExactGame,
+            #[cfg(all(windows, feature = "direct-route"))]
+            session_id: None,
         }
     }
 
@@ -2641,6 +2815,41 @@ impl ExactGameDecider {
     pub fn with_auto_request(mut self) -> Self {
         self.requested_scope = super::RequestedInspectionScope::Auto;
         self
+    }
+
+    #[cfg(all(windows, feature = "direct-route"))]
+    fn direct_owner_reason(
+        &self,
+        flow: &super::direct_route::OriginalFlow,
+        opened: u64,
+    ) -> fragcap_proxy::InspectionReason {
+        use fragcap_proxy::InspectionReason;
+        if !self.game_roles.iter().any(|role| role == "client")
+            || !matches!(flow.process_role.as_str(), "client" | "target")
+        {
+            return InspectionReason::UnprovenRole;
+        }
+        // Selection already verified the original process generation. A
+        // subsequent exit or PID reuse before proxy accept contradicts it.
+        if flow.pid == 0 || flow.endpoint_id == 0 || flow.process_instance_id.is_empty() {
+            return InspectionReason::TelemetryUnavailable;
+        }
+        let held = self
+            .context
+            .process_evidence
+            .lock()
+            .expect("process evidence lock");
+        if held.as_ref().is_some_and(|evidence| {
+            evidence.events.iter().any(|event| {
+                let at = event.at().as_nanos();
+                event.pid() == flow.pid
+                    && at > flow.first_packet_at_ns
+                    && i128::from(at) <= i128::from(opened)
+            })
+        }) {
+            return InspectionReason::ChangedGeneration;
+        }
+        InspectionReason::VerifiedGame
     }
 }
 
@@ -2664,30 +2873,35 @@ impl fragcap_proxy::InspectionDecider for ExactGameDecider {
         };
         #[cfg(all(windows, feature = "direct-route"))]
         loop {
-            match self
-                .context
-                .direct_helper_flow(descriptor, request.opened_at_ns)
-            {
-                Ok(Some(_)) => {
-                    let decision = if self.game_roles.iter().any(|role| role == "client") {
+            match self.context.lookup_direct_helper_flow(
+                descriptor,
+                request.opened_at_ns,
+                true,
+                Some((request.connection_id, self.session_id.as_deref())),
+            ) {
+                Ok(Some(flow)) => {
+                    let reason = self.direct_owner_reason(&flow, request.opened_at_ns);
+                    let decision = if reason == InspectionReason::VerifiedGame {
                         InspectionDecision::verified_direct_route(elapsed_millis(started))
                     } else {
-                        InspectionDecision::uninspected(
-                            InspectionReason::UnprovenRole,
-                            elapsed_millis(started),
-                        )
+                        InspectionDecision::uninspected(reason, elapsed_millis(started))
                     };
-                    return decision.with_requested_scope(self.requested_scope.as_str());
+                    return decision.for_session_scope(self.requested_scope.as_str());
                 }
-                Err(_) => {
+                Err(reason) => {
                     return InspectionDecision::uninspected(
-                        InspectionReason::AmbiguousOwner,
+                        if reason == "direct-helper-stale" {
+                            InspectionReason::StaleSocket
+                        } else {
+                            InspectionReason::AmbiguousOwner
+                        },
                         elapsed_millis(started),
                     )
-                    .with_requested_scope(self.requested_scope.as_str())
+                    .for_session_scope(self.requested_scope.as_str())
                 }
                 Ok(None) => {
-                    if !self.context.direct_route_active.load(Ordering::Acquire)
+                    if self.requested_scope == super::RequestedInspectionScope::LaunchChain
+                        || !self.context.direct_route_active.load(Ordering::Acquire)
                         || started.elapsed() >= budget.min(Duration::from_millis(10))
                     {
                         break;
@@ -2695,6 +2909,9 @@ impl fragcap_proxy::InspectionDecider for ExactGameDecider {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
+        }
+        if self.requested_scope == super::RequestedInspectionScope::LaunchChain {
+            return InspectionDecision::launch_chain();
         }
         let result = self
             .context
@@ -3010,51 +3227,8 @@ impl ProxyBackend for NativeProxyAdapter {
                         inception_context.socket_inception(descriptor, at)
                     }),
                     Arc::new(move |descriptor| {
-                        let (
-                            flow_id,
-                            process_id,
-                            process_image,
-                            role,
-                            attribution,
-                            packet_observations,
-                            packet_observations_unretained,
-                            state,
-                            reason,
-                        ) = if controlled {
-                            (
-                                None,
-                                correlation_context.controlled_process_id(),
-                                Some("client.exe".to_string()),
-                                Some("client".to_string()),
-                                Some("controlled-harness".to_string()),
-                                0,
-                                0,
-                                CorrelationState::Unavailable,
-                                "controlled-harness-has-no-packet-flow".to_string(),
-                            )
-                        } else {
-                            correlation_context.correlate_proxy_window(descriptor)
-                        };
-                        super::ApplicationCorrelation {
-                            target_id: Some(target_id),
-                            flow_id,
-                            process_id,
-                            process_image,
-                            role,
-                            attribution,
-                            packet_observations,
-                            packet_observations_unretained,
-                            state: Some(state.as_str().to_string()),
-                            reason: Some(reason),
-                            direct_route: if controlled {
-                                None
-                            } else {
-                                correlation_context.direct_reconciliation_window(descriptor)
-                            },
-                            connection_owner: Some(
-                                correlation_context.connection_owner(descriptor),
-                            ),
-                        }
+                        correlation_context
+                            .application_correlation(descriptor, controlled, target_id)
                     }),
                 )
                 .map_err(|error| {

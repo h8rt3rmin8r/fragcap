@@ -31,9 +31,9 @@ use deep_capture_api::{
 };
 use fragcap::deep_capture::api as deep_capture_api;
 use fragcap::targets::{
-    entry_windows_clients, entry_windows_launch_entries, resolve_id, resolve_positional,
-    CaptureHistory, CompatibilityAddressFamily, CompatibilityCase, CompatibilityEvidenceSource,
-    CompatibilityFact, CompatibilityFactKey, CompatibilityInspectionScope, CompatibilityLaunchCase,
+    entry_windows_clients, resolve_id, resolve_positional, CaptureHistory,
+    CompatibilityAddressFamily, CompatibilityCase, CompatibilityEvidenceSource, CompatibilityFact,
+    CompatibilityFactKey, CompatibilityInspectionScope, CompatibilityLaunchCase,
     CompatibilityMiddlewareHandling, CompatibilityProtocol, CompatibilityRequestedInspectionScope,
     CompatibilityRouteIdentity, CompatibilityRoutingStrategy, HistoryComparison, Selection, Store,
     TargetEntry,
@@ -881,10 +881,11 @@ fn warm_restart_images(
         CompatibilityLaunchCase::DirectExeWarm => Ok(entry_windows_clients(target)),
         CompatibilityLaunchCase::PublisherLauncherWarm
         | CompatibilityLaunchCase::PublisherLauncherGameStartCleanWarm => {
-            match fragcap::managed_launch::prepare_managed_launch(target)
-                .map_err(|error| CliError::usage(error.to_string()))?
-            {
-                fragcap::managed_launch::ManagedLaunch::Publisher(publisher) => Ok(publisher
+            match capture::resolve_association(target)? {
+                capture::Association::Stored {
+                    launch: fragcap::managed_launch::ManagedLaunch::Publisher(publisher),
+                    ..
+                } => Ok(publisher
                     .stages()
                     .iter()
                     .map(|stage| stage.image_name().to_string_lossy().into_owned())
@@ -1484,13 +1485,14 @@ fn retained_target_packet_count(
 #[derive(Default)]
 struct LibraryRuntime {
     dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
+    launch_attempted: bool,
     controlled_child_started: bool,
     gameplay: Option<bool>,
     outcomes: Option<fragcap::deep_capture::OutcomeSummary>,
     output_access: Option<fragcap::deep_capture::BundleAccessVerification>,
     diagnostics: Option<deep_capture_api::TerminalDiagnostics>,
     phase_timing: Vec<deep_capture_api::PhaseTiming>,
-    managed_launch_attempted: bool,
+    managed_capture_entered: bool,
     existing_platform_root: bool,
     process_evidence: Option<fragcap::deep_capture::CaptureProcessEvidence>,
     process_release_watch: Option<crate::orchestrator::ProcessReleaseWatch>,
@@ -1692,6 +1694,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
             let context = self.observation_context.clone();
             let acquired_at = Rc::new(Cell::new(None));
             let acquired_for_callback = Rc::clone(&acquired_at);
+            runtime.borrow_mut().launch_attempted = true;
             let process_id = run_controlled_target_harness(
                 route,
                 phase,
@@ -1801,12 +1804,14 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
         let registry = self.observation_context.flow_registry();
         {
             let mut runtime = self.runtime.borrow_mut();
-            runtime.managed_launch_attempted = true;
+            runtime.managed_capture_entered = true;
             runtime.existing_platform_root = prepared.existing_platform_root();
         }
         let outer_prepare_elapsed = adapter_started.elapsed();
         let RealCaptureResult {
             result,
+            launch_failure,
+            launch_attempted,
             process_evidence,
             process_release_watch,
             interrupted,
@@ -1860,6 +1865,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
             let mut runtime = self.runtime.borrow_mut();
             runtime.process_evidence = Some(process_evidence);
             runtime.dispatch = dispatch.or(runtime.dispatch);
+            runtime.launch_attempted = launch_attempted;
             runtime.process_release_watch = process_release_watch;
             runtime.retained_target_packets = retained_target_packets;
             runtime.flow_summaries = registry.summaries();
@@ -1867,7 +1873,11 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
             runtime.interrupted = interrupted;
         }
         result.map_err(|error| {
-            library_stage_failure(deep_capture_api::Stage::Capture, "capture-run", error)
+            library_stage_failure(
+                deep_capture_api::Stage::Capture,
+                launch_failure.unwrap_or("capture-run"),
+                error,
+            )
         })?;
         Ok(deep_capture_api::CaptureRunResult {
             observations: Vec::new(),
@@ -1883,7 +1893,7 @@ impl deep_capture_api::CaptureRunner for LibraryCaptureAdapter<'_, '_, '_> {
         &mut self,
         budget: deep_capture_api::Budget,
     ) -> deep_capture_api::CleanupResult {
-        if !self.runtime.borrow().managed_launch_attempted {
+        if !self.runtime.borrow().managed_capture_entered {
             return deep_capture_api::CleanupResult {
                 resource: "route-owner".to_string(),
                 status: deep_capture_api::CleanupStatus::NotNeeded,
@@ -2030,6 +2040,62 @@ fn bound_real_capture_duration(
     }
 }
 
+/// The reviewed method stays on the plan. A successful alternate has its own
+/// compatibility case and must never lend a positive fact to the first choice.
+fn executed_launch_case(
+    selected: CompatibilityLaunchCase,
+    evidence: Option<&fragcap::deep_capture::CaptureProcessEvidence>,
+) -> CompatibilityLaunchCase {
+    if selected == CompatibilityLaunchCase::SteamProtocolCold
+        && evidence.is_some_and(|evidence| evidence.direct_alternate_used)
+    {
+        CompatibilityLaunchCase::DirectExeCold
+    } else {
+        selected
+    }
+}
+
+impl LibraryRuntime {
+    /// A platform PID proves only that Steam was present. Its title dispatch
+    /// has a separate outcome, including when a warm root was reused.
+    fn observed_launch(&self, selected: CompatibilityLaunchCase) -> &'static str {
+        use fragcap::deep_capture::DispatchOutcome;
+        let actual = executed_launch_case(selected, self.process_evidence.as_ref());
+        if actual != selected || self.controlled_child_started {
+            return actual.as_str();
+        }
+        if let Some(dispatch) = self.dispatch {
+            match dispatch {
+                DispatchOutcome::Issued => return selected.as_str(),
+                DispatchOutcome::Failed | DispatchOutcome::Withheld => return "failed",
+                DispatchOutcome::NotAttempted
+                    if self.launch_attempted
+                        && self
+                            .process_evidence
+                            .as_ref()
+                            .is_none_or(|e| e.launch_pid.is_none()) =>
+                {
+                    return "failed"
+                }
+                DispatchOutcome::NotAttempted => return "not-attempted",
+                DispatchOutcome::NotApplicable => {}
+                _ => return "unknown",
+            }
+        }
+        if self
+            .process_evidence
+            .as_ref()
+            .is_some_and(|e| e.launch_pid.is_some())
+        {
+            selected.as_str()
+        } else if self.launch_attempted {
+            "failed"
+        } else {
+            "not-attempted"
+        }
+    }
+}
+
 struct LibraryFactAdapter {
     store: Rc<RefCell<Store>>,
     selected_launch_case: Rc<RefCell<Option<CompatibilityLaunchCase>>>,
@@ -2116,7 +2182,7 @@ impl deep_capture_api::CompatibilityRepository for LibraryFactAdapter {
             &fact.value,
             FactContext {
                 target_id: target.id,
-                launch_case,
+                launch_case: executed_launch_case(launch_case, runtime.process_evidence.as_ref()),
                 backend,
                 controlled: self.controlled,
                 final_owner,
@@ -2340,6 +2406,7 @@ impl deep_capture_api::ArtifactSink for LibraryArtifactAdapter<'_, '_, '_> {
         });
         let context = BundleContext {
             session: &session,
+            observed_launch: runtime.observed_launch(launch_case),
             direct_route: session
                 .routing
                 .direct_socket
@@ -4002,28 +4069,29 @@ pub(crate) fn run_with_outcome(
             if let Some(identity) = client_identity {
                 proxy = proxy.with_client_identity(identity);
             }
-            if !args.controlled_target
-                && authorization_plan
-                    .target_authority
-                    .inspection_scope
-                    .effective
-                    == CompatibilityInspectionScope::ExactGame
-            {
-                let decider = deep_capture_api::ExactGameDecider::new(
-                    observation_context.clone(),
-                    vec!["client".to_string()],
-                );
-                let decider = if authorization_plan
+            if !args.controlled_target {
+                use deep_capture_api::RequestedInspectionScope;
+                let requested = match authorization_plan
                     .target_authority
                     .inspection_scope
                     .requested
-                    == CompatibilityRequestedInspectionScope::Auto
                 {
-                    decider.with_auto_request()
-                } else {
-                    decider
+                    CompatibilityRequestedInspectionScope::Auto => RequestedInspectionScope::Auto,
+                    CompatibilityRequestedInspectionScope::ExactGame => {
+                        RequestedInspectionScope::ExactGame
+                    }
+                    CompatibilityRequestedInspectionScope::LaunchChain => {
+                        RequestedInspectionScope::LaunchChain
+                    }
                 };
-                proxy = proxy.with_inspection_decider(Arc::new(decider));
+                if let Some(decider) = deep_capture_api::ExactGameDecider::for_session(
+                    observation_context.clone(),
+                    requested,
+                    config.direct_socket,
+                    &pending_session_id,
+                ) {
+                    proxy = proxy.with_inspection_decider(Arc::new(decider));
+                }
             }
             proxy
         }),
@@ -4386,7 +4454,9 @@ fn append_attempt_history(
         .as_secs()
         .min(i64::MAX as u64) as i64;
     let scope = plan.target_authority.inspection_scope;
-    let selected_launch = plan.target_authority.launch_case.as_str();
+    let selected = plan.target_authority.launch_case;
+    let actual = executed_launch_case(selected, runtime.process_evidence.as_ref());
+    let selected_launch = selected.as_str();
     let route = planned_route_identity(args).as_str();
     let mut row = CaptureHistory::new(
         report.snapshot.target.id,
@@ -4398,24 +4468,7 @@ fn append_attempt_history(
         scope.effective.as_str(),
     );
     row.session_id = Some(session_id.to_string());
-    if runtime
-        .process_evidence
-        .as_ref()
-        .is_some_and(|evidence| evidence.direct_alternate_used)
-    {
-        row.observed_launch = CompatibilityLaunchCase::DirectExeCold.as_str().to_string();
-    } else if runtime.controlled_child_started
-        || runtime
-            .process_evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.launch_pid.is_some())
-    {
-        row.observed_launch = selected_launch.to_string();
-    } else if runtime.managed_launch_attempted {
-        row.observed_launch = "failed".to_string();
-    } else {
-        row.observed_launch = "not-attempted".to_string();
-    }
+    row.observed_launch = runtime.observed_launch(selected).to_string();
     if report
         .snapshot
         .route_verification
@@ -4453,16 +4506,19 @@ fn append_attempt_history(
         .failures
         .first()
         .map(|failure| failure.code.clone());
-    if row.failure.is_none()
-        && runtime
-            .process_evidence
-            .as_ref()
-            .is_some_and(|evidence| evidence.direct_alternate_used)
-    {
-        row.failure = Some("associated-root-create-failed".to_string());
-    }
     if row.failure.is_none() && !report.is_complete() {
         row.failure = Some("session-incomplete".to_string());
+    }
+    let launch_issue = if actual != selected {
+        Some("associated-root-create-failed")
+    } else {
+        plan.target_authority
+            .resolved_launch
+            .pointer("/association/reason")
+            .and_then(Value::as_str)
+    };
+    if actual != selected && row.failure.is_none() {
+        row.failure = launch_issue.map(str::to_owned);
     }
     row.loss = if report.snapshot.classification_records_lost > 0
         || runtime.process_evidence.as_ref().is_some_and(|evidence| {
@@ -4500,8 +4556,16 @@ fn append_attempt_history(
         }
     };
     emitter.event(&Event::DeepCaptureHistory {
-        report: json!({"status":"appended","id":appended.id,"pruned":appended.pruned,"session_id":session_id,"drift":drift,"outcome":row.failure.as_deref().unwrap_or("completed")}),
+        report: json!({"status":"appended","id":appended.id,"pruned":appended.pruned,"session_id":session_id,"drift":drift,
+            "selected_launch": selected_launch, "observed_launch": row.observed_launch, "launch_issue": launch_issue,
+            "outcome":if report.is_complete() { "completed" } else { row.failure.as_deref().unwrap_or("session-incomplete") }}),
     });
+    if let Some(reason) = launch_issue {
+        emitter.terminal_human(&format!(
+            "Launch method: selected {selected_launch}, observed {} ({reason})\n",
+            row.observed_launch
+        ));
+    }
     emitter.terminal_human(&format!(
         "Capture history: attempt {} retained; {} older rows pruned; drift {}\n",
         appended.id,
@@ -4852,64 +4916,41 @@ fn session_id() -> String {
 }
 
 fn launch_case(target: &TargetEntry) -> Result<CompatibilityLaunchCase, CliError> {
-    if target
-        .anchor
-        .as_deref()
-        .is_some_and(|anchor| anchor.starts_with("steam:"))
-    {
-        Ok(steam_launch_case(steam_is_running()?))
-    } else {
-        let launches = entry_windows_launch_entries(target);
-        let publisher_declaration = (launches.len() > 1
-            && launches.iter().any(|launch| launch.role().is_some()))
-            || (launches.len() == 1 && launches[0].role().is_some_and(|role| role != "client"));
-        if !publisher_declaration {
-            let clients = entry_windows_clients(target);
-            let client = match clients.as_slice() {
-                [] => {
-                    return Err(CliError::usage(
-                        "direct Deep Capture requires one resolved Windows client executable",
-                    ));
-                }
-                [client] => client,
-                _ => {
-                    return Err(CliError::usage(format!(
-                        "direct Deep Capture found multiple Windows client executables: {}",
-                        clients.join(", ")
-                    )));
-                }
-            };
-            return Ok(direct_launch_case(process_image_is_running(client)?));
-        }
-        match fragcap::managed_launch::prepare_managed_launch(target)
-            .map_err(|error| CliError::usage(error.to_string()))?
-        {
-            fragcap::managed_launch::ManagedLaunch::Publisher(publisher) => {
-                publisher_launch_case(&publisher)
-            }
-            fragcap::managed_launch::ManagedLaunch::Direct(_) => {
-                unreachable!("publisher declarations prepare as publisher chains")
-            }
-            fragcap::managed_launch::ManagedLaunch::Steam(_) => {
-                unreachable!("a non-Steam stored target cannot prepare a Steam launch")
-            }
-            fragcap::managed_launch::ManagedLaunch::Platform(_) => {
-                unreachable!("stored publisher preparation never creates a platform plan")
-            }
-        }
-    }
-}
+    use crate::orchestrator::{exact_launch_instances, running_launch_paths};
+    use capture::Association;
+    use fragcap::managed_launch::ManagedLaunch;
 
-fn publisher_launch_case(
-    publisher: &fragcap::managed_launch::PublisherChainLaunch,
-) -> Result<CompatibilityLaunchCase, CliError> {
-    let images: Vec<String> = publisher
-        .stages()
-        .iter()
-        .map(|stage| stage.image_name().to_string_lossy().into_owned())
-        .collect();
-    let running = process_images_running(&images)?;
-    Ok(classify_publisher_processes(&running))
+    match capture::resolve_association(target)? {
+        Association::Steam { executable, .. } => {
+            let matches = exact_launch_instances(&executable)?;
+            if matches.len() > 1 {
+                return Err(CliError::usage(
+                    "more than one exact associated platform process is running",
+                ));
+            }
+            Ok(steam_launch_case(!matches.is_empty()))
+        }
+        Association::Stored {
+            launch: ManagedLaunch::Direct(client),
+            ..
+        } => Ok(direct_launch_case(
+            !exact_launch_instances(client.executable())?.is_empty(),
+        )),
+        Association::Stored {
+            launch: ManagedLaunch::Publisher(publisher),
+            ..
+        } => {
+            let paths: Vec<_> = publisher
+                .stages()
+                .iter()
+                .map(|stage| stage.executable())
+                .collect();
+            Ok(classify_publisher_processes(&running_launch_paths(&paths)?))
+        }
+        Association::Stored { .. } => Err(CliError::usage(
+            "no verified direct or publisher launch is available",
+        )),
+    }
 }
 
 fn classify_publisher_processes(running: &[bool]) -> CompatibilityLaunchCase {
@@ -4965,26 +5006,6 @@ fn direct_launch_case(client_running: bool) -> CompatibilityLaunchCase {
 }
 
 #[cfg(windows)]
-fn steam_is_running() -> Result<bool, CliError> {
-    let root = fragcap::steam::installation_root().map_err(|error| {
-        CliError::usage(format!("cannot resolve associated Steam install: {error}"))
-    })?;
-    let executable = root.join("steam.exe");
-    let (matches, inaccessible) = exact_platform_instances(&executable)?;
-    if inaccessible > 0 || matches.len() > 1 {
-        return Err(CliError::usage(
-            "associated Steam process state is ambiguous or inaccessible",
-        ));
-    }
-    Ok(!matches.is_empty())
-}
-
-#[cfg(windows)]
-fn process_image_is_running(image: &str) -> Result<bool, CliError> {
-    process_images_running(&[image.to_string()]).map(|running| running[0])
-}
-
-#[cfg(windows)]
 fn process_images_running(images: &[String]) -> Result<Vec<bool>, CliError> {
     let observed = process_image_snapshot()?;
     Ok(images
@@ -5004,17 +5025,9 @@ pub(crate) fn process_image_snapshot() -> Result<Vec<String>, CliError> {
     process_entries_snapshot().map(|entries| entries.into_iter().map(|(_, image)| image).collect())
 }
 
-#[cfg(windows)]
 pub(crate) fn existing_platform_identity(executable: &Path) -> Result<(u32, i128), CliError> {
-    let (matches, inaccessible) = exact_platform_instances(executable)?;
-    match matches.as_slice() {
-        [identity] if inaccessible == 0 => Ok(*identity),
-        [_] => Err(CliError::usage(
-            "another same-name platform process could not be verified; warm dispatch is ambiguous",
-        )),
-        [] if inaccessible > 0 => Err(CliError::usage(
-            "running platform candidates could not be verified by exact path and generation",
-        )),
+    match crate::orchestrator::exact_launch_instances(executable)?.as_slice() {
+        [identity] => Ok(*identity),
         [] => Err(CliError::usage(
             "no exact current-user associated platform process is running",
         )),
@@ -5024,55 +5037,9 @@ pub(crate) fn existing_platform_identity(executable: &Path) -> Result<(u32, i128
     }
 }
 
-#[cfg(windows)]
-fn exact_platform_instances(executable: &Path) -> Result<(Vec<(u32, i128)>, u32), CliError> {
-    let current = fragcap::managed_shutdown::ProcessIdentity::current().map_err(|error| {
-        CliError::failure(format!("cannot verify current process account: {error}"))
-    })?;
-    let expected = executable.canonicalize().map_err(|error| {
-        CliError::usage(format!(
-            "cannot resolve associated platform executable: {error}"
-        ))
-    })?;
-    let expected_name = expected
-        .file_name()
-        .ok_or_else(|| CliError::usage("platform executable has no file name"))?;
-    let mut matches = Vec::new();
-    let mut inaccessible = 0_u32;
-    for (pid, image) in process_entries_snapshot()? {
-        if !image.eq_ignore_ascii_case(&expected_name.to_string_lossy()) {
-            continue;
-        }
-        let identity = match fragcap::managed_shutdown::ProcessIdentity::observe(pid) {
-            Ok(identity) => identity,
-            Err(_) => {
-                inaccessible = inaccessible.saturating_add(1);
-                continue;
-            }
-        };
-        if identity
-            .path
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&expected.to_string_lossy())
-            && identity.same_user_session(&current)
-            && !identity.exited().unwrap_or(true)
-        {
-            matches.push((pid, identity.created_unix_nanos()));
-        }
-    }
-    Ok((matches, inaccessible))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn existing_platform_identity(_executable: &Path) -> Result<(u32, i128), CliError> {
-    Err(CliError::usage(
-        "warm platform inspection is only supported on Windows",
-    ))
-}
-
 /// Return one complete query-only process identity inventory.
 #[cfg(windows)]
-fn process_entries_snapshot() -> Result<Vec<(u32, String)>, CliError> {
+pub(crate) fn process_entries_snapshot() -> Result<Vec<(u32, String)>, CliError> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
     };
@@ -5129,20 +5096,6 @@ fn process_entries_snapshot() -> Result<Vec<(u32, String)>, CliError> {
             )));
         }
     }
-}
-
-#[cfg(not(windows))]
-fn steam_is_running() -> Result<bool, CliError> {
-    Err(CliError::usage(
-        "Deep Capture managed Steam launch is only supported on Windows",
-    ))
-}
-
-#[cfg(not(windows))]
-fn process_image_is_running(_image: &str) -> Result<bool, CliError> {
-    Err(CliError::usage(
-        "Deep Capture managed direct launch is only supported on Windows",
-    ))
 }
 
 #[cfg(not(windows))]
@@ -5204,22 +5157,17 @@ fn prepare_capture_authority(
     ) {
         capture_args.wait = owned_platform_wait(capture_args.wait, deadlines.launch);
     }
-    let mut prepared = if matches!(
+    let allow_alternate = effective_direct_route(args)
+        && launcher_exposure(args) == deep_capture_api::LauncherProxyExposure::Native
+        && resolve_cli_inspection_scope(args.inspect_scope).effective
+            == CompatibilityInspectionScope::ExactGame;
+    let mut prepared = capture::prepare_managed_target(
+        &capture_args,
+        target,
+        emitter,
         launch_case,
-        CompatibilityLaunchCase::SteamProtocolCold | CompatibilityLaunchCase::SteamProtocolWarm
-    ) {
-        capture::prepare_owned_platform(
-            &capture_args,
-            emitter,
-            launch_case == CompatibilityLaunchCase::SteamProtocolWarm,
-            effective_direct_route(args)
-                && launcher_exposure(args) == deep_capture_api::LauncherProxyExposure::Native
-                && resolve_cli_inspection_scope(args.inspect_scope).effective
-                    == CompatibilityInspectionScope::ExactGame,
-        )
-    } else {
-        capture::prepare(&capture_args, emitter)
-    }?;
+        allow_alternate,
+    )?;
     prepared.prepare_shutdown_scope(target)?;
     let authority = prepared.authorization_authority();
     Ok((capture_args, prepared, authority))
@@ -5231,6 +5179,8 @@ fn owned_platform_wait(current: Option<Duration>, launch_deadline: Duration) -> 
 
 struct RealCaptureResult {
     dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
+    launch_failure: Option<&'static str>,
+    launch_attempted: bool,
     result: Result<(), CliError>,
     process_evidence: fragcap::deep_capture::CaptureProcessEvidence,
     process_release_watch: Option<crate::orchestrator::ProcessReleaseWatch>,
@@ -5283,6 +5233,8 @@ fn run_real_capture(
     });
     RealCaptureResult {
         dispatch: timing.dispatch,
+        launch_failure: timing.launch_failure,
+        launch_attempted: timing.launch_attempted,
         result,
         process_evidence,
         process_release_watch,
@@ -5656,6 +5608,7 @@ impl DirectRouteEvidence {
 
 struct BundleContext<'a> {
     session: &'a DeepCaptureSession,
+    observed_launch: &'static str,
     direct_route: Option<DirectRouteEvidence>,
     controlled: bool,
     har_requested: bool,
@@ -6210,6 +6163,7 @@ fn compatibility_json(
             "handle": ctx.session.target.handle,
         },
         "launch_case": ctx.session.launch_case.as_str(),
+        "observed_launch": ctx.observed_launch,
         "proxy_backend": ctx.session.backend.name,
         "proxy_backend_version": ctx.session.backend.version,
         "routing_strategy": compatibility_strategy_for_route(&ctx.session.routing).as_str(),
@@ -6631,6 +6585,7 @@ fn manifest_json(
         },
         "launch": {
             "case": ctx.session.launch_case.as_str(),
+            "observed": ctx.observed_launch,
             "scoped_proxy": !ctx.session.routing.effects.is_empty(),
         },
         "calibration": ctx.calibration.map(|phase| json!({
@@ -7835,6 +7790,42 @@ mod tests {
     }
 
     #[test]
+    fn platform_process_does_not_imply_title_dispatch() {
+        use fragcap::deep_capture::{CaptureProcessEvidence, DispatchOutcome};
+        let selected = CompatibilityLaunchCase::SteamProtocolCold;
+        let evidence = CaptureProcessEvidence {
+            launch_pid: Some(42),
+            ..Default::default()
+        };
+        let mut runtime = LibraryRuntime {
+            managed_capture_entered: true,
+            process_evidence: Some(evidence),
+            ..Default::default()
+        };
+        for (state, expected) in [
+            (DispatchOutcome::NotAttempted, "not-attempted"),
+            (DispatchOutcome::Issued, selected.as_str()),
+            (DispatchOutcome::Unknown, "unknown"),
+            (DispatchOutcome::Failed, "failed"),
+            (DispatchOutcome::Withheld, "failed"),
+        ] {
+            runtime.dispatch = Some(state);
+            assert_eq!(runtime.observed_launch(selected), expected);
+        }
+        runtime.dispatch = Some(DispatchOutcome::NotAttempted);
+        runtime.process_evidence.as_mut().unwrap().launch_pid = None;
+        assert_eq!(runtime.observed_launch(selected), "not-attempted");
+        runtime.launch_attempted = true;
+        assert_eq!(runtime.observed_launch(selected), "failed");
+        runtime
+            .process_evidence
+            .as_mut()
+            .unwrap()
+            .direct_alternate_used = true;
+        assert_eq!(runtime.observed_launch(selected), "direct-exe-cold");
+    }
+
+    #[test]
     fn direct_positive_fact_uses_coordinator_observations_at_append() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path().join("facts.db")).unwrap();
@@ -7987,6 +7978,42 @@ mod tests {
             facts[2].route_identity,
             Some(CompatibilityRouteIdentity::SocksOnlyDirectSocketV1)
         );
+
+        // A direct alternate cannot confer a successful Steam observation.
+        let selected = CompatibilityLaunchCase::SteamProtocolCold;
+        *adapter.selected_launch_case.borrow_mut() = Some(selected);
+        let target = deep_capture_api::PreparedTarget {
+            launch_case: library_launch_case(selected),
+            ..target
+        };
+        adapter.route_identity = CompatibilityRouteIdentity::DirectSocketV1;
+        for alternate in [false, true] {
+            adapter.runtime.borrow_mut().process_evidence =
+                Some(fragcap::deep_capture::CaptureProcessEvidence {
+                    direct_alternate_used: alternate,
+                    ..Default::default()
+                });
+            assert_eq!(
+                deep_capture_api::CompatibilityRepository::append(
+                    &mut adapter,
+                    &target,
+                    &fact,
+                    &[record.clone()],
+                    &[deep_capture_api::EvidenceWindow::Observation],
+                ),
+                deep_capture_api::FactWriteStatus::Appended
+            );
+        }
+        let facts = store
+            .borrow()
+            .compatibility_facts_for_target(target_id)
+            .unwrap();
+        assert_eq!(facts[3].launch_case, Some(selected));
+        assert_eq!(
+            facts[4].launch_case,
+            Some(CompatibilityLaunchCase::DirectExeCold)
+        );
+        assert_eq!(*adapter.selected_launch_case.borrow(), Some(selected));
     }
 
     #[test]
@@ -8196,6 +8223,7 @@ mod tests {
         let observations = [platform, client.clone(), client, unavailable];
         let mut ctx = BundleContext {
             session: &session,
+            observed_launch: "direct-exe-cold",
             direct_route: None,
             controlled: false,
             har_requested: false,
@@ -8283,6 +8311,8 @@ mod tests {
             .unwrap()
         };
         let manifest = render(&ctx);
+        assert_eq!(manifest["launch"]["case"], "steam-protocol-cold");
+        assert_eq!(manifest["launch"]["observed"], "direct-exe-cold");
         fragcap::deep_capture::validate_v2(&manifest).unwrap();
         assert_eq!(
             manifest["correlation"]["process_roles"],

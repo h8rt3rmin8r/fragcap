@@ -42,6 +42,9 @@ use crate::emit::Emitter;
 use crate::exit::{CliError, Exit};
 use crate::orchestrator;
 
+mod association;
+pub(crate) use association::{resolve_association, Association};
+
 /// Run `capture`.
 pub fn run(args: &CaptureArgs, emitter: &mut Emitter) -> Result<Exit, CliError> {
     run_inner(args, emitter, None)
@@ -53,7 +56,7 @@ pub fn run(args: &CaptureArgs, emitter: &mut Emitter) -> Result<Exit, CliError> 
 pub(crate) struct PreparedCapture {
     profile: fragcap::Profile,
     promotion: Option<Promotion>,
-    stored_target: Option<TargetEntry>,
+    association: Option<Value>,
     config: assemble::EffectiveConfig,
     proxy_acquisition: Option<fragcap::deep_capture::LoopbackEndpoint>,
 }
@@ -77,6 +80,9 @@ impl PreparedCapture {
         let launch = self.config.launch.as_ref().ok_or_else(|| {
             CliError::usage("the prepared Deep Capture configuration has no managed launch")
         })?;
+        // Refuse an existing game before the operator reviews a plan. Repeat
+        // the same check at execution in case another process started meanwhile.
+        orchestrator::verify_managed_start(launch)?;
         self.config.shutdown_scope = fragcap::managed_launch::shutdown_paths(target, launch)
             .map_err(|error| CliError::usage(error.to_string()))?;
         Ok(())
@@ -94,11 +100,15 @@ impl PreparedCapture {
     /// Canonical, secret-free authority for the exact resolved profile and
     /// managed launch that this preparation would execute.
     pub(crate) fn authorization_authority(&self) -> Value {
-        json!({
+        let mut authority = json!({
             "managed_launch": managed_launch_authority(self.config.launch.as_ref()),
             "profile": profile_authority(&self.profile),
             "shutdown_scope": self.config.shutdown_scope.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(association) = &self.association {
+            authority["association"] = association.clone();
+        }
+        authority
     }
 
     /// Add child-only environment values to a retained direct launch.
@@ -311,40 +321,92 @@ pub(crate) fn prepare(
     Ok(PreparedCapture {
         profile,
         promotion,
-        stored_target: stored_entry,
+        association: None,
         config,
         proxy_acquisition: None,
     })
 }
 
-/// Prepare the Deep Capture cold platform path without changing ordinary Capture.
-///
-/// Ordinary preparation first validates the existing Steam protocol request.
-/// This function then replaces that request with one immutable exact platform
-/// plan and replaces the resolved profile with its platform-rooted identity.
-/// All work remains side-effect-free.
-pub(crate) fn prepare_owned_platform(
+/// Resolve again from current evidence so a change cannot substitute a new
+/// launch method between the review, consent and the facade's preflight.
+pub(crate) fn prepare_managed_target(
     args: &CaptureArgs,
+    target: &TargetEntry,
     emitter: &mut Emitter,
-    warm: bool,
+    launch_case: fragcap::targets::CompatibilityLaunchCase,
+    allow_direct_alternate: bool,
+) -> Result<PreparedCapture, CliError> {
+    let choice = association::resolve_with(target, fragcap::steam::installation_root, |message| {
+        emitter.warn(message)
+    })?;
+    if let Some(reason) = choice.reason() {
+        emitter.progress(&format!(
+            "{reason}: reviewing the independently configured launch."
+        ));
+    }
+    prepare_choice(args, target, choice, launch_case, allow_direct_alternate)
+}
+
+fn prepare_choice(
+    args: &CaptureArgs,
+    target: &TargetEntry,
+    choice: Association,
+    launch_case: fragcap::targets::CompatibilityLaunchCase,
     allow_direct_alternate: bool,
 ) -> Result<PreparedCapture, CliError> {
     use fragcap::managed_launch::{ManagedLaunch, PlatformLaunchAdapter, SteamPlatformAdapter};
+    use fragcap::targets::CompatibilityLaunchCase as Case;
 
-    let mut prepared = prepare(args, emitter)?;
-    if !matches!(prepared.config.launch, Some(ManagedLaunch::Steam(_))) {
-        return Err(CliError::usage(
-            "owned platform preparation requires a stored Steam managed launch",
-        ));
-    }
-    let target = prepared.stored_target.as_ref().ok_or_else(|| {
-        CliError::usage("owned platform preparation requires a stored Steam target")
-    })?;
-    let mut platform = SteamPlatformAdapter::discover()
-        .and_then(|adapter| adapter.prepare(&prepared.profile))
+    let profile = target_resolve::managed_profile(args, target, &choice)?;
+    let config = assemble::effective_config_with_target(args, &profile, Some(target))?;
+    let mut prepared = PreparedCapture {
+        profile,
+        promotion: None,
+        association: Some(choice.authority()),
+        config,
+        proxy_acquisition: None,
+    };
+    let drift = || CliError::usage("the resolved launch method or game changed during preparation");
+    let (executable, launch) = match choice {
+        Association::Stored { launch, .. } => {
+            let expected = match launch {
+                ManagedLaunch::Direct(_) => Case::DirectExeCold,
+                ManagedLaunch::Publisher(_) => Case::PublisherLauncherCold,
+                _ => return Err(drift()),
+            };
+            if launch_case != expected || prepared.config.launch.as_ref() != Some(&launch) {
+                return Err(drift());
+            }
+            return Ok(prepared);
+        }
+        Association::Steam {
+            executable,
+            launch,
+            app_id,
+            ..
+        } => {
+            if !matches!(
+                launch_case,
+                Case::SteamProtocolCold | Case::SteamProtocolWarm
+            ) || !matches!(&prepared.config.launch, Some(ManagedLaunch::Steam(request)) if request.app_id == app_id)
+            {
+                return Err(drift());
+            }
+            (executable, launch)
+        }
+    };
+    let root = executable.parent().ok_or_else(drift)?;
+    let mut platform = SteamPlatformAdapter::new(root.to_owned())
+        .prepare(&prepared.profile)
         .and_then(|platform| platform.with_target_stages(target))
         .map_err(|error| CliError::usage(error.to_string()))?;
-    if warm {
+    if platform.root().executable() != executable
+        || platform.stages().last().map(|stage| stage.executable())
+            != Some(association::terminal_path(&launch))
+    {
+        return Err(drift());
+    }
+    if launch_case == Case::SteamProtocolWarm {
         let (pid, created_ns) =
             super::deep_capture::existing_platform_identity(platform.root().executable())?;
         platform = platform
@@ -412,7 +474,7 @@ fn run_prepared_outcome(
     let PreparedCapture {
         profile,
         promotion,
-        stored_target: _,
+        association: _,
         mut config,
         proxy_acquisition,
     } = prepared;

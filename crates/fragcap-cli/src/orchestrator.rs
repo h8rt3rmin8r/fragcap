@@ -54,6 +54,11 @@ use crate::exit::{CliError, Exit};
 use crate::live_status;
 use crate::output::CompletionSummary;
 
+mod launch;
+pub(crate) use launch::{
+    before_start as verify_managed_start, exact_launch_instances, running_launch_paths,
+};
+
 /// The process-global operator-interrupt flag.
 ///
 /// A console interrupt handler sets it; the driver observes it and drives the
@@ -108,6 +113,10 @@ pub struct CaptureOutcome {
 pub struct CaptureTiming {
     /// Actual platform title dispatch, separate from admission to the one-shot gate.
     pub dispatch: Option<fragcap::deep_capture::DispatchOutcome>,
+    /// Stable cause for history, including refusals before a receipt exists.
+    pub launch_failure: Option<&'static str>,
+    /// Set at execution after final identity checks, independently of a receipt.
+    pub launch_attempted: bool,
     pub capture_prepare_elapsed: Option<std::time::Duration>,
     pub capture_prepare_completed: bool,
     pub acquisition_elapsed: Option<std::time::Duration>,
@@ -137,6 +146,21 @@ impl CaptureTiming {
     }
 
     fn record_outcome(&mut self, outcome: &CaptureOutcome) {
+        use fragcap::deep_capture::DispatchOutcome;
+        self.launch_failure = match outcome.stop_reason {
+            Some(StopReason::PlatformDispatchFailed)
+                if self.dispatch == Some(DispatchOutcome::Withheld) =>
+            {
+                Some("platform-dispatch-withheld")
+            }
+            Some(StopReason::PlatformDispatchFailed) => Some("platform-dispatch-failed"),
+            Some(StopReason::PlatformExitedBeforeClient) => Some("platform-exited-before-client"),
+            Some(StopReason::PlatformStartFailed) => Some("associated-root-create-failed"),
+            Some(StopReason::AmbiguousStageMatch) => Some("ambiguous-stage-match"),
+            Some(StopReason::EscapedPlatformClient) => Some("escaped-platform-client"),
+            Some(StopReason::HandoffIncomplete) => Some("handoff-incomplete"),
+            _ => None,
+        };
         self.acquisition_elapsed = outcome.acquisition_elapsed;
         self.observation_elapsed = outcome.observation_elapsed;
         self.capture_return_elapsed = outcome.capture_return_elapsed;
@@ -400,29 +424,14 @@ impl Drop for ProcessReleaseWatch {
 fn verify_existing_platform_root(
     platform: &fragcap::managed_launch::PlatformClientLaunch,
 ) -> Result<(), CliError> {
-    let fragcap::managed_launch::PlatformRootMode::Existing { pid, created_ns } =
+    if let fragcap::managed_launch::PlatformRootMode::Existing { pid, created_ns } =
         platform.root_mode()
-    else {
-        return Ok(());
-    };
-    let identity = fragcap::managed_shutdown::ProcessIdentity::observe(pid)
-        .map_err(|error| CliError::failure(format!("cannot query existing platform: {error}")))?;
-    let current = fragcap::managed_shutdown::ProcessIdentity::current().map_err(|error| {
-        CliError::failure(format!(
-            "cannot verify current account and session: {error}"
-        ))
-    })?;
-    if identity.created_unix_nanos() != created_ns
-        || !identity.same_user_session(&current)
-        || !identity
-            .path
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&platform.root().executable().to_string_lossy())
-        || identity.exited().unwrap_or(true)
     {
-        return Err(CliError::failure(
-            "existing platform identity changed or exited",
-        ));
+        if exact_launch_instances(platform.root().executable())? != [(pid, created_ns)] {
+            return Err(CliError::failure(
+                "existing platform identity changed, exited or became ambiguous",
+            ));
+        }
     }
     Ok(())
 }
@@ -444,7 +453,7 @@ pub fn capture(
     fire_interrupt: bool,
     allowed_roles: Option<Vec<String>>,
     sink_failure_is_clean: bool,
-    timing: Option<&mut CaptureTiming>,
+    mut timing: Option<&mut CaptureTiming>,
 ) -> Result<CaptureOutcome, CliError> {
     let mut session_config = config.session_config();
     session_config.managed_client_handoff =
@@ -458,52 +467,14 @@ pub fn capture(
         if let fragcap::managed_launch::PlatformRootMode::Existing { pid, created_ns } =
             platform.root_mode()
         {
-            verify_existing_platform_root(platform)?;
+            verify_existing_platform_root(platform).inspect_err(|_| {
+                if let Some(timing) = timing.as_deref_mut() {
+                    timing.launch_failure = Some("launch-identity-changed");
+                }
+            })?;
             let created = i64::try_from(created_ns)
                 .map_err(|_| CliError::failure("existing platform creation time is invalid"))?;
             session.arm_existing_platform_root(pid, Timestamp::from_nanos(created));
-        }
-        if platform.direct_alternate().is_some()
-            || matches!(
-                platform.root_mode(),
-                fragcap::managed_launch::PlatformRootMode::Existing { .. }
-            )
-        {
-            let current =
-                fragcap::managed_shutdown::ProcessIdentity::current().map_err(|error| {
-                    CliError::failure(format!(
-                        "cannot verify current account and session: {error}"
-                    ))
-                })?;
-            for record in &components.startup_snapshot {
-                if platform.stages().iter().any(|stage| {
-                    stage.is_terminal()
-                        && record
-                            .image
-                            .rsplit(['\\', '/'])
-                            .next()
-                            .is_some_and(|image| {
-                                image.eq_ignore_ascii_case(&stage.image_name().to_string_lossy())
-                            })
-                }) {
-                    if let Ok(candidate) =
-                        fragcap::managed_shutdown::ProcessIdentity::observe(record.pid)
-                    {
-                        if candidate.same_user_session(&current)
-                            && platform.stages().iter().any(|stage| {
-                                stage.is_terminal()
-                                    && candidate
-                                        .path
-                                        .to_string_lossy()
-                                        .eq_ignore_ascii_case(&stage.executable().to_string_lossy())
-                            })
-                            && !candidate.exited().unwrap_or(true)
-                        {
-                            return Err(CliError::failure("final game was already running before the associated platform dispatch"));
-                        }
-                    }
-                }
-            }
         }
     }
     session.attach(ARMED_AT);
@@ -1253,47 +1224,25 @@ impl PlatformDispatchGate {
 #[cfg(all(feature = "etw", windows))]
 fn dispatch_prepared_platform(
     config: &EffectiveConfig,
+    identity: Option<&fragcap::managed_shutdown::ProcessIdentity>,
     session: &mut CaptureSession,
     emitter: &mut Emitter,
 ) -> fragcap::deep_capture::DispatchOutcome {
     use fragcap::deep_capture::DispatchOutcome;
-    if let Some(fragcap::managed_launch::ManagedLaunch::Platform(platform)) = &config.launch {
-        if let Err(error) = verify_existing_platform_root(platform) {
-            emitter.progress(&format!("platform title dispatch withheld: {error}"));
+    let Some(fragcap::managed_launch::ManagedLaunch::Platform(platform)) = &config.launch else {
+        return DispatchOutcome::NotApplicable;
+    };
+    match launch::dispatch(platform, identity, |root| root.dispatch_title().map(|_| ())) {
+        Ok(()) => DispatchOutcome::Issued,
+        Err((outcome, error)) => {
+            emitter.progress(&format!(
+                "platform title dispatch {}: {error}",
+                outcome.as_str()
+            ));
             session.on_platform_dispatch_failure();
-            return DispatchOutcome::Withheld;
+            outcome
         }
-        let client_image = platform
-            .stages()
-            .iter()
-            .find(|stage| stage.is_terminal())
-            .map(|stage| stage.image_name().to_string_lossy().into_owned());
-        let current = crate::commands::deep_capture::process_image_snapshot();
-        match (client_image, current) {
-            (Some(client), Ok(images))
-                if images
-                    .iter()
-                    .any(|image| image.eq_ignore_ascii_case(&client)) =>
-            {
-                emitter.progress("platform title dispatch withheld because a game-image process is already running");
-                session.on_platform_dispatch_failure();
-                return DispatchOutcome::Withheld;
-            }
-            (Some(_), Ok(_)) => {}
-            _ => {
-                emitter.progress("platform title dispatch withheld because current game process state is unavailable");
-                session.on_platform_dispatch_failure();
-                return DispatchOutcome::Withheld;
-            }
-        }
-        if let Err(error) = platform.dispatch_title() {
-            emitter.progress(&format!("platform title dispatch failed: {error}"));
-            session.on_platform_dispatch_failure();
-            return DispatchOutcome::Failed;
-        }
-        return DispatchOutcome::Issued;
     }
-    DispatchOutcome::NotApplicable
 }
 
 /// The live, streaming driver. Distinct from the offline two-phase path because
@@ -1445,47 +1394,11 @@ fn capture_live(
                 gate_handle.open_from(at);
             }
         }
-        let first_attempt =
-            request.execute_with_shutdown_receipt(!config.shutdown_scope.is_empty());
-        let launch_result = match (request, first_attempt) {
-            (fragcap::managed_launch::ManagedLaunch::Platform(platform), Err(first_failure))
-                if matches!(
-                    platform.root_mode(),
-                    fragcap::managed_launch::PlatformRootMode::Created
-                ) && platform.direct_alternate().is_some() =>
-            {
-                let client = platform.direct_alternate().expect("alternate checked");
-                let client_image = client
-                    .executable()
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                match crate::commands::deep_capture::process_image_snapshot() {
-                    Ok(images)
-                        if !images
-                            .iter()
-                            .any(|image| image.eq_ignore_ascii_case(&client_image)) =>
-                    {
-                        emitter.progress("cold platform root could not start; issuing the preauthorized direct client alternate");
-                        platform.execute_direct_alternate(
-                            !config.shutdown_scope.is_empty(),
-                            &first_failure.to_string(),
-                        )
-                    }
-                    Ok(_) => {
-                        emitter.progress(
-                            "direct alternate withheld because a game-image process is now present",
-                        );
-                        Err(first_failure)
-                    }
-                    Err(_) => {
-                        emitter.progress("direct alternate withheld because current game process state is unavailable");
-                        Err(first_failure)
-                    }
-                }
+        let launch_result = launch::execute(request, !config.shutdown_scope.is_empty(), || {
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.launch_attempted = true;
             }
-            (_, result) => result,
-        };
+        });
         match launch_result {
             Ok(receipt) => {
                 let existing_platform = matches!(
@@ -1493,6 +1406,9 @@ fn capture_live(
                     fragcap::managed_launch::ManagedLaunch::Platform(platform)
                         if matches!(platform.root_mode(), fragcap::managed_launch::PlatformRootMode::Existing { .. })
                 );
+                if receipt.fallback_used() {
+                    emitter.progress("cold platform root could not start. Issued the preauthorized direct client alternate");
+                }
                 process_evidence.launch_pid = receipt.process_id();
                 process_evidence.launch_identity = receipt.identity().cloned();
                 process_evidence.existing_platform_root = existing_platform;
@@ -1565,14 +1481,19 @@ fn capture_live(
                         }
                     }
                     if existing_platform && platform_dispatch.observe(&session.role_bindings()) {
-                        let dispatch = dispatch_prepared_platform(config, &mut session, emitter);
+                        let dispatch = dispatch_prepared_platform(
+                            config,
+                            process_evidence.launch_identity.as_ref(),
+                            &mut session,
+                            emitter,
+                        );
                         if let Some(timing) = timing.as_deref_mut() {
                             timing.dispatch = Some(dispatch);
                         }
                     }
                 }
             }
-            Err(e) => {
+            Err((failure, e)) => {
                 let acquisition_elapsed = started.elapsed();
                 let capture_return_started = Instant::now();
                 // The pipeline is already running from arm. Stop and join it so the
@@ -1606,12 +1527,13 @@ fn capture_live(
                 );
                 emitter.summary(&summary);
                 if let Some(timing) = timing {
+                    timing.launch_failure = Some(failure);
                     timing.acquisition_elapsed = Some(acquisition_elapsed);
                     timing.capture_return_elapsed = Some(capture_return_started.elapsed());
                     timing.acquisition_status = Some("failed");
                     timing.capture_return_status = Some("completed");
                 }
-                return Err(CliError::failure(e.to_string()));
+                return Err(e);
             }
         }
     }
@@ -1680,7 +1602,12 @@ fn capture_live(
                     publish_managed_bindings(&session, process_evidence, &publisher);
                 }
                 if is_active(&session) && platform_dispatch.observe(&bindings) {
-                    let dispatch = dispatch_prepared_platform(config, &mut session, emitter);
+                    let dispatch = dispatch_prepared_platform(
+                        config,
+                        process_evidence.launch_identity.as_ref(),
+                        &mut session,
+                        emitter,
+                    );
                     if let Some(timing) = timing.as_deref_mut() {
                         timing.dispatch = Some(dispatch);
                     }
@@ -3529,6 +3456,28 @@ mod tests {
     }
 
     #[test]
+    fn launch_history_distinguishes_withheld_dispatch_from_failed_delivery() {
+        use fragcap::deep_capture::DispatchOutcome;
+        let mut outcome = super::CaptureOutcome::bare(super::Exit::FAILURE);
+        outcome.stop_reason = Some(StopReason::PlatformDispatchFailed);
+        for (dispatch, expected) in [
+            (DispatchOutcome::Withheld, "platform-dispatch-withheld"),
+            (DispatchOutcome::Failed, "platform-dispatch-failed"),
+        ] {
+            let mut timing = super::CaptureTiming {
+                dispatch: Some(dispatch),
+                ..Default::default()
+            };
+            timing.record_outcome(&outcome);
+            assert_eq!(timing.launch_failure, Some(expected));
+        }
+        outcome.stop_reason = Some(StopReason::AmbiguousStageMatch);
+        let mut timing = super::CaptureTiming::default();
+        timing.record_outcome(&outcome);
+        assert_eq!(timing.launch_failure, Some("ambiguous-stage-match"));
+    }
+
+    #[test]
     fn completed_acquisition_keeps_its_status_when_observation_ends_early() {
         let mut outcome = super::CaptureOutcome::bare(super::Exit::SUCCESS);
         outcome.acquisition_elapsed = Some(std::time::Duration::from_secs(5));
@@ -4146,35 +4095,6 @@ mod tests {
             .role_bindings()
             .iter()
             .any(|(pid, role, _)| { *pid == 43 && role.as_deref() == Some("client") }));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn existing_platform_is_rechecked_by_generation_before_dispatch() {
-        use fragcap::managed_launch::{
-            DirectExecutableLaunch, PlatformClientLaunch, PlatformDispatch,
-        };
-        let current = fragcap::managed_shutdown::ProcessIdentity::current().unwrap();
-        let platform = PlatformClientLaunch::new(
-            "steam",
-            DirectExecutableLaunch::new(
-                current.path.clone(),
-                current.path.parent().unwrap().to_path_buf(),
-                Vec::new(),
-            )
-            .unwrap(),
-            PlatformDispatch::SteamApp {
-                application_id: "42".into(),
-            },
-        )
-        .unwrap()
-        .with_existing_root(current.pid, current.created_unix_nanos())
-        .unwrap();
-        assert!(super::verify_existing_platform_root(&platform).is_ok());
-        let changed = platform
-            .with_existing_root(current.pid, current.created_unix_nanos() + 1)
-            .unwrap();
-        assert!(super::verify_existing_platform_root(&changed).is_err());
     }
 
     #[test]

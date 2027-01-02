@@ -1564,6 +1564,55 @@ fn controlled_launch_failure_preserves_unknown_evidence_after_cleanup() {
         fact.value.as_str(),
         "reached-client" | "accepts-local-ca" | "full"
     )));
+    drop(store);
+
+    // Retry the same target after restoring its executable. No old success,
+    // calibration or new registration should be needed to review another plan.
+    let second = dir.path().join("restored-client");
+    std::env::set_var(
+        "FRAGCAP_CONTROLLED_TARGET_EXECUTABLE",
+        env!("CARGO_BIN_EXE_fragcap"),
+    );
+    let (code, _, retry) = run(&[
+        "--json",
+        "deep-capture",
+        "sample-target",
+        "--launch",
+        "--authorize-stdin",
+        "--controlled-target",
+        "--local-db",
+        local.to_str().unwrap(),
+        "--bundle",
+        second.to_str().unwrap(),
+    ]);
+    std::env::remove_var("FRAGCAP_CONTROLLED_TARGET_EXECUTABLE");
+    assert_eq!(code, 0, "{retry}");
+    let attempts = Store::open(&local)
+        .unwrap()
+        .capture_history_for_target(target_id)
+        .unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0].session_id, attempts[1].session_id);
+    assert_eq!(attempts[0].observed_launch, "failed");
+    assert_eq!(attempts[0].failure.as_deref(), Some("controlled-target"));
+    assert_eq!(attempts[1].observed_launch, attempts[1].selected_launch);
+    assert!(attempts[1].failure.is_none());
+    for ((path, events), row) in [(&bundle, &err), (&second, &retry)]
+        .into_iter()
+        .zip(attempts)
+    {
+        let history = events_named(events, "deep_capture.history");
+        assert_eq!(history.len(), 1);
+        let report = &history[0]["report"];
+        assert_eq!(report["selected_launch"], row.selected_launch);
+        assert_eq!(report["observed_launch"], row.observed_launch);
+        let manifest = bundle_json(path, "manifest.json");
+        let compatibility = bundle_json(path, "compatibility.json");
+        assert_eq!(manifest["launch"]["case"], row.selected_launch);
+        assert_eq!(manifest["launch"]["observed"], row.observed_launch);
+        assert_eq!(compatibility["observed_launch"], row.observed_launch);
+        assert_eq!(manifest["outcomes"]["cleanup"], row.cleanup);
+    }
 }
 
 #[test]

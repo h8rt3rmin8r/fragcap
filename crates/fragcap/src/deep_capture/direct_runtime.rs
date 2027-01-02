@@ -3353,9 +3353,11 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                             RouteEventKind::ProxyAttempt,
                         );
                         let now = started.elapsed().as_nanos() as u64;
-                        let receipt = match receipts
-                            .issue(flow.clone(), now.saturating_add(10_000_000_000))
-                        {
+                        let (receipt, inspection) = match receipts.issue_for_inspection(
+                            flow.clone(),
+                            started,
+                            now.saturating_add(10_000_000_000),
+                        ) {
                             Ok(receipt) => receipt,
                             Err(error) => {
                                 record_route(
@@ -3385,7 +3387,7 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                         let association_started = Instant::now();
                         let association = DirectUdpAssociation::new_with_hook(
                             proxy,
-                            flow.tuple.remote,
+                            inspection.flow().tuple.remote,
                             password.as_bytes(),
                             UDP_PROXY_CONNECT_TIMEOUT,
                             |stream| {
@@ -3401,11 +3403,11 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                                     RouteEventKind::ReceiptConsumed,
                                 );
                                 context
-                                    .register_direct_helper(
+                                    .register_issued_helper(
                                         "tcp",
                                         stream.local_addr()?,
                                         stream.peer_addr()?,
-                                        flow.clone(),
+                                        inspection.clone(),
                                         helper_open_earliest,
                                         unix_now_ns()?,
                                     )
@@ -3486,11 +3488,11 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                             let registered_at = unix_now_ns()
                                 .map_err(|error| ("udp-helper-clock-unavailable", error))?;
                             context
-                                .register_direct_helper(
+                                .register_issued_helper(
                                     "udp",
                                     relay.local,
                                     relay.remote,
-                                    flow.clone(),
+                                    inspection,
                                     registered_at,
                                     registered_at.saturating_add(10_000_000_000),
                                 )
@@ -3716,31 +3718,34 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                         RouteEventKind::ProxyAttempt,
                     );
                     let now = started.elapsed().as_nanos() as u64;
-                    let receipt =
-                        match receipts.issue(flow.clone(), now.saturating_add(10_000_000_000)) {
-                            Ok(receipt) => receipt,
-                            Err(error) => {
-                                record_route(
-                                    route_events.as_ref(),
-                                    helper_id,
-                                    RouteEventKind::Terminal {
-                                        reason: "tcp-receipt-issue-failed",
-                                    },
-                                );
-                                reinject_selected_first_packet(
-                                    &handle,
-                                    &stats,
-                                    &packet,
-                                    &address,
-                                    &proof,
-                                    route_events.as_ref(),
-                                    helper_id,
-                                )?;
-                                return Err(io::Error::other(format!(
-                                    "issue route receipt: {error:?}"
-                                )));
-                            }
-                        };
+                    let (receipt, inspection) = match receipts.issue_for_inspection(
+                        flow.clone(),
+                        started,
+                        now.saturating_add(10_000_000_000),
+                    ) {
+                        Ok(receipt) => receipt,
+                        Err(error) => {
+                            record_route(
+                                route_events.as_ref(),
+                                helper_id,
+                                RouteEventKind::Terminal {
+                                    reason: "tcp-receipt-issue-failed",
+                                },
+                            );
+                            reinject_selected_first_packet(
+                                &handle,
+                                &stats,
+                                &packet,
+                                &address,
+                                &proof,
+                                route_events.as_ref(),
+                                helper_id,
+                            )?;
+                            return Err(io::Error::other(format!(
+                                "issue route receipt: {error:?}"
+                            )));
+                        }
+                    };
                     let (result_sender, result_receiver) = mpsc::sync_channel(1);
                     let task_context = context.clone();
                     let task_flow = flow.clone();
@@ -3753,7 +3758,7 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                             let began = Instant::now();
                             let outcome = connect_authenticated_socks5_staged(
                                 proxy,
-                                task_flow.tuple.remote,
+                                inspection.flow().tuple.remote,
                                 task_password.as_bytes(),
                                 TCP_PROXY_CONNECT_TIMEOUT,
                                 |stream| {
@@ -3764,11 +3769,11 @@ fn process_packets(inputs: ProcessRuntimeInputs) -> io::Result<()> {
                                         ));
                                     }
                                     let registered = task_context
-                                        .register_direct_helper(
+                                        .register_issued_helper(
                                             "tcp",
                                             stream.local_addr()?,
                                             stream.peer_addr()?,
-                                            task_flow.clone(),
+                                            inspection,
                                             helper_open_earliest,
                                             unix_now_ns()?,
                                         )
@@ -5875,10 +5880,138 @@ mod tests {
     use quinn::Endpoint;
 
     use crate::deep_capture::{
-        CaptureProcessEvidence, ExactGameDecider, StageTransition, StageTransitionKind,
+        CaptureProcessEvidence, ExactGameDecider, RequestedInspectionScope, StageTransition,
+        StageTransitionKind,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[test]
+    fn an_unissued_or_retired_helper_cannot_grant_game_inspection() {
+        let context = client_context(42);
+        context.set_direct_route_active(true);
+        let flow = OriginalFlow {
+            tuple: DirectTuple {
+                transport: Proto::Tcp,
+                local: "127.0.0.1:31003".parse().unwrap(),
+                remote: "127.0.0.1:31004".parse().unwrap(),
+            },
+            first_packet_at_ns: 120,
+            first_packet_clock_error_ns: 2,
+            endpoint_id: 7,
+            pid: 42,
+            process_instance_id: "process-42-100".into(),
+            process_image: "client.exe".into(),
+            process_role: "client".into(),
+            first_packet_digest: Some([7; 32]),
+        };
+        let request = InspectionRequest {
+            connection_id: 1,
+            client_peer: "127.0.0.1:31001".parse().unwrap(),
+            proxy_local: "127.0.0.1:31002".parse().unwrap(),
+            opened_at_ns: 150,
+            transport: "tcp",
+        };
+        context
+            .register_direct_helper(
+                "tcp",
+                request.client_peer,
+                request.proxy_local,
+                flow.clone(),
+                100,
+                200,
+            )
+            .unwrap();
+        let decide = || {
+            ExactGameDecider::new(context.clone(), vec!["client".into()])
+                .decide(request, Duration::from_millis(20))
+        };
+        assert_eq!(decide().action, InspectionAction::Uninspected);
+        context.retire_direct_helper_registration(&flow);
+        assert_eq!(decide().action, InspectionAction::Uninspected);
+
+        for (session, role, expired, replaced, reason) in [
+            (
+                "another",
+                "client",
+                false,
+                false,
+                fragcap_proxy::InspectionReason::StaleSocket,
+            ),
+            (
+                "test",
+                "client",
+                true,
+                false,
+                fragcap_proxy::InspectionReason::StaleSocket,
+            ),
+            (
+                "test",
+                "launcher",
+                false,
+                false,
+                fragcap_proxy::InspectionReason::UnprovenRole,
+            ),
+            (
+                "test",
+                "client",
+                false,
+                true,
+                fragcap_proxy::InspectionReason::ChangedGeneration,
+            ),
+        ] {
+            let context = client_context(42);
+            context.set_direct_route_active(true);
+            if replaced {
+                let mut evidence = context.direct_process_evidence().unwrap();
+                evidence.events.push(ProcessEvent::Exited {
+                    pid: 42,
+                    at: Timestamp::from_nanos(135),
+                });
+                context.record_process_evidence(&evidence);
+            }
+            let mut receipts = DirectReceiptLedger::new(session.into(), 1);
+            let selected = OriginalFlow {
+                process_role: role.into(),
+                ..flow.clone()
+            };
+            let started = Instant::now() - Duration::from_secs(1);
+            let (_, ticket) = receipts
+                .issue_for_inspection(selected, started, if expired { 1 } else { 10_000_000_000 })
+                .unwrap();
+            context
+                .register_issued_helper(
+                    "tcp",
+                    request.client_peer,
+                    request.proxy_local,
+                    ticket.clone(),
+                    100,
+                    200,
+                )
+                .unwrap();
+            assert_eq!(
+                context.register_issued_helper(
+                    "tcp",
+                    "127.0.0.1:31101".parse().unwrap(),
+                    request.proxy_local,
+                    ticket,
+                    100,
+                    200
+                ),
+                Err("direct-helper-receipt-reused")
+            );
+            let chain = ExactGameDecider::for_session(
+                context,
+                RequestedInspectionScope::LaunchChain,
+                true,
+                "test",
+            )
+            .unwrap();
+            let result = chain.decide(request, Duration::from_millis(20));
+            assert_eq!(result.action, InspectionAction::Uninspected);
+            assert_eq!(result.reason, reason);
+        }
+    }
 
     #[test]
     fn socket_history_retains_live_owner_and_expires_closed_churn() {
@@ -6301,6 +6434,8 @@ mod tests {
             let connection = rustls::ClientConnection::new(config, server_name).unwrap();
             let tcp = TcpStream::connect_timeout(&original, Duration::from_secs(3)).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            // Exercise the direct path past the ordinary 25 ms sniff window.
+            thread::sleep(Duration::from_millis(75));
             let mut client = rustls::StreamOwned::new(connection, tcp);
             write!(
                 client,
@@ -7523,19 +7658,27 @@ mod tests {
     #[test]
     #[ignore = "requires the verified WinDivert component on a disposable Windows runner"]
     fn disposable_direct_runtime_classifies_http_tls_and_opaque() {
-        live_inspected_tcp_case(false, false, false);
-        live_inspected_tcp_case(true, false, false);
-        live_inspected_tcp_case(true, false, true);
-        live_inspected_tcp_case(true, true, false);
+        use RequestedInspectionScope::{Auto, ExactGame, LaunchChain};
+        live_inspected_tcp_case(false, false, false, ExactGame, true);
+        for scope in [Auto, ExactGame, LaunchChain] {
+            live_inspected_tcp_case(true, false, false, scope, true);
+        }
+        live_inspected_tcp_case(true, false, false, LaunchChain, false);
+        live_inspected_tcp_case(true, false, true, ExactGame, true);
+        live_inspected_tcp_case(true, true, false, ExactGame, true);
     }
 
-    fn live_inspected_tcp_case(tls: bool, opaque: bool, hostname: bool) {
+    fn inspected_origin(
+        tls: bool,
+        hostname: bool,
+        refusal: bool,
+    ) -> (
+        SocketAddr,
+        Option<rustls::pki_types::CertificateDer<'static>>,
+        JoinHandle<()>,
+    ) {
         use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
-        eprintln!("direct TCP protocol case: tls={tls}, opaque={opaque}, hostname={hostname}");
-
-        let root = std::env::var_os("WINDIVERT_VERIFIED_ROOT")
-            .expect("WINDIVERT_VERIFIED_ROOT is required");
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let original = origin.local_addr().unwrap();
         let (origin_config, origin_root) = if tls {
@@ -7587,6 +7730,10 @@ mod tests {
                 )),
                 None => Box::new(stream),
             };
+            if refusal {
+                assert!(!matches!(stream.read(&mut [0]), Ok(1)));
+                return;
+            }
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
                 let mut byte = [0];
@@ -7609,6 +7756,298 @@ mod tests {
             }
             stream.flush().unwrap();
         });
+        (original, origin_root, server)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TlsCase {
+        Exchange,
+        NoPayload,
+        ClientRefusal,
+        OriginRefusal,
+        Empty,
+    }
+
+    #[test]
+    fn delayed_direct_game_tls_keeps_its_owner_in_each_scope() {
+        for requested in [
+            RequestedInspectionScope::LaunchChain,
+            RequestedInspectionScope::ExactGame,
+            RequestedInspectionScope::Auto,
+        ] {
+            for case in [
+                TlsCase::Exchange,
+                TlsCase::NoPayload,
+                TlsCase::ClientRefusal,
+                TlsCase::OriginRefusal,
+                TlsCase::Empty,
+            ] {
+                delayed_helper_exchange(requested, case);
+            }
+        }
+    }
+
+    // Driver-free fixture. Only the socket OPEN and the initial packet header
+    // are declared. Selection, ledger, helper, proxy, both TLS peers and the
+    // application file use their production paths. No packet delivery claim.
+    fn delayed_helper_exchange(requested: RequestedInspectionScope, case: TlsCase) {
+        use crate::deep_capture::{
+            direct_route::{
+                select_direct_flow, DirectAdmission, DirectPacketHead, SocketEventKind,
+            },
+            read_application_prefix, ApplicationArtifactLease, ApplicationStreamStatus,
+        };
+        const SESSION: &str = "delayed-game";
+        let refused = matches!(case, TlsCase::ClientRefusal | TlsCase::OriginRefusal);
+        let (origin, certificate, server) =
+            inspected_origin(true, false, refused || case == TlsCase::Empty);
+        let certificate = certificate.unwrap();
+        let context = client_context(42);
+        context.set_direct_route_active(true);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("application.jsonl");
+        let correlator = context.clone();
+        let mut application = ApplicationArtifactLease::open_correlated(
+            &path,
+            SESSION,
+            128,
+            Arc::new(move |window| correlator.application_correlation(window, false, 1)),
+        )
+        .unwrap();
+        let config = NativeProxyConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            4,
+            4096,
+            Duration::from_secs(3),
+        )
+        .unwrap()
+        .with_session_id(SESSION)
+        .unwrap()
+        .with_protocol_limits(ProtocolLimits {
+            capture_payloads: case != TlsCase::NoPayload,
+            ..Default::default()
+        });
+        let mut policy = DestinationPolicy::new(config.listen());
+        policy.grant_for_test(origin);
+        let mut roots = rustls::RootCertStore::empty();
+        if case == TlsCase::OriginRefusal {
+            let other = rcgen::generate_simple_self_signed(vec!["other.invalid".into()]).unwrap();
+            roots.add(other.cert.into()).unwrap();
+        } else {
+            roots.add(certificate.clone()).unwrap();
+        }
+        let mut proxy = NativeProxyBackend::new(config)
+            .with_destination_policy(policy)
+            .with_tls_client_config(fragcap_proxy::tls_client_config_with_roots(roots).unwrap())
+            .with_application_event_sink(application.sink());
+        if let Some(decider) =
+            ExactGameDecider::for_session(context.clone(), requested, true, SESSION)
+        {
+            proxy = proxy.with_inspection_decider(Arc::new(decider));
+        }
+        let mut lease = proxy.start(Duration::from_secs(3)).unwrap();
+        let now = i64::try_from(unix_now_ns().unwrap()).unwrap();
+        let tuple = DirectTuple {
+            transport: Proto::Tcp,
+            local: "127.0.0.1:41003".parse().unwrap(),
+            remote: origin,
+        };
+        let event = DirectSocketEvent {
+            tuple,
+            endpoint_id: 7,
+            pid: 42,
+            at_qpc: 100,
+            at_unix_ns: now,
+            clock_error_ns: 0,
+            kind: SocketEventKind::Open,
+        };
+        let packet = DirectPacketHead {
+            tuple,
+            at_qpc: 101,
+            at_unix_ns: now + 1,
+            clock_error_ns: 0,
+            initial: true,
+            packet_digest: Some([7; 32]),
+        };
+        let DirectAdmission::Selected(flow) = select_direct_flow(
+            &context.direct_process_evidence().unwrap(),
+            &[event],
+            packet,
+        ) else {
+            panic!("controlled socket did not select the client")
+        };
+        let started = Instant::now();
+        let mut receipts = DirectReceiptLedger::new(SESSION.into(), 1);
+        let (receipt, inspection) = receipts
+            .issue_for_inspection(flow.clone(), started, 10_000_000_000)
+            .unwrap();
+        let before = unix_now_ns().unwrap();
+        let tcp = connect_authenticated_socks5_staged(
+            lease.endpoint(),
+            origin,
+            lease.capability_proof().proxy_password().as_bytes(),
+            Duration::from_secs(3),
+            |stream| {
+                context
+                    .register_issued_helper(
+                        "tcp",
+                        stream.local_addr()?,
+                        stream.peer_addr()?,
+                        inspection,
+                        before,
+                        unix_now_ns()?,
+                    )
+                    .map_err(io::Error::other)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receipts
+                .consume(
+                    receipt,
+                    SESSION,
+                    tuple,
+                    1,
+                    started.elapsed().as_nanos() as u64
+                )
+                .unwrap(),
+            &flow
+        );
+        let proof = context.direct_proof_for(&flow).unwrap();
+        proof.lock().unwrap().receipt_consumed = true;
+        let mut roots = rustls::RootCertStore::empty();
+        if case == TlsCase::ClientRefusal {
+            roots.add(certificate).unwrap();
+        } else {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(
+                    lease.ca_der().to_vec(),
+                ))
+                .unwrap();
+        }
+        let mut config = fragcap_proxy::tls_client_config_with_roots(roots).unwrap();
+        Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = rustls::ClientConnection::new(
+            config,
+            rustls::pki_types::ServerName::IpAddress(origin.ip().into()),
+        )
+        .unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+        thread::sleep(Duration::from_millis(75));
+        const RESPONSE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nTLS-DIRECT";
+        let mut response = [0; RESPONSE.len()];
+        let exchange = if case == TlsCase::Empty {
+            tcp.shutdown(std::net::Shutdown::Both)
+        } else {
+            let mut client = rustls::StreamOwned::new(tls, tcp);
+            write!(
+                client,
+                "GET /direct-tls HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+            )
+            .and_then(|_| client.read_exact(&mut response))
+        };
+        let report = lease.cleanup(Duration::from_secs(3));
+        application.finish().unwrap();
+        let prefix = read_application_prefix(&path).unwrap();
+        let diagnostics = &report.observation.connection_diagnostics;
+        assert_eq!(diagnostics.len(), 1, "{requested:?} {case:?}");
+        let decision = diagnostics[0].inspection.unwrap();
+        assert_eq!(
+            decision.owner_proof, "direct-original-socket-and-managed-process-instance",
+            "{requested:?} {case:?}"
+        );
+        assert_eq!(decision.requested_scope, requested.as_str());
+        assert_eq!(decision.scope, requested.resolve(true).unwrap().effective);
+        assert_eq!(
+            decision.policy_id,
+            requested.resolve(true).unwrap().policy_id
+        );
+        assert_eq!(decision.action, InspectionAction::Inspect);
+        server.join().unwrap();
+        assert_eq!(prefix.status, ApplicationStreamStatus::Complete);
+        let id = diagnostics[0].connection_id;
+        let records = || {
+            prefix
+                .records
+                .iter()
+                .filter(|r| r["proxy_connection_id"] == id)
+        };
+        let correlation = records()
+            .find(|r| r["type"] == "application.correlation")
+            .unwrap();
+        assert_eq!(
+            correlation["connection_owner"]["process_instance_id"],
+            flow.process_instance_id
+        );
+        assert_eq!(correlation["direct_route"]["receipt_state"], "consumed");
+        assert_eq!(
+            correlation["direct_route"]["original_packet_state"],
+            "unavailable"
+        );
+        assert_eq!(correlation["packet_observations"], 0);
+        let negotiated = |leg: &str| {
+            records().any(|r| {
+                r["type"] == "tls.negotiation"
+                    && r["boundary"] == leg
+                    && r["tls_version"].is_string()
+            })
+        };
+        if case == TlsCase::Empty {
+            exchange.unwrap();
+            assert!(!negotiated("client") && !negotiated("upstream"));
+            assert!(!records().any(|r| r["type"] == "http.metadata"));
+            assert_eq!(report.observation.protocol.http1_exchanges_completed, 0);
+            return;
+        }
+        assert_eq!(negotiated("client"), case != TlsCase::ClientRefusal);
+        assert_eq!(negotiated("upstream"), !refused);
+        if refused {
+            assert!(exchange.is_err());
+            let reason = if case == TlsCase::ClientRefusal {
+                "client-trust-rejection"
+            } else {
+                "certificate-validation"
+            };
+            assert_eq!(diagnostics[0].code, Some(reason));
+            assert!(records().any(|r| r["type"] == "application.error" && r["code"] == reason));
+            assert!(report
+                .observation
+                .application
+                .iter()
+                .any(|r| r.connection_id == id && r.reason.as_deref() == Some(reason)));
+            assert!(!records().any(|r| r["type"] == "http.metadata"));
+        } else {
+            exchange.unwrap();
+            assert_eq!(response, RESPONSE);
+            assert!(records().any(|r| r["type"] == "http.metadata" && r["kind"] == "request"));
+            assert_eq!(report.observation.protocol.http1_exchanges_completed, 1);
+            if case == TlsCase::NoPayload {
+                assert!(!records().any(|r| r.get("payload").is_some()
+                    || r["retained_len"].as_u64().is_some_and(|n| n > 0)));
+            } else {
+                assert!(records().any(|r| r["retained_len"].as_u64().is_some_and(|n| n > 0)));
+            }
+        }
+    }
+
+    fn live_inspected_tcp_case(
+        tls: bool,
+        opaque: bool,
+        hostname: bool,
+        requested: RequestedInspectionScope,
+        capture_payloads: bool,
+    ) {
+        use crate::deep_capture::{
+            read_application_prefix, read_route_prefix, ApplicationArtifactLease,
+            ApplicationStreamStatus,
+        };
+        const SESSION: &str = "s200-direct-inspected-runtime";
+        eprintln!("direct TCP protocol case: tls={tls}, opaque={opaque}, hostname={hostname}, scope={requested:?}, payloads={capture_payloads}");
+        let root = std::env::var_os("WINDIVERT_VERIFIED_ROOT")
+            .expect("WINDIVERT_VERIFIED_ROOT is required");
+        let (original, origin_root, server) = inspected_origin(tls, hostname, false);
         let config = NativeProxyConfig::new(
             "127.0.0.1:0".parse().unwrap(),
             4,
@@ -7616,8 +8055,12 @@ mod tests {
             Duration::from_secs(3),
         )
         .unwrap()
-        .with_session_id("s200-direct-inspected-runtime")
-        .unwrap();
+        .with_session_id(SESSION)
+        .unwrap()
+        .with_protocol_limits(ProtocolLimits {
+            capture_payloads,
+            ..Default::default()
+        });
         let mut policy = DestinationPolicy::new(config.listen());
         policy.grant_for_test(original);
         let authority = Arc::new(
@@ -7645,18 +8088,30 @@ mod tests {
                 tls.then_some(authority.der().as_ref())
             },
         );
-        let context = client_context(child.id());
+        let pid = child.id();
+        let context = client_context(pid);
+        let evidence = tempfile::tempdir().unwrap();
+        let route_path = evidence.path().join("route.jsonl");
+        let app_path = evidence.path().join("application.jsonl");
+        let correlator = context.clone();
+        let mut application = ApplicationArtifactLease::open_correlated(
+            &app_path,
+            SESSION,
+            128,
+            Arc::new(move |window| correlator.application_correlation(window, false, 1)),
+        )
+        .unwrap();
         let decider: Arc<dyn InspectionDecider> = if opaque {
             Arc::new(UninspectedDirectOwner)
         } else {
-            Arc::new(ExactGameDecider::new(
-                context.clone(),
-                vec!["client".into()],
-            ))
+            Arc::new(
+                ExactGameDecider::for_session(context.clone(), requested, true, SESSION).unwrap(),
+            )
         };
         let mut proxy = NativeProxyBackend::new(config)
             .with_destination_policy(policy)
             .with_prepared_authority(authority)
+            .with_application_event_sink(application.sink())
             .with_inspection_decider(decider);
         if let Some(certificate) = origin_root {
             let mut roots = rustls::RootCertStore::empty();
@@ -7666,13 +8121,14 @@ mod tests {
             );
         }
         let mut lease = proxy.start(Duration::from_secs(3)).unwrap();
-        let mut runtime = DirectPacketRuntime::start(
+        let mut runtime = DirectPacketRuntime::start_with_artifact(
             Path::new(&root),
             context,
-            "s200-direct-inspected-runtime".into(),
+            SESSION.into(),
             lease.endpoint(),
             lease.capability_proof().proxy_password(),
             4,
+            Some(&route_path),
         )
         .unwrap();
         release_client(&mut child);
@@ -7681,6 +8137,7 @@ mod tests {
         let stats = runtime.stop().unwrap();
         eprintln!("S211 classified route stats: {stats:?}");
         let report = lease.cleanup(Duration::from_secs(3));
+        application.finish().unwrap();
         eprintln!(
             "S211 classified proxy protocol: {:?}",
             report.observation.protocol
@@ -7745,6 +8202,68 @@ mod tests {
         } else if tls {
             assert_eq!(report.observation.protocol.client_tls_completed, 1);
             assert_eq!(report.observation.protocol.upstream_tls_completed, 1);
+            let diagnostics = &report.observation.connection_diagnostics;
+            assert_eq!(diagnostics.len(), 1);
+            let inspection = diagnostics[0].inspection.unwrap();
+            assert_eq!(
+                inspection.owner_proof,
+                "direct-original-socket-and-managed-process-instance"
+            );
+            assert_eq!(inspection.action, InspectionAction::Inspect);
+            assert_eq!(inspection.requested_scope, requested.as_str());
+            assert_eq!(inspection.scope, requested.resolve(true).unwrap().effective);
+            let route = read_route_prefix(&route_path).unwrap();
+            assert_eq!(route.session_id, SESSION);
+            let selected = route
+                .events
+                .iter()
+                .find(|e| e.kind == "selected" && e.fields["pid"] == pid)
+                .unwrap();
+            assert_eq!(selected.fields["remote"], original.to_string());
+            let connected = route
+                .events
+                .iter()
+                .find(|e| e.kind == "proxy-connected" && e.flow_id == selected.flow_id)
+                .unwrap();
+            let prefix = read_application_prefix(&app_path).unwrap();
+            assert_eq!(prefix.status, ApplicationStreamStatus::Complete);
+            let records = || {
+                prefix
+                    .records
+                    .iter()
+                    .filter(|r| r["proxy_connection_id"] == diagnostics[0].connection_id)
+            };
+            let open = records().find(|r| r["type"] == "connection.open").unwrap();
+            assert_eq!(open["client_peer"], connected.fields["helper_local"]);
+            assert_eq!(open["proxy_local"], connected.fields["proxy_local"]);
+            let correlation = records()
+                .find(|r| r["type"] == "application.correlation")
+                .unwrap();
+            let owner = &correlation["connection_owner"];
+            assert_eq!(owner["state"], "exact");
+            assert_eq!(owner["pid"], pid);
+            assert_eq!(owner["role"], "client");
+            assert_eq!(
+                owner["process_instance_id"],
+                selected.fields["process_instance_id"]
+            );
+            let proof = &correlation["direct_route"];
+            assert_eq!(proof["process_instance_id"], owner["process_instance_id"]);
+            assert_eq!(proof["receipt_state"], "consumed");
+            assert_eq!(proof["selected_packet_disposition"], "consumed");
+            // No passive packet observer is running in this disposable test.
+            assert_eq!(proof["original_packet_state"], "unavailable");
+            assert_eq!(correlation["packet_observations"], 0);
+            for leg in ["client", "upstream"] {
+                assert!(records().any(|r| r["type"] == "tls.negotiation"
+                    && r["boundary"] == leg
+                    && r["tls_version"].is_string()));
+            }
+            assert!(records().any(|r| r["type"] == "http.metadata" && r["kind"] == "request"));
+            if !capture_payloads {
+                assert!(!records().any(|r| r.get("payload").is_some()
+                    || r["retained_len"].as_u64().is_some_and(|n| n > 0)));
+            }
         }
     }
 

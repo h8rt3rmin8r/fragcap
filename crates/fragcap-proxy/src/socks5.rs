@@ -426,6 +426,29 @@ pub(crate) async fn serve_socks5(
         && direct_owner
         && decision.action == crate::InspectionAction::Inspect
     {
+        // A failed leg has no negotiated version. Keep the connection and
+        // stable code so the terminal result can distinguish trust failure
+        // from a transport ending without a TLS alert.
+        let tls_failure = |boundary, authority: &DestinationAuthority, code: &'static str| {
+            crate::application::emit(
+                sink,
+                ApplicationEvent::now(
+                    session_id,
+                    connection_id,
+                    None,
+                    None,
+                    ApplicationEventKind::Error { code },
+                ),
+            );
+            crate::runtime::tls_observation(
+                session_id,
+                connection_id,
+                peer,
+                local,
+                crate::runtime::tls_negotiation(boundary, authority, None, None),
+                Some(code),
+            )
+        };
         on_stage(crate::ConnectionStage::ClientTls, false);
         let (mut client_tls, authority) = match crate::tls::accept_direct_client_tls(
             client,
@@ -440,7 +463,11 @@ pub(crate) async fn serve_socks5(
             Ok(result) => result,
             Err(error) => {
                 return HttpRun {
-                    observations: Vec::new(),
+                    observations: vec![tls_failure(
+                        crate::TlsBoundary::Client,
+                        &request.authority,
+                        error.code,
+                    )],
                     accounting,
                     failure: Some(error),
                 }
@@ -488,11 +515,19 @@ pub(crate) async fn serve_socks5(
         {
             Ok(stream) => stream,
             Err(error) => {
+                let mut failure = ProtocolError::new(error.code, error.detail);
+                failure.boundary = Some("upstream");
+                failure.tls_alert = error.tls_alert;
+                failure.transport_category = error.transport_category;
+                failure.os_error_code = error.os_error_code;
                 return HttpRun {
-                    observations: vec![client_observation],
+                    observations: vec![
+                        client_observation,
+                        tls_failure(crate::TlsBoundary::Upstream, &authority, error.code),
+                    ],
                     accounting,
-                    failure: Some(ProtocolError::new(error.code, error.detail)),
-                }
+                    failure: Some(failure),
+                };
             }
         };
         on_stage(crate::ConnectionStage::UpstreamTls, true);
