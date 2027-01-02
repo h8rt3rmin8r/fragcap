@@ -186,6 +186,16 @@ fn warm_dispatch_rechecks_game_and_platform_and_never_retries_a_failed_send() {
         .unwrap();
     let request = ManagedLaunch::Platform(plan.clone());
     let receipt = execute(&request, false, || {}).unwrap();
+    let existing = receipt.identity().unwrap();
+    assert_eq!(
+        existing.request_graceful_close().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        existing.force_close().unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(!existing.exited().unwrap());
     let running = Fixture::start(&game);
     let refused = dispatch(&plan, receipt.identity(), |_| {
         panic!("game appeared before dispatch")

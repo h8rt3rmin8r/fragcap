@@ -57,7 +57,7 @@ fn instances(paths: &[&Path], reviewed: bool) -> Result<Vec<Vec<Generation>>, Cl
                 "cannot verify running {image} candidate {pid} by exact path and generation: {error}"
             ))
         };
-        let identity = ProcessIdentity::observe(pid).map_err(unavailable)?;
+        let identity = ProcessIdentity::query(pid).map_err(unavailable)?;
         if !identity.same_user_session(&current) || identity.exited().map_err(unavailable)? {
             continue;
         }

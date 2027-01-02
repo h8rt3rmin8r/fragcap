@@ -757,7 +757,7 @@ fn check_route_owner_exit_prerequisite(
             .as_i64()
             .filter(|started| *started >= 0)
             .ok_or("owner-exit start time is invalid")?;
-        match fragcap::managed_shutdown::ProcessIdentity::observe(pid) {
+        match fragcap::managed_shutdown::ProcessIdentity::query(pid) {
             Ok(identity) => {
                 if identity.created_unix_nanos() <= i128::from(started) + 5_000_000_000
                     && !identity.exited().map_err(|error| {
